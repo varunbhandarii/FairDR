@@ -1,0 +1,14 @@
+# Last matching rule wins. GitHub requires each owner to have repository write access.
+* @varunbhandarii
+/src/fairdr/core/ @AnujDakhara7888
+/src/fairdr/model/ @AnujDakhara7888
+/src/fairdr/workload/ @abinanth12
+/scripts/fetch_helios.py @abinanth12
+/notebooks/ @abinanth12
+/src/fairdr/metrics/ @goffycoder
+/src/fairdr/experiments/ @goffycoder
+/src/fairdr/rng.py @goffycoder
+/tests/golden/ @goffycoder
+/src/fairdr/policies/ @kailash-anand @varunbhandarii
+/src/fairdr/policies/fairdr.py @varunbhandarii
+/.github/ @varunbhandarii

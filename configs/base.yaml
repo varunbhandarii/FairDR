@@ -1,0 +1,38 @@
+# Illustrative topology. Replace with validated workload partitions before simulation.
+schema_version: 1
+root_seed: 0
+workload_path: data/interim/jobs.csv
+horizon_ms: 2246400000
+topology:
+  gpus_per_node: 8
+  tenants:
+    - tenant: A
+      quota_gpus: 8
+      node_ids: [0]
+    - tenant: B
+      quota_gpus: 8
+      node_ids: [1]
+power:
+  gpu_tdp_w: 300
+  bare_idle_w: 30
+  allocated_idle_w: 60
+  active_gpu_w: 240
+  host_w: 560
+  waking_node_w: 800
+  wake_ms: 300000
+  drain_empty_nodes: true
+checkpoint:
+  interval_ms: 1800000
+  stall_ms: 3600
+  restore_small_ms: 40000
+  restore_large_ms: 60000
+policy:
+  eta: 1.0
+  lambda_per_gpu_ms: 0.000001
+  slowdown_floor_ms: 10000
+  residual_window: 32
+  residual_min_samples: 8
+  residual_threshold: 0.25
+  resume_ramp_ms: 0
+# Absolute targets must be calibrated from a common reference before adding events.
+events: []
