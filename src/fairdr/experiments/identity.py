@@ -7,10 +7,16 @@ from dataclasses import dataclass
 
 from fairdr.config import RunConfig
 
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
 
 def canonical_config(config: RunConfig) -> bytes:
+    """Tenants sort by name and events by ID, so listing order never changes identity."""
+    document = config.model_dump(mode="json")
+    document["topology"]["tenants"].sort(key=lambda tenant: tenant["tenant"])
+    document["events"].sort(key=lambda event: event["event_id"])
     return json.dumps(
-        config.model_dump(mode="json"),
+        document,
         sort_keys=True,
         separators=(",", ":"),
         ensure_ascii=False,
@@ -25,14 +31,19 @@ class RunIdentity:
     config_sha256: str
     git_commit: str
     lockfile_sha256: str
+    inputs_sha256: str
 
 
-def make_run_identity(config: RunConfig, *, git_commit: str, lockfile: bytes) -> RunIdentity:
-    """Identify committed code and locked dependencies; input hashes belong in manifests."""
+def make_run_identity(
+    config: RunConfig, *, git_commit: str, lockfile: bytes, inputs_sha256: str
+) -> RunIdentity:
+    """Identify the configuration, committed code, locked dependencies and materialized inputs."""
     if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", git_commit) is None:
         raise ValueError("git_commit must be a full lowercase hexadecimal commit ID")
     if not lockfile.strip():
         raise ValueError("The lockfile must not be empty")
+    if _SHA256.fullmatch(inputs_sha256) is None:
+        raise ValueError("inputs_sha256 must be a lowercase hexadecimal SHA-256")
     config_sha256 = hashlib.sha256(canonical_config(config)).hexdigest()
     lockfile_sha256 = hashlib.sha256(lockfile).hexdigest()
     payload = json.dumps(
@@ -41,10 +52,16 @@ def make_run_identity(config: RunConfig, *, git_commit: str, lockfile: bytes) ->
             "config_sha256": config_sha256,
             "git_commit": git_commit,
             "lockfile_sha256": lockfile_sha256,
+            "inputs_sha256": inputs_sha256,
         },
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     return RunIdentity(
-        1, hashlib.sha256(payload).hexdigest(), config_sha256, git_commit, lockfile_sha256
+        1,
+        hashlib.sha256(payload).hexdigest(),
+        config_sha256,
+        git_commit,
+        lockfile_sha256,
+        inputs_sha256,
     )

@@ -9,6 +9,7 @@ from fairdr.experiments.identity import canonical_config, make_run_identity
 
 BASE = Path(__file__).resolve().parents[2] / "configs" / "base.yaml"
 COMMIT = "a" * 40
+INPUTS = "0" * 64
 
 
 def test_yaml_defaults_are_canonical_and_nested_models_are_frozen() -> None:
@@ -99,13 +100,66 @@ def test_zero_notice_and_touching_event_intervals_are_allowed() -> None:
 
 def test_identity_tracks_code_and_lock_and_is_immutable() -> None:
     config = load_config(BASE)
-    identity = make_run_identity(config, git_commit=COMMIT, lockfile=b"lock-a")
-    assert identity != make_run_identity(config, git_commit="b" * 40, lockfile=b"lock-a")
-    assert identity != make_run_identity(config, git_commit=COMMIT, lockfile=b"lock-b")
+    identity = make_run_identity(
+        config, git_commit=COMMIT, lockfile=b"lock-a", inputs_sha256=INPUTS
+    )
+    assert identity != make_run_identity(
+        config, git_commit="b" * 40, lockfile=b"lock-a", inputs_sha256=INPUTS
+    )
+    assert identity != make_run_identity(
+        config, git_commit=COMMIT, lockfile=b"lock-b", inputs_sha256=INPUTS
+    )
     with pytest.raises(FrozenInstanceError):
         identity.run_id = "other"  # pyright: ignore[reportAttributeAccessIssue]
     for commit in ("abc123", "G" * 40, "a" * 41):
         with pytest.raises(ValueError, match="commit"):
-            make_run_identity(config, git_commit=commit, lockfile=b"lock")
+            make_run_identity(config, git_commit=commit, lockfile=b"lock", inputs_sha256=INPUTS)
     with pytest.raises(ValueError, match="empty"):
-        make_run_identity(config, git_commit=COMMIT, lockfile=b"")
+        make_run_identity(config, git_commit=COMMIT, lockfile=b"", inputs_sha256=INPUTS)
+
+
+def test_identity_tracks_inputs_and_ignores_listing_order() -> None:
+    raw = {
+        "topology": {
+            "tenants": [
+                {"tenant": "A", "quota_gpus": 8, "node_ids": [0]},
+                {"tenant": "B", "quota_gpus": 8, "node_ids": [1]},
+            ]
+        },
+        "events": [
+            dict(event_id=0, notice_ms=0, start_ms=0, end_ms=10, target_w=0),
+            dict(event_id=1, notice_ms=10, start_ms=10, end_ms=20, target_w=0),
+        ],
+    }
+    config = RunConfig.model_validate(raw)
+    reordered = RunConfig.model_validate(
+        {
+            "topology": {"tenants": list(reversed(raw["topology"]["tenants"]))},
+            "events": list(reversed(raw["events"])),
+        }
+    )
+    assert canonical_config(config) == canonical_config(reordered)
+    identity = make_run_identity(config, git_commit=COMMIT, lockfile=b"lock", inputs_sha256=INPUTS)
+    other_inputs = make_run_identity(
+        config, git_commit=COMMIT, lockfile=b"lock", inputs_sha256="1" * 64
+    )
+    assert identity.run_id != other_inputs.run_id
+    for bad in ("", "0" * 63, "G" * 64):
+        with pytest.raises(ValueError, match="inputs_sha256"):
+            make_run_identity(config, git_commit=COMMIT, lockfile=b"lock", inputs_sha256=bad)
+
+
+@pytest.mark.parametrize("name", ["", "a b", "a|b", "vcé"])
+def test_tenant_names_must_be_valid_rng_entity_ids(name: str) -> None:
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(
+            {"topology": {"tenants": [{"tenant": name, "quota_gpus": 8, "node_ids": [0]}]}}
+        )
+
+
+@pytest.mark.parametrize("nodes", [[1, 0], [0, 0]])
+def test_node_ids_are_listed_once_in_increasing_order(nodes: list[int]) -> None:
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate(
+            {"topology": {"tenants": [{"tenant": "A", "quota_gpus": 16, "node_ids": nodes}]}}
+        )

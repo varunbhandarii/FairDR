@@ -34,6 +34,7 @@ YAML loads into frozen Pydantic models; unknown and duplicate keys, fractional i
 quantities, invalid topology, and overlapping event notice intervals are rejected.
 
 ```python
+import hashlib
 from pathlib import Path
 from fairdr.config import load_config
 from fairdr.experiments.identity import make_run_identity
@@ -44,14 +45,14 @@ identity = make_run_identity(
     config,
     git_commit="0123456789abcdef0123456789abcdef01234567",
     lockfile=Path("uv.lock").read_bytes(),
+    inputs_sha256=hashlib.sha256(Path("data/interim/jobs.csv").read_bytes()).hexdigest(),
 )
 ```
 
 Run IDs are SHA-256 hashes of versioned canonical configuration, full git commit,
-and the exact lockfile digest. YAML key order and omitted default fields do not
-change identity. The manifest also records each component digest. Uncommitted source
+the exact lockfile digest and the materialized input table. YAML key order, omitted
+default fields and the listing order of tenants or events do not change identity. The manifest also records each component digest. Uncommitted source
 edits are not represented by a git commit: commit changes before producing results.
-Workload/calendar file contents will require their own input provenance in the runner.
 
 ## Layout
 

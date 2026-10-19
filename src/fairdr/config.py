@@ -24,9 +24,16 @@ class FrozenModel(BaseModel):
 
 
 class TenantConfig(FrozenModel):
-    tenant: Annotated[str, Field(min_length=1)]
+    tenant: Annotated[str, Field(pattern=r"^[A-Za-z0-9_.:-]+$")]
     quota_gpus: PositiveInt
     node_ids: tuple[NonnegativeInt, ...]
+
+    @field_validator("node_ids")
+    @classmethod
+    def validate_node_order(cls, value: tuple[int, ...]) -> tuple[int, ...]:
+        if any(left >= right for left, right in zip(value, value[1:], strict=False)):
+            raise ValueError("List node IDs once each, in increasing order")
+        return value
 
 
 class TopologyConfig(FrozenModel):
