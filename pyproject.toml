@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fairdr"
+version = "0.1.0"
+description = "Deterministic GPU demand-response scheduling experiments"
+readme = "README.md"
+requires-python = ">=3.13,<3.14"
+dependencies = ["numpy>=2.2,<3", "pydantic>=2.11,<3", "pyyaml>=6.0.2,<7"]
+
+[dependency-groups]
+analysis = [
+    "ipykernel>=6.29,<8",
+    "matplotlib>=3.9,<4",
+    "nbconvert>=7.16,<8",
+    "pandas>=2.2,<3",
+]
+dev = [
+  "hypothesis>=6.130,<7", "nbstripout>=0.8,<1", "pre-commit>=4.2,<5",
+  "pyright>=1.1.400,<2", "pytest>=8.3,<9", "pytest-xdist>=3.6,<4",
+  "ruff>=0.11,<1", "types-PyYAML>=6.0.12",
+]
+
+[tool.uv]
+default-groups = ["dev"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/fairdr"]
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = [".worktrees", ".cache"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "NPY002", "TID251"]
+
+[tool.ruff.lint.flake8-tidy-imports.banned-api]
+"random".msg = "Draw through fairdr.rng keyed streams; the global random module is banned."
+"numpy.random.seed".msg = "Global NumPy seeding is banned; use fairdr.rng.generator."
+
+[tool.pyright]
+pythonVersion = "3.13"
+typeCheckingMode = "standard"
+include = ["src", "tests", "scripts"]
+venvPath = "."
+venv = ".venv"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-config --strict-markers"
+filterwarnings = ["error"]

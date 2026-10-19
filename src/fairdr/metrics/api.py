@@ -1,0 +1,50 @@
+"""Typed metrics boundary. Values are exact fractions; decimal strings are export only."""
+
+from dataclasses import dataclass
+from fractions import Fraction
+from typing import Protocol
+
+from fairdr.model.records import JobObservation, SimRecords
+
+
+@dataclass(frozen=True, slots=True)
+class AttributionRecord:
+    """Per-job outcome of one event's counterfactual fork over its window."""
+
+    event_id: int
+    job_id: int
+    tenant: str
+    window_end_ms: int
+    attributed_ms: int
+    direct_ms: int
+    indirect_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class PlaceboRecord:
+    """Tenant-level statistic from one placebo branch of one event."""
+
+    event_id: int
+    tenant: str
+    branch: int
+    held_job_id: int
+    statistic_gpu_ms: int
+
+
+@dataclass(frozen=True, slots=True)
+class TenantMetrics:
+    tenant: str
+    direct_gpu_ms: int
+    mean_bounded_slowdown: Fraction
+    attributed_slowdown: Fraction | None
+
+
+class MetricsCalculator(Protocol):
+    def summarize(
+        self,
+        reference: tuple[JobObservation, ...],
+        curtailed: SimRecords,
+        observations: tuple[JobObservation, ...],
+        attributions: tuple[AttributionRecord, ...],
+        placebos: tuple[PlaceboRecord, ...],
+    ) -> tuple[TenantMetrics, ...]: ...
