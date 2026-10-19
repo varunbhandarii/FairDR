@@ -50,6 +50,147 @@ class NodeState(Enum):
 ChargeKind = Literal["pause", "defer", "signal_checkpoint", "restore", "rollback"]
 
 
+class TransitionKind(Enum):
+    """What a transition record describes. The vocabulary is closed; golden data uses the values."""
+
+    JOB_STATE = "job_state"
+    PLAN = "plan"
+    CAP = "cap"
+    NODE = "node"
+    HOLD = "hold"
+    ADMISSION_REJECTED = "admission_rejected"
+    ACTION_REJECTED = "action_rejected"
+
+
+class TransitionReason(Enum):
+    """Why a transition record was written. Each reason belongs to exactly one kind."""
+
+    # Job state changes.
+    ARRIVED = "arrived"
+    ADMITTED = "admitted"
+    CAP_DEFERRED = "cap_deferred"
+    POLICY_DEFERRED = "policy_deferred"
+    DEFERRAL_RECONSIDERED = "deferral_reconsidered"
+    DEFERRAL_CLEARED_BY_POLICY = "deferral_cleared_by_policy"
+    DEFERRAL_CLEARED_AT_CAP_END = "deferral_cleared_at_cap_end"
+    PERIODIC_CHECKPOINT_STARTED = "periodic_checkpoint_started"
+    SIGNAL_CHECKPOINT_STARTED = "signal_checkpoint_started"
+    CHECKPOINT_COMMITTED = "checkpoint_committed"
+    PAUSED_AFTER_CHECKPOINT = "paused_after_checkpoint"
+    PAUSED_WITH_ROLLBACK = "paused_with_rollback"
+    PAUSED_DURING_RESTORE = "paused_during_restore"
+    RESUMED = "resumed"
+    RESTORE_COMPLETED = "restore_completed"
+    COMPLETED = "completed"
+    # Pause plans.
+    PLAN_CREATED = "plan_created"
+    PLAN_CANCELLED_BY_POLICY = "plan_cancelled_by_policy"
+    PLAN_DROPPED_JOB_DONE = "plan_dropped_job_done"
+    PLAN_DROPPED_AT_CAP_END = "plan_dropped_at_cap_end"
+    PLAN_DEADLINE_AUDITED = "plan_deadline_audited"
+    # Curtailment events.
+    EVENT_ANNOUNCED = "event_announced"
+    CAP_STARTED = "cap_started"
+    CAP_ENDED = "cap_ended"
+    # Nodes.
+    NODE_DRAINED = "node_drained"
+    WAKE_STARTED = "wake_started"
+    WAKE_COMPLETED = "wake_completed"
+    WAKE_CANCELLED = "wake_cancelled"
+    # Diagnostic execution holds.
+    HOLD_STARTED = "hold_started"
+    HOLD_ENDED = "hold_ended"
+    # Admissions and resumes that did not happen at a dispatch pass.
+    NO_RESOURCES = "no_resources"
+    OVER_POWER = "over_power"
+    HELD_BY_POLICY = "held_by_policy"
+    RAMP_NOT_ELIGIBLE = "ramp_not_eligible"
+    # Policy actions that were not applied.
+    DUPLICATE_ACTION = "duplicate_action"
+    INVALID_STATE = "invalid_state"
+    OUTSIDE_EVENT = "outside_event"
+    NOT_QUEUE_HEAD = "not_queue_head"
+    CANCEL_TOO_LATE = "cancel_too_late"
+
+
+_R = TransitionReason
+REASON_KIND: dict[TransitionReason, TransitionKind] = {
+    **dict.fromkeys(
+        (
+            _R.ARRIVED,
+            _R.ADMITTED,
+            _R.CAP_DEFERRED,
+            _R.POLICY_DEFERRED,
+            _R.DEFERRAL_RECONSIDERED,
+            _R.DEFERRAL_CLEARED_BY_POLICY,
+            _R.DEFERRAL_CLEARED_AT_CAP_END,
+            _R.PERIODIC_CHECKPOINT_STARTED,
+            _R.SIGNAL_CHECKPOINT_STARTED,
+            _R.CHECKPOINT_COMMITTED,
+            _R.PAUSED_AFTER_CHECKPOINT,
+            _R.PAUSED_WITH_ROLLBACK,
+            _R.PAUSED_DURING_RESTORE,
+            _R.RESUMED,
+            _R.RESTORE_COMPLETED,
+            _R.COMPLETED,
+        ),
+        TransitionKind.JOB_STATE,
+    ),
+    **dict.fromkeys(
+        (
+            _R.PLAN_CREATED,
+            _R.PLAN_CANCELLED_BY_POLICY,
+            _R.PLAN_DROPPED_JOB_DONE,
+            _R.PLAN_DROPPED_AT_CAP_END,
+            _R.PLAN_DEADLINE_AUDITED,
+        ),
+        TransitionKind.PLAN,
+    ),
+    **dict.fromkeys((_R.EVENT_ANNOUNCED, _R.CAP_STARTED, _R.CAP_ENDED), TransitionKind.CAP),
+    **dict.fromkeys(
+        (_R.NODE_DRAINED, _R.WAKE_STARTED, _R.WAKE_COMPLETED, _R.WAKE_CANCELLED),
+        TransitionKind.NODE,
+    ),
+    **dict.fromkeys((_R.HOLD_STARTED, _R.HOLD_ENDED), TransitionKind.HOLD),
+    **dict.fromkeys(
+        (_R.NO_RESOURCES, _R.OVER_POWER, _R.HELD_BY_POLICY, _R.RAMP_NOT_ELIGIBLE),
+        TransitionKind.ADMISSION_REJECTED,
+    ),
+    **dict.fromkeys(
+        (
+            _R.DUPLICATE_ACTION,
+            _R.INVALID_STATE,
+            _R.OUTSIDE_EVENT,
+            _R.NOT_QUEUE_HEAD,
+            _R.CANCEL_TOO_LATE,
+        ),
+        TransitionKind.ACTION_REJECTED,
+    ),
+}
+"""The kind each reason belongs to."""
+
+_S = JobState
+JOB_STATE_CHANGES: dict[TransitionReason, frozenset[tuple[JobState, JobState]]] = {
+    _R.ARRIVED: frozenset({(_S.NOT_ARRIVED, _S.QUEUED)}),
+    _R.ADMITTED: frozenset({(_S.QUEUED, _S.RUNNING)}),
+    _R.CAP_DEFERRED: frozenset({(_S.QUEUED, _S.DEFERRED)}),
+    _R.POLICY_DEFERRED: frozenset({(_S.QUEUED, _S.DEFERRED)}),
+    _R.DEFERRAL_RECONSIDERED: frozenset({(_S.DEFERRED, _S.QUEUED)}),
+    _R.DEFERRAL_CLEARED_BY_POLICY: frozenset({(_S.DEFERRED, _S.QUEUED)}),
+    _R.DEFERRAL_CLEARED_AT_CAP_END: frozenset({(_S.DEFERRED, _S.QUEUED)}),
+    _R.PERIODIC_CHECKPOINT_STARTED: frozenset({(_S.RUNNING, _S.CHECKPOINTING)}),
+    _R.SIGNAL_CHECKPOINT_STARTED: frozenset({(_S.RUNNING, _S.CHECKPOINTING)}),
+    _R.CHECKPOINT_COMMITTED: frozenset({(_S.CHECKPOINTING, _S.RUNNING)}),
+    _R.PAUSED_AFTER_CHECKPOINT: frozenset({(_S.CHECKPOINTING, _S.PAUSED)}),
+    _R.PAUSED_WITH_ROLLBACK: frozenset({(_S.RUNNING, _S.PAUSED), (_S.CHECKPOINTING, _S.PAUSED)}),
+    _R.PAUSED_DURING_RESTORE: frozenset({(_S.RESTORING, _S.PAUSED)}),
+    _R.RESUMED: frozenset({(_S.PAUSED, _S.RESTORING)}),
+    _R.RESTORE_COMPLETED: frozenset({(_S.RESTORING, _S.RUNNING)}),
+    _R.COMPLETED: frozenset({(_S.RUNNING, _S.DONE)}),
+}
+"""Allowed (state_before, state_after) pairs for each job-state reason (simulator.md section 4)."""
+
+
 @dataclass(frozen=True, slots=True)
 class NodeSpec:
     node_id: int
@@ -128,9 +269,11 @@ class DirectCharge:
 
 @dataclass(frozen=True, slots=True)
 class TransitionRecord:
+    """One logged change. Job-state records carry an allowed state pair; others carry none."""
+
     record_id: int
     time_ms: TimeMs
-    kind: str
+    kind: TransitionKind
     event_seq: int
     job_id: int | None
     tenant: str | None
@@ -138,7 +281,7 @@ class TransitionRecord:
     cause_event_id: int | None
     state_before: JobState | None
     state_after: JobState | None
-    reason: str
+    reason: TransitionReason
     allocation_before: Allocation
     allocation_after: Allocation
     power_before_w: PowerW
@@ -147,6 +290,18 @@ class TransitionRecord:
     progress_before_ms: TimeMs | None
     progress_after_ms: TimeMs | None
     saved_progress_ms: TimeMs | None
+
+    def __post_init__(self) -> None:
+        if REASON_KIND[self.reason] is not self.kind:
+            raise ValueError(
+                f"Reason {self.reason.value} does not belong to kind {self.kind.value}"
+            )
+        states = (self.state_before, self.state_after)
+        if self.kind is TransitionKind.JOB_STATE:
+            if states not in JOB_STATE_CHANGES[self.reason]:
+                raise ValueError(f"State change {states} is not allowed for {self.reason.value}")
+        elif states != (None, None):
+            raise ValueError("Only job-state records carry job states")
 
 
 @dataclass(frozen=True, slots=True)
