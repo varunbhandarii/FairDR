@@ -1,8 +1,10 @@
+import hashlib
 import math
 import os
 import subprocess
 import sys
 
+import numpy as np
 import pytest
 
 from fairdr.rng import (
@@ -18,7 +20,10 @@ from fairdr.rng import (
 INTEGER_VECTORS = [
     ((0, "attr.active_power_permille", "venus:1", 0), "2908f2c894ddc26c", (700, 870), 842),
     ((7, "attr.active_power_permille", "venus:1", 0), "6cad97a1cf922807", (700, 870), 793),
-    ((0, "attr.priority_tier", "venus:1", 0), "6cee83ef289dfe46", (0, 2), 1),
+    ((0, "baseline.tenant_tier", "A", 0), "b47231a094d43891", (0, 2), 2),
+    ((0, "baseline.tenant_tier", "B", 0), "8a537c044b2e4876", (0, 2), 0),
+    ((1, "baseline.tenant_tier", "A", 0), "7ab182d0156260f7", (0, 2), 1),
+    ((1, "baseline.tenant_tier", "B", 0), "2701f4bd9659de23", (0, 2), 0),
     ((0, "pred.mix", "venus:1", 0), "a30c6c1827979ca0", (0, 9999), 3808),
     ((0, "placebo.pick", "e3:vcKeu:k0", 0), "c713a24f235af4ca", (0, 4), 0),
 ]
@@ -51,6 +56,20 @@ def test_integer_vectors(
 @pytest.mark.parametrize(("fields", "expected"), NORMAL_VECTORS)
 def test_normal_vectors(fields: tuple[int, str, str, int], expected: float) -> None:
     assert generator(DrawKey(*fields)).standard_normal() == expected
+
+
+def test_bootstrap_resample_stream_is_pinned() -> None:
+    """Generator.integers is not guaranteed stable across NumPy releases; a change fails here."""
+    resamples = generator(DrawKey(0, "boot.resample", "feasibility.S", 0)).integers(
+        0, 30, size=(10_000, 30)
+    )
+    assert resamples.dtype == np.int64
+    assert resamples[0].tolist() == [
+        12, 5, 19, 6, 21, 5, 29, 15, 8, 23, 11, 25, 0, 14, 6,
+        2, 24, 17, 12, 25, 0, 29, 22, 15, 13, 22, 7, 28, 7, 3,
+    ]  # fmt: skip
+    digest = hashlib.sha256(np.ascontiguousarray(resamples, dtype="<i8").tobytes()).hexdigest()
+    assert digest == "0709c6bb2d92e393b351fc1d440bb80c7ffb3aa702564fb7dc14853369b068cf"
 
 
 def test_prediction_error_vector_uses_one_shared_normal() -> None:
