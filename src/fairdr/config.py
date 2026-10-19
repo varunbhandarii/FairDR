@@ -1,5 +1,6 @@
 """Frozen, portable run configuration with strict physical units."""
 
+from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Self
 
@@ -16,7 +17,17 @@ from pydantic import (
 
 type NonnegativeInt = Annotated[StrictInt, Field(ge=0)]
 type PositiveInt = Annotated[StrictInt, Field(gt=0)]
-type NonnegativeFloat = Annotated[float, Field(ge=0, allow_inf_nan=False, strict=True)]
+type NonnegativeDecimal = Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+type PositiveDecimal = Annotated[Decimal, Field(gt=0, allow_inf_nan=False)]
+type PolicyName = Literal[
+    "fairdr",
+    "throughput-greedy",
+    "per-event-proportional",
+    "hypp-cumulative-watts",
+    "astraea-style",
+    "fixed-priority",
+    "round-robin-burden",
+]
 
 
 class FrozenModel(BaseModel):
@@ -55,10 +66,11 @@ class TopologyConfig(FrozenModel):
 
 
 class PowerConfig(FrozenModel):
+    """Node and idle draws. Active draw is per job: TDP times its active-power permille."""
+
     gpu_tdp_w: PositiveInt = 300
     bare_idle_w: NonnegativeInt = 30
     allocated_idle_w: NonnegativeInt = 60
-    active_gpu_w: PositiveInt = 240
     host_w: NonnegativeInt = 560
     waking_node_w: NonnegativeInt = 800
     wake_ms: NonnegativeInt = 300_000
@@ -66,12 +78,18 @@ class PowerConfig(FrozenModel):
 
     @model_validator(mode="after")
     def validate_draws(self) -> Self:
-        if not (self.bare_idle_w <= self.allocated_idle_w <= self.active_gpu_w <= self.gpu_tdp_w):
-            raise ValueError("Require bare idle <= allocated idle <= active <= TDP")
+        if not (self.bare_idle_w <= self.allocated_idle_w <= self.gpu_tdp_w):
+            raise ValueError("Require bare idle <= allocated idle <= TDP")
         return self
 
 
 class CheckpointConfig(FrozenModel):
+    """Defaults the workload adapter writes into each JobSpec; the engine reads JobSpec only.
+
+    The 40 s and 60 s restore values are Lucid's combined checkpoint-plus-restart estimate
+    for jobs of up to 8 GPUs and above, so they already include one checkpoint write.
+    """
+
     interval_ms: PositiveInt | None = 1_800_000
     stall_ms: NonnegativeInt = 3_600
     restore_small_ms: NonnegativeInt = 40_000
@@ -79,19 +97,47 @@ class CheckpointConfig(FrozenModel):
 
 
 class FairDRConfig(FrozenModel):
-    eta: NonnegativeFloat = 1.0
-    lambda_per_gpu_ms: NonnegativeFloat = 0.000001
+    """Scoring parameters shared by FairDR and the greedy-rank baselines.
+
+    Values are exact decimals parsed from their written form, so ranking never depends on
+    binary floating point. Eta is ignored by every policy except FairDR.
+    """
+
+    eta: NonnegativeDecimal = Decimal("1")
+    lambda_per_gpu_ms: NonnegativeDecimal = Decimal("0.000001")
     slowdown_floor_ms: PositiveInt = 10_000
     residual_window: PositiveInt = 32
     residual_min_samples: PositiveInt = 8
-    residual_threshold: Annotated[float, Field(gt=0, allow_inf_nan=False, strict=True)] = 0.25
-    resume_ramp_ms: NonnegativeInt = 0
+    residual_threshold: PositiveDecimal = Decimal("0.25")
+    queue_aware: StrictBool = False
+
+    @field_validator("eta", "lambda_per_gpu_ms", "residual_threshold", mode="before")
+    @classmethod
+    def exact_decimal(cls, value: object) -> object:
+        if isinstance(value, bool):
+            raise ValueError("Booleans are not numbers here")
+        if isinstance(value, float):
+            return Decimal(repr(value))
+        return value
 
     @model_validator(mode="after")
     def validate_window(self) -> Self:
         if self.residual_min_samples > self.residual_window:
             raise ValueError("Residual minimum must fit the observation window")
         return self
+
+
+class PolicyConfig(FrozenModel):
+    """Which curtailment policy runs, with the scoring parameters greedy-rank policies share."""
+
+    name: PolicyName = "fairdr"
+    scoring: FairDRConfig = Field(default_factory=FairDRConfig)
+
+
+class EngineConfig(FrozenModel):
+    """Engine behavior that must be identical under every policy."""
+
+    resume_ramp_ms: NonnegativeInt = 0
 
 
 class EventConfig(FrozenModel):
@@ -115,7 +161,8 @@ class RunConfig(FrozenModel):
     topology: TopologyConfig
     power: PowerConfig = Field(default_factory=PowerConfig)
     checkpoint: CheckpointConfig = Field(default_factory=CheckpointConfig)
-    policy: FairDRConfig = Field(default_factory=FairDRConfig)
+    policy: PolicyConfig = Field(default_factory=PolicyConfig)
+    engine: EngineConfig = Field(default_factory=EngineConfig)
     events: tuple[EventConfig, ...] = ()
     horizon_ms: PositiveInt = 2_246_400_000
 

@@ -26,12 +26,25 @@ checks on Ubuntu and Windows with the deterministic Hypothesis profile. Use
 `uv lock --upgrade` deliberately when updating dependencies and review the lockfile.
 Pre-commit checks lint/format, lock consistency, and strips notebook outputs.
 
+## Data
+
+The Helios trace is downloaded, never committed. `scripts/fetch_helios.py` fetches the
+archive pinned in `data/README.md`, refuses it unless its size and SHA-256 match, and
+extracts it under `data/raw/helios/`. The profile notebook needs the `analysis` group:
+
+```console
+uv run python scripts/fetch_helios.py
+uv run --group analysis jupyter nbconvert --to notebook --execute notebooks/01_helios_profile.ipynb --output-dir data/interim
+```
+
 ## Configuration
 
 `configs/base.yaml` is a starter configuration with illustrative two-tenant topology.
 Supply real workload data and topology before simulation. It is not a measured Helios run.
 YAML loads into frozen Pydantic models; unknown and duplicate keys, fractional integer
 quantities, invalid topology, and overlapping event notice intervals are rejected.
+`policy.name` selects one of seven policies, and `policy.scoring` holds the scoring
+parameters FairDR shares with the greedy-rank baselines as exact decimals.
 
 ```python
 import hashlib

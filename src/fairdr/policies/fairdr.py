@@ -17,12 +17,13 @@ class TenantDebt:
 
 
 @dataclass(frozen=True, slots=True)
-class PolicyState:
+class FairDRState:
+    """Debt ledger, charge cursor and the shared prediction-residual window."""
+
     debts: tuple[TenantDebt, ...]
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
     prediction_fallback: bool
-    pending_resume_ids: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,18 +34,18 @@ class FairDR:
     def name(self) -> str:
         return "fairdr"
 
-    def init_state(self, tenants: Sequence[TenantSpec]) -> PolicyState:
+    def init_state(self, tenants: Sequence[TenantSpec]) -> FairDRState:
         raise NotImplementedError("FairDR policy is not implemented")
 
     def on_signal(
-        self, view: ClusterView, event: CurtailmentEvent, state: PolicyState
-    ) -> tuple[list[Action], PolicyState]:
+        self, view: ClusterView, event: CurtailmentEvent, state: FairDRState
+    ) -> tuple[list[Action], FairDRState]:
         raise NotImplementedError("FairDR policy is not implemented")
 
     def on_headroom(
-        self, view: ClusterView, state: PolicyState
-    ) -> tuple[list[Action], PolicyState]:
+        self, view: ClusterView, state: FairDRState
+    ) -> tuple[list[Action], FairDRState]:
         raise NotImplementedError("FairDR policy is not implemented")
 
-    def on_charge(self, charge: DirectCharge, state: PolicyState) -> PolicyState:
+    def on_charge(self, charge: DirectCharge, state: FairDRState) -> FairDRState:
         raise NotImplementedError("FairDR ledger is not implemented")

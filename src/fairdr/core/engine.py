@@ -1,10 +1,32 @@
 """Public engine contract. All operations await an event-loop implementation."""
 
-from fairdr.model.records import Perturbation
+from dataclasses import dataclass
+from typing import Any
+
+from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
+from fairdr.model.records import JobObservation, NodeSpec, Perturbation, PowerModelSpec, SimRecords
+from fairdr.policies.api import CurtailmentPolicy
+
+
+@dataclass(frozen=True, slots=True)
+class EngineInputs:
+    """Everything a run consumes, materialized before time zero. The engine draws nothing."""
+
+    jobs: tuple[JobSpec, ...]
+    tenants: tuple[TenantSpec, ...]
+    nodes: tuple[NodeSpec, ...]
+    power: PowerModelSpec
+    events: tuple[CurtailmentEvent, ...]
+    resume_ramp_ms: int
+    horizon_ms: int
 
 
 class Sim:
-    """Opaque mutable engine state, including policy state, heap, and counters."""
+    """Opaque mutable engine state, including policy state, heap, and counters.
+
+    A Sim holds an immutable reference to its policy and the policy's configuration
+    identity; both are part of the digest, so a fork always continues the same policy.
+    """
 
     now_ms: int
 
@@ -26,15 +48,30 @@ class InvalidInputError(ValueError):
 
 
 class InvalidActionError(ValueError):
-    """Policy returned an invalid or conflicting action."""
+    """Policy returned a structurally invalid action, such as an unknown job."""
 
 
 class InvalidForkError(ValueError):
     """The requested intervention cannot be applied at this snapshot."""
 
 
+def create_sim(inputs: EngineInputs, policy: CurtailmentPolicy[Any]) -> Sim:
+    """Validate inputs, schedule arrivals and calendar events at time zero, and bind policy."""
+    raise NotImplementedError("The simulator engine is not implemented")
+
+
 def run_until(sim: Sim, t_ms: int) -> Sim:
     """Advance to t_ms, leaving events exactly at t_ms pending."""
+    raise NotImplementedError("The simulator engine is not implemented")
+
+
+def records(sim: Sim, *, after_record_id: int | None = None) -> SimRecords:
+    """Records with record_id greater than after_record_id, read at a run_until boundary."""
+    raise NotImplementedError("The simulator engine is not implemented")
+
+
+def observe_jobs(sim: Sim) -> tuple[JobObservation, ...]:
+    """Offline per-job state, including the pending charge slice; for metrics only."""
     raise NotImplementedError("The simulator engine is not implemented")
 
 

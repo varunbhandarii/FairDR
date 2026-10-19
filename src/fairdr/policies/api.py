@@ -16,8 +16,15 @@ from fairdr.model.records import (
 
 @dataclass(frozen=True, slots=True)
 class JobView:
+    """One live job (QUEUED through RESTORING); DONE and NOT_ARRIVED jobs are omitted.
+
+    ``pause_cause_event_id`` is set for every PAUSED job. ``submit_ms`` with ``job_id``
+    gives the tenant's FIFO order. True service and future completions are never visible.
+    """
+
     job_id: int
     tenant: str
+    submit_ms: int
     gpus: int
     state: JobState
     power_w: int
@@ -47,7 +54,18 @@ class CompletionObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class TenantUsageView:
+    """Cumulative useful GPU-milliseconds a tenant has attained, including finished jobs."""
+
+    tenant: str
+    attained_gpu_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class ClusterView:
+    """Policy-visible state at one callback. ``new_completions`` holds only the completions
+    since the previous callback, ordered by (completed_ms, job_id)."""
+
     now_ms: int
     power_w: int
     cap_w: int | None
@@ -60,7 +78,8 @@ class ClusterView:
     announced_target_w: int | None
     drain_empty_nodes: bool
     active_event: CurtailmentEvent | None
-    completions: tuple[CompletionObservation, ...]
+    new_completions: tuple[CompletionObservation, ...]
+    tenant_usage: tuple[TenantUsageView, ...]
     resume_ramp_ms: int
 
 
@@ -79,7 +98,15 @@ class Resume:
     job_id: int
 
 
-type Action = Pause | Defer | Resume
+@dataclass(frozen=True, slots=True)
+class CancelPause:
+    """Withdraw a pending pause plan before its signal checkpoint begins, or before its
+    deadline if no checkpoint is planned. Each policy decides which plans to withdraw."""
+
+    job_id: int
+
+
+type Action = Pause | Defer | Resume | CancelPause
 
 
 class CurtailmentPolicy[State](Protocol):
