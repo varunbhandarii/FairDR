@@ -52,3 +52,8 @@ venv = ".venv"
 testpaths = ["tests"]
 addopts = "-ra --strict-config --strict-markers"
 filterwarnings = ["error"]
+markers = [
+  "slow: long-running properties and model exploration",
+  "data: requires the local Helios archive or materialized inputs",
+  "integration: requires implemented teammate components",
+]
