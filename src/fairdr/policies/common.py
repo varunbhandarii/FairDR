@@ -14,18 +14,32 @@ RANK_DIGITS = 24
 """Significant digits kept when ranking scores; ties then break on (tenant bytes, job_id)."""
 
 
-def projected_reserved_w(view: ClusterView, selection: Sequence[int], *, deadline_ms: int) -> int:
+def projected_reserved_w(
+    view: ClusterView,
+    selection: Sequence[int],
+    *,
+    deadline_ms: int,
+    exclude_plan_job_ids: Sequence[int] = (),
+) -> int:
     """Reserved facility draw at the deadline if every job in ``selection`` were paused.
 
     Starts from reserved power with all existing plans and wakes, credits no predicted
     completions, and applies the deterministic drain rule while the projection exceeds the
     announced target. The engine's admission guard uses this same function.
+    ``exclude_plan_job_ids`` withdraws only the listed existing plans from this preview;
+    an explicitly selected job remains selected even when its old plan is excluded.
+    Plans with a deadline later than ``deadline_ms`` have no effect on this preview.
     """
     raise NotImplementedError("The shared power preview is not implemented")
 
 
 def marginal_relief_w(
-    view: ClusterView, selection: Sequence[int], job_id: int, *, deadline_ms: int
+    view: ClusterView,
+    selection: Sequence[int],
+    job_id: int,
+    *,
+    deadline_ms: int,
+    exclude_plan_job_ids: Sequence[int] = (),
 ) -> int:
     """Reduction in projected reserved draw from adding ``job_id`` to ``selection``."""
     raise NotImplementedError("The shared power preview is not implemented")

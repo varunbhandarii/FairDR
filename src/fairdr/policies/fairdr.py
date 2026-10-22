@@ -17,6 +17,20 @@ class TenantDebt:
 
 
 @dataclass(frozen=True, slots=True)
+class TenantIntervalUsage:
+    """Quota GPUs already counted for one tenant's current aligned charge interval.
+
+    Rollback charges neither consume these GPUs nor replace the interval. The engine
+    delivers concurrent slot-time slices with identical interval boundaries consecutively.
+    """
+
+    tenant: str
+    interval_start_ms: int
+    interval_end_ms: int
+    counted_gpus: int
+
+
+@dataclass(frozen=True, slots=True)
 class FairDRState:
     """Debt ledger, charge cursor and the shared prediction-residual window."""
 
@@ -24,6 +38,7 @@ class FairDRState:
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
     prediction_fallback: bool
+    interval_usage: tuple[TenantIntervalUsage, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
