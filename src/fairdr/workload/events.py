@@ -4,8 +4,7 @@ import csv
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-
-from fairdr.model.records import TransitionRecord
+from typing import Protocol
 
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
@@ -81,8 +80,21 @@ def target_from_reference(
     return (reference_power_w * (1000 - depth_permille)) // 1000
 
 
+class PowerTransition(Protocol):
+    """Fields required to extract reference power."""
+
+    @property
+    def time_ms(self) -> int: ...
+
+    @property
+    def record_id(self) -> int: ...
+
+    @property
+    def power_after_w(self) -> int: ...
+
+
 def reference_power_at(
-    transitions: Iterable[TransitionRecord],
+    transitions: Iterable[PowerTransition],
     start_ms: int,
     initial_power_w: int,
 ) -> int:

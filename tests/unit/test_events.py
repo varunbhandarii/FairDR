@@ -1,5 +1,5 @@
 import csv
-from types import SimpleNamespace
+from dataclasses import dataclass
 
 import pytest
 
@@ -11,6 +11,13 @@ from fairdr.workload.events import (
     target_from_reference,
     write_calibrated_events_csv,
 )
+
+
+@dataclass(frozen=True)
+class FakeTransition:
+    time_ms: int
+    record_id: int
+    power_after_w: int
 
 
 def test_two_day_calendar():
@@ -82,9 +89,9 @@ def test_invalid_depth():
 
 def test_reference_power_uses_last_prior_transition():
     transitions = [
-        SimpleNamespace(time_ms=100, record_id=1, power_after_w=900),
-        SimpleNamespace(time_ms=200, record_id=2, power_after_w=800),
-        SimpleNamespace(time_ms=300, record_id=3, power_after_w=700),
+        FakeTransition(time_ms=100, record_id=1, power_after_w=900),
+        FakeTransition(time_ms=200, record_id=2, power_after_w=800),
+        FakeTransition(time_ms=300, record_id=3, power_after_w=700),
     ]
 
     assert reference_power_at(transitions, 250, 1000) == 800
@@ -92,8 +99,8 @@ def test_reference_power_uses_last_prior_transition():
 
 def test_reference_power_excludes_start_timestamp():
     transitions = [
-        SimpleNamespace(time_ms=100, record_id=1, power_after_w=900),
-        SimpleNamespace(time_ms=200, record_id=2, power_after_w=800),
+        FakeTransition(time_ms=100, record_id=1, power_after_w=900),
+        FakeTransition(time_ms=200, record_id=2, power_after_w=800),
     ]
 
     assert reference_power_at(transitions, 200, 1000) == 900
@@ -101,7 +108,7 @@ def test_reference_power_excludes_start_timestamp():
 
 def test_reference_power_falls_back_to_initial():
     transitions = [
-        SimpleNamespace(time_ms=300, record_id=1, power_after_w=700),
+        FakeTransition(time_ms=300, record_id=1, power_after_w=700),
     ]
 
     assert reference_power_at(transitions, 200, 1000) == 1000
@@ -109,9 +116,9 @@ def test_reference_power_falls_back_to_initial():
 
 def test_reference_power_handles_unsorted_transitions():
     transitions = [
-        SimpleNamespace(time_ms=300, record_id=3, power_after_w=700),
-        SimpleNamespace(time_ms=100, record_id=1, power_after_w=900),
-        SimpleNamespace(time_ms=200, record_id=2, power_after_w=800),
+        FakeTransition(time_ms=300, record_id=3, power_after_w=700),
+        FakeTransition(time_ms=100, record_id=1, power_after_w=900),
+        FakeTransition(time_ms=200, record_id=2, power_after_w=800),
     ]
 
     assert reference_power_at(transitions, 250, 1000) == 800
@@ -122,12 +129,12 @@ def test_calibrate_targets():
 
     def fake_reference_runner(seed):
         transitions = [
-            SimpleNamespace(
+            FakeTransition(
                 time_ms=40_000_000,
                 record_id=1,
                 power_after_w=100_000 + seed * 1000,
             ),
-            SimpleNamespace(
+            FakeTransition(
                 time_ms=120_000_000,
                 record_id=2,
                 power_after_w=80_000 + seed * 1000,
