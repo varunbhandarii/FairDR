@@ -2,18 +2,26 @@
 behavior is not implemented yet raises NotImplementedError. Greedy-rank baselines call
 fairdr.policies.common, never a copy of it."""
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
 from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
-from fairdr.model.records import DirectCharge
+from fairdr.model.records import DirectCharge, JobState
 from fairdr.policies import common
-from fairdr.policies.api import Action, ClusterView, CompletionObservation
+from fairdr.policies.api import (
+    Action,
+    CancelPause,
+    ClusterView,
+    CompletionObservation,
+    Pause,
+    Resume,
+)
 
 _NOT_IMPLEMENTED = "Baseline behavior is not implemented"
 _CHARGE_KINDS = ("pause", "defer", "signal_checkpoint", "restore", "rollback")
+_ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,6 +120,51 @@ def _observe(view: ClusterView, state: GreedyState, config: FairDRConfig) -> Gre
 
 def _unit_weights(view: ClusterView) -> dict[str, Decimal]:
     return {tenant.tenant: Decimal(1) for tenant in view.tenants}
+
+
+def _headroom_actions(
+    view: ClusterView,
+    select: Callable[[ClusterView, int, int], tuple[int, ...]],
+    resume_order: Callable[[ClusterView], tuple[int, ...]],
+) -> list[Action]:
+    """The shared headroom skeleton (baselines section 2.5) for a baseline with its own
+    victim order and resume order. It follows common.headroom_actions step for step:
+    during notice, re-prune this event's withdrawable plans with FairDR's prune and cancel
+    the dropped ones; if the projection still exceeds the target, return only those
+    cancellations and Pause actions for new victims; otherwise also request every
+    eligible resume. Outside an event it only requests resumes.
+    """
+    event = view.active_event
+    if event is None or view.now_ms >= event.end_ms:
+        return [Resume(job_id) for job_id in resume_order(view)]
+    actions: list[Action] = []
+    deadline = max(view.now_ms, event.start_ms)
+    if view.now_ms < event.start_ms:
+        cancellable = tuple(
+            plan.job_id
+            for plan in view.pause_plans
+            if plan.cause_event_id == event.event_id
+            and view.now_ms
+            < (
+                plan.checkpoint_begin_ms
+                if plan.checkpoint_begin_ms is not None
+                else plan.deadline_ms
+            )
+        )
+        base = replace(
+            view,
+            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
+        )
+        kept = common.prune(base, cancellable, target_w=event.target_w, deadline_ms=deadline)
+        cancelled = set(cancellable).difference(kept)
+        actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
+        view = replace(
+            view,
+            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancelled),
+        )
+    if common.projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
+        return [*actions, *(Pause(job_id) for job_id in select(view, event.target_w, deadline))]
+    return [*actions, *(Resume(job_id) for job_id in resume_order(view))]
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,28 +299,82 @@ class FixedPriority:
         names = [entry.tenant.encode("utf-8") for entry in self.tenant_tiers]
         if names != sorted(set(names)):
             raise ValueError("Tenant tiers must be unique and sorted by tenant UTF-8 bytes")
-        if any(not 0 <= entry.tier <= 2 for entry in self.tenant_tiers):
+        if any(
+            type(entry.tier) is not int or not 0 <= entry.tier <= 2 for entry in self.tenant_tiers
+        ):
             raise ValueError("Tenant tiers must be integers from 0 to 2")
 
     @property
     def name(self) -> str:
         return "fixed-priority"
 
+    def _tier(self, tenant: str) -> int:
+        for entry in self.tenant_tiers:
+            if entry.tenant == tenant:
+                return entry.tier
+        raise ValueError(f"Tenant {tenant!r} has no priority tier")
+
     def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        _require_tenants(tenants)
+        for tenant in tenants:
+            self._tier(tenant.tenant)
+        return ChargeCursorState(None)
+
+    def _select(self, view: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+        """Lowest tier first, then largest marginal relief, tenant bytes and job_id; only
+        positive relief; rescored after each pick, then FairDR's prune."""
+        planned = {plan.job_id for plan in view.pause_plans}
+        candidates = [
+            job for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
+        ]
+        selected: list[int] = []
+        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+            ranked = []
+            for job in candidates:
+                if job.job_id in selected:
+                    continue
+                relief = common.marginal_relief_w(
+                    view, selected, job.job_id, deadline_ms=deadline_ms
+                )
+                if relief > 0:
+                    key = (self._tier(job.tenant), -relief, job.tenant.encode("utf-8"), job.job_id)
+                    ranked.append((key, job.job_id))
+            if not ranked:
+                break
+            selected.append(min(ranked)[1])
+        return common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+
+    def _resume_order(self, view: ClusterView) -> tuple[int, ...]:
+        """Eligible PAUSED jobs (no pending plan), highest tier first, then
+        (state_enter_ms, tenant bytes, job_id)."""
+        planned = {plan.job_id for plan in view.pause_plans}
+        eligible = [
+            job for job in view.jobs if job.state is JobState.PAUSED and job.job_id not in planned
+        ]
+        eligible.sort(
+            key=lambda job: (
+                -self._tier(job.tenant),
+                job.state_enter_ms,
+                job.tenant.encode("utf-8"),
+                job.job_id,
+            )
+        )
+        return tuple(job.job_id for job in eligible)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected = self._select(view, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return _headroom_actions(view, self._select, self._resume_order), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return ChargeCursorState(_charge_cursor(charge, state.last_charge_record_id))
 
 
 @dataclass(frozen=True, slots=True)
