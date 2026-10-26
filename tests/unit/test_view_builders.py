@@ -149,7 +149,7 @@ def test_random_views_are_consistent_with_the_shared_preview(view: ClusterView) 
             assert relief == job.freeable_w
 
 
-@given(cluster_views(phase="notice"))
+@given(cluster_views(status="notice"))
 def test_notice_views_announce_and_plan_only_live_gangs(view: ClusterView) -> None:
     assert view.active_event is not None and view.cap_w is None
     assert view.announced_target_w == view.active_event.target_w
@@ -157,13 +157,13 @@ def test_notice_views_announce_and_plan_only_live_gangs(view: ClusterView) -> No
     assert all(states[plan.job_id] in ALLOCATED for plan in view.pause_plans)
 
 
-@given(cluster_views(phase="active"))
+@given(cluster_views(status="active"))
 def test_active_views_cap_without_plans(view: ClusterView) -> None:
     assert view.active_event is not None and view.cap_w == view.active_event.target_w
     assert view.pause_plans == ()
 
 
-@given(cluster_views(phase="none"))
+@given(cluster_views(status="none"))
 def test_event_free_views_have_no_deferrals(view: ClusterView) -> None:
     assert view.active_event is None and view.cap_w is None
     assert all(job.state is not JobState.DEFERRED for job in view.jobs)

@@ -41,7 +41,8 @@ LIVE = ALLOCATED | {JobState.QUEUED, JobState.DEFERRED, JobState.PAUSED}
 TENANT_NAMES = ("A", "B", "C", "Z9", "a", "b", "vcJsw", "vcKeu")
 """Mixed case, so UTF-8 byte order differs from case-insensitive order."""
 
-type Phase = Literal["none", "notice", "active"]
+type EventStatus = Literal["none", "notice", "active"]
+"""Whether a view has no event, an announced one, or an active one."""
 
 
 def active_gpu_w(permille: int, power: PowerModelSpec = POWER) -> int:
@@ -273,7 +274,7 @@ def check_view(view: ClusterView) -> None:
 
     Checks what policies rely on and what the engine's view guarantees: one allocation
     entry per live job, slots and allocations that name each other, node and facility draw
-    recomputed from slots, the event phase, and plans that name allocated jobs.
+    recomputed from slots, the event status, and plans that name allocated jobs.
     """
     names = [spec.tenant for spec in view.tenants]
     _require(len(names) == len(set(names)) > 0, "Tenant names must be nonempty and unique")
@@ -449,7 +450,7 @@ def check_view(view: ClusterView) -> None:
 def cluster_views(
     draw: st.DrawFn,
     *,
-    phase: Phase | None = None,
+    status: EventStatus | None = None,
     tenant_specs: Sequence[TenantSpec] | None = None,
     max_tenants: int = 3,
     max_nodes: int = 2,
@@ -481,8 +482,8 @@ def cluster_views(
         allocated_idle_w=draw(st.integers(bare, 120)),
         host_w=draw(st.sampled_from((0, 560))),
     )
-    chosen: Phase = (
-        phase if phase is not None else draw(st.sampled_from(("notice", "active", "none")))
+    chosen: EventStatus = (
+        status if status is not None else draw(st.sampled_from(("notice", "active", "none")))
     )
     notice = draw(st.integers(0, 10**8))
     start = notice + draw(st.integers(1 if chosen == "notice" else 0, 7_200_000))
