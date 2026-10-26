@@ -9,6 +9,11 @@
 /src/fairdr/experiments/ @goffycoder
 /src/fairdr/rng.py @goffycoder
 /tests/golden/ @goffycoder
+/tests/fixtures/ @kailash-anand
+/tests/stateful/ @kailash-anand
 /src/fairdr/policies/ @kailash-anand @varunbhandarii
 /src/fairdr/policies/fairdr.py @varunbhandarii
+/src/fairdr/policies/common.py @varunbhandarii @kailash-anand
+/src/fairdr/experiments/inputs.py @varunbhandarii @goffycoder
+/src/fairdr/experiments/single.py @varunbhandarii @goffycoder
 /.github/ @varunbhandarii
