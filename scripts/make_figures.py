@@ -20,7 +20,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from fairdr.metrics.stats import mean, paired_bootstrap
+from fairdr.metrics.stats import paired_bootstrap
 
 HOUR_MS = 3_600_000
 
@@ -47,20 +47,35 @@ def slowdown_series(rows: Sequence[dict[str, Any]]) -> dict[str, dict[str, list[
 
 
 def event_burden(rows: Sequence[dict[str, Any]]) -> dict[str, dict[int, dict[str, Fraction]]]:
-    """{policy: {event: {tenant: seed mean of that event's D_u, in ms}}}."""
-    values: dict[str, dict[int, dict[str, list[Fraction]]]] = defaultdict(
-        lambda: defaultdict(lambda: defaultdict(list))
-    )
+    """{policy: {event: {tenant: seed mean of that event's D_u, in ms}}}.
+
+    A seed in which an event charged a tenant nothing counts as zero, so every mean is over
+    all of the policy's seeds.
+    """
+    by_policy: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
-        for event_id, burden in row["direct_by_event"].items():
-            values[row["policy"]][event_id][row["tenant"]].append(burden)
-    return {
-        policy: {
-            event_id: {tenant: mean(seeds) for tenant, seeds in tenants.items()}
-            for event_id, tenants in sorted(events.items())
+        by_policy[row["policy"]].append(row)
+    result: dict[str, dict[int, dict[str, Fraction]]] = {}
+    for policy, policy_rows in sorted(by_policy.items()):
+        events = sorted({event_id for row in policy_rows for event_id in row["direct_by_event"]})
+        tenants = sorted({row["tenant"] for row in policy_rows}, key=lambda t: t.encode("utf-8"))
+        seeds = len({row["seed"] for row in policy_rows})
+        result[policy] = {
+            event_id: {
+                tenant: sum(
+                    (
+                        row["direct_by_event"].get(event_id, Fraction(0))
+                        for row in policy_rows
+                        if row["tenant"] == tenant
+                    ),
+                    Fraction(0),
+                )
+                / seeds
+                for tenant in tenants
+            }
+            for event_id in events
         }
-        for policy, events in sorted(values.items())
-    }
+    return result
 
 
 def make_figures(analysis: Path, out: Path) -> list[Path]:

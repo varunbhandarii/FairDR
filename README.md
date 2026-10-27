@@ -30,31 +30,36 @@ Pre-commit checks lint/format, lock consistency, and strips notebook outputs.
 The `randomized` Hypothesis profile explores 1,000 examples per property without
 derandomization. Run it locally by setting `HYPOTHESIS_PROFILE=randomized`, then running
 `uv run pytest tests/property`. The Randomized properties workflow also runs on both
-operating systems and can be dispatched manually. An explicitly skipped integration
-property identifies the missing throughput-greedy adapter until that component merges.
+operating systems and can be dispatched manually.
 
-## Single-run execution
+## Running the burden-spread study
 
-Inspect the command with `uv run python scripts/run_single.py --help`. Once the workload
-adapter and engine are available, run a materialized scenario from a clean, committed
-checkout:
+From a clean, committed checkout with the Helios archive fetched:
 
 ```console
-uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --reference --seed 0
-uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --events data/interim/events_venus_top5_2day.csv --policy fairdr --seed 0
+uv run python scripts/materialize_helios.py
+for seed in $(seq 0 29); do uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --reference --policy throughput-greedy --seed $seed; done
+uv run python scripts/calibrate_venus.py
+for seed in $(seq 0 29); do for policy in throughput-greedy fairdr; do uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --events data/interim/events_venus_top5_2day.csv --policy $policy --seed $seed; done; done
+uv run python scripts/analyze_burden_spread.py data/results --slice data/interim/venus_top5_20200921.csv --identity passed --out data/interim/burden-analysis
+uv run --group analysis python scripts/make_figures.py data/interim/burden-analysis --out data/interim/burden-figures
 ```
 
-The scenario, seed-free slice and per-seed calibrated calendar come from the workload
-component. The supported model requires draining disabled, periodic checkpoint interval
-`null`, and zero resume ramp. The driver rejects unsupported options explicitly. It binds
-the supplied calendar into the effective configuration and verifies jobs against the
-hashed slice before calling the engine at the half-open horizon.
+The materializer writes the seed-free slice and its sidecar, and checks the recorded counts.
+Each reference run is the scenario with an empty calendar; calibration reads one reference
+per seed from `data/results` and writes each event's target as 75 percent of the reference
+draw just before the event starts. The analysis reads every run under `data/results`, which
+must hold run folders only, and needs `--identity` to state the outcome of
+`tests/property/test_identity_runs.py` at the analysed commit. `uv run python
+scripts/replay_fidelity.py data/results/<reference run>` compares a reference replay's queue
+times with the recorded trace, per tenant.
 
-Exports under `data/results/<first-16-run-ID-characters>/` contain a manifest and raw
-transition, charge, violation and observation CSVs, with LF endings and integer physical
-values. Existing exports are never overwritten. The metrics layer can supply exact
-`TenantMetrics` to `fairdr.experiments.output.write_result`; until then, the manifest
-marks metrics as `not_computed` and no metrics file or statistical validity claim is made.
+The supported model requires draining disabled, periodic checkpoint interval `null` and zero
+resume ramp; the driver rejects other options. It binds the supplied calendar into the
+effective configuration and verifies jobs against the hashed slice. Exports under
+`data/results/<first-16-run-ID-characters>/` contain a manifest and raw transition, charge,
+violation and observation CSVs with LF endings and integer physical values; existing exports
+are never overwritten.
 
 ## Data
 

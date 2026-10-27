@@ -51,7 +51,7 @@ def test_series_and_event_means(tmp_path: Path) -> None:
     burden = script.event_burden(rows)
     assert burden["throughput-greedy"] == {
         1: {"A": 0, "B": Fraction(7_380_000 + 3_600_000, 2)},
-        2: {"A": 60_000},
+        2: {"A": 30_000, "B": 0},
     }
     assert burden["fairdr"] == {1: {"A": 0, "B": 0}}
 

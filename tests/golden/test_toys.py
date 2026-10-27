@@ -1,8 +1,7 @@
 """Toy oracles: the engine and policies must reproduce the hand-written golden files exactly.
 
 The CSV files beside this module are transcribed by hand from the toy instances and are
-never written by code; there is no regeneration path. A change to one needs the oracle
-owner's approval and the matching edit to the toy instances. Comparisons are exact.
+never written by code; there is no regeneration path. Comparisons are exact.
 """
 
 import csv

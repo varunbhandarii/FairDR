@@ -69,15 +69,11 @@ def test_eta_zero_matches_unit_weight_contract_even_with_unequal_debt(
 
 @pytest.mark.integration
 @given(policy_views())
-def test_eta_zero_matches_teammate_throughput_greedy_adapter(value: ClusterView) -> None:
-    """Automatically becomes a live cross-policy property when the baseline merges."""
+def test_eta_zero_matches_throughput_greedy(value: ClusterView) -> None:
     config = FairDRConfig(eta=Decimal(0))
     fairdr = FairDR(config)
     greedy = ThroughputGreedy(config)
-    try:
-        greedy_state = greedy.init_state(value.tenants)
-    except NotImplementedError:
-        pytest.skip("ThroughputGreedy implementation has not been supplied by its owner")
+    greedy_state = greedy.init_state(value.tenants)
     assert value.active_event is not None
     assert (
         fairdr.on_signal(value, value.active_event, fairdr.init_state(value.tenants))[0]

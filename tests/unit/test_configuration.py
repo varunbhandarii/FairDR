@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from fairdr.config import RunConfig, load_config
+from fairdr.config import FairDRConfig, RunConfig, load_config
 from fairdr.experiments.identity import canonical_config, make_run_identity
 
 BASE = Path(__file__).resolve().parents[2] / "configs" / "base.yaml"
@@ -165,3 +165,9 @@ def test_node_ids_are_listed_once_in_increasing_order(nodes: list[int]) -> None:
         RunConfig.model_validate(
             {"topology": {"tenants": [{"tenant": "A", "quota_gpus": 16, "node_ids": nodes}]}}
         )
+
+
+def test_signed_zero_scoring_parameters_share_one_identity() -> None:
+    negative = FairDRConfig.model_validate({"eta": "-0", "lambda_per_gpu_ms": "-0.0"})
+    positive = FairDRConfig.model_validate({"eta": "0", "lambda_per_gpu_ms": "0"})
+    assert negative.model_dump() == positive.model_dump()

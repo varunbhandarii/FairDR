@@ -2,7 +2,6 @@
 
 import argparse
 import csv
-from importlib import import_module
 from pathlib import Path
 from typing import get_args
 
@@ -10,6 +9,7 @@ from fairdr.config import PolicyName, RunConfig, load_config
 from fairdr.experiments.output import write_result
 from fairdr.experiments.single import run
 from fairdr.model.inputs import CurtailmentEvent
+from fairdr.workload.adapter import HeliosSliceAdapter
 
 
 def main() -> None:
@@ -54,17 +54,8 @@ def main() -> None:
                 )
                 if not events:
                     raise ValueError("No calibrated events found for the selected seed")
-        try:
-            adapter_module = import_module("fairdr.workload.adapter")
-        except ModuleNotFoundError as error:
-            if error.name != "fairdr.workload.adapter":
-                raise
-            raise NotImplementedError(
-                "The workload owner's HeliosSliceAdapter has not been supplied"
-            ) from error
         quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
-
-        jobs = adapter_module.HeliosSliceAdapter(quotas).load(
+        jobs = HeliosSliceAdapter(quotas, config.checkpoint).load(
             Path(config.workload_path),
             root_seed=config.root_seed,
         )

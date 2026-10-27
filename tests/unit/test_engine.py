@@ -21,7 +21,13 @@ from fairdr.core.engine import (
 )
 from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
-from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
+from fairdr.model.records import (
+    DirectCharge,
+    JobState,
+    NodeSpec,
+    PowerModelSpec,
+    TransitionReason,
+)
 from fairdr.policies.api import Action, ClusterView, Pause, Resume
 from fairdr.policies.fairdr import FairDR
 
@@ -233,3 +239,138 @@ def test_fourteen_gpu_job_uses_one_whole_node_and_best_fit_remainder() -> None:
         [(0, slot) for slot in range(8)] + [(1, slot) for slot in range(6)]
     )
     check(sim)
+
+
+def _single_tenant(
+    jobs: tuple[JobSpec, ...],
+    events: tuple[CurtailmentEvent, ...],
+    *,
+    node_gpus: int = 8,
+    nodes: int = 1,
+) -> EngineInputs:
+    node_ids = tuple(range(nodes))
+    return EngineInputs(
+        jobs,
+        (TenantSpec("A", node_gpus * nodes, node_ids),),
+        tuple(NodeSpec(node_id, "A", node_gpus) for node_id in node_ids),
+        PowerModelSpec(300, 30, 30, 0, 0, 0, False),
+        events,
+        0,
+        1_000 * MINUTE,
+    )
+
+
+def test_job_restoring_at_notice_takes_the_signal_checkpoint_when_running_at_d_minus_s() -> None:
+    events = (
+        CurtailmentEvent(1, 10 * MINUTE, 20 * MINUTE, 30 * MINUTE, 1_000),
+        CurtailmentEvent(2, 31 * MINUTE, 40 * MINUTE, 50 * MINUTE, 1_000),
+    )
+    sim = create_sim(_single_tenant((_job(1, "A", 8, 600 * MINUTE),), events), PauseOnePolicy())
+    run_until(sim, 60 * MINUTE)
+    job = observe_jobs(sim)[0]
+    assert job.rollback_ms == 0
+    signal = [
+        (charge.cause_event_id, charge.interval_start_ms, charge.interval_end_ms)
+        for charge in records(sim).charges
+        if charge.kind == "signal_checkpoint"
+    ]
+    assert signal == [(1, 19 * MINUTE, 20 * MINUTE), (2, 39 * MINUTE, 40 * MINUTE)]
+    check(sim)
+
+
+@dataclass(frozen=True)
+class PauseOnHeadroomPolicy(PassivePolicy):
+    """Pauses job 2 from the first headroom callback during an active cap; logs callback times."""
+
+    @property
+    def name(self) -> str:
+        return "pause-on-headroom-test"
+
+    def on_headroom(
+        self, view: ClusterView, state: tuple[int, ...]
+    ) -> tuple[list[Action], tuple[int, ...]]:
+        running = any(job.job_id == 2 and job.state is JobState.RUNNING for job in view.jobs)
+        actions: list[Action] = [Pause(2)] if view.active_event is not None and running else []
+        return actions, (*state, view.now_ms)
+
+
+def test_pause_returned_during_an_active_cap_executes_within_the_dispatch_pass() -> None:
+    events = (CurtailmentEvent(1, 10 * MINUTE, 10 * MINUTE, 30 * MINUTE, 1_000_000),)
+    jobs = (
+        _job(1, "A", 4, 100 * MINUTE),
+        _job(2, "A", 4, 100 * MINUTE),
+        _job(3, "A", 4, 100 * MINUTE, submit=1),
+    )
+    sim = create_sim(_single_tenant(jobs, events), PauseOnHeadroomPolicy())
+    run_until(sim, 10 * MINUTE + 1)
+    calls = [time for time in sim.policy_state if time == 10 * MINUTE]
+    assert calls == [10 * MINUTE]
+    observed = {job.job_id: job for job in observe_jobs(sim)}
+    assert observed[2].state is JobState.PAUSED
+    assert observed[3].first_start_ms == 10 * MINUTE
+    rejected_at_release = [
+        record
+        for record in records(sim).transitions
+        if record.time_ms == 10 * MINUTE and record.reason is TransitionReason.NO_RESOURCES
+    ]
+    assert rejected_at_release == []
+    check(sim)
+
+
+def test_nothing_may_be_scheduled_exactly_at_the_horizon() -> None:
+    late_event = (CurtailmentEvent(1, 10 * MINUTE, 20 * MINUTE, 1_000 * MINUTE, 1_000),)
+    with pytest.raises(InvalidInputError):
+        create_sim(_single_tenant((_job(1, "A", 8, MINUTE),), late_event), PassivePolicy())
+    late_job = (_job(1, "A", 8, MINUTE, submit=1_000 * MINUTE),)
+    with pytest.raises(InvalidInputError):
+        create_sim(_single_tenant(late_job, ()), PassivePolicy())
+
+
+def test_placement_uses_the_node_width() -> None:
+    jobs = (_job(1, "A", 6, 10 * MINUTE), _job(2, "A", 12, 10 * MINUTE, submit=1))
+    sim = create_sim(_single_tenant(jobs, (), node_gpus=4, nodes=3), PassivePolicy())
+    run_until(sim, 100 * MINUTE)
+    assert [job.finish_ms for job in observe_jobs(sim)] == [10 * MINUTE, 20 * MINUTE]
+    mixed = _single_tenant((_job(1, "A", 4, MINUTE),), (), node_gpus=4, nodes=2)
+    mixed = EngineInputs(
+        mixed.jobs,
+        (TenantSpec("A", 12, (0, 1)),),
+        (NodeSpec(0, "A", 4), NodeSpec(1, "A", 8)),
+        mixed.power,
+        (),
+        0,
+        mixed.horizon_ms,
+    )
+    with pytest.raises(InvalidInputError):
+        create_sim(mixed, PassivePolicy())
+
+
+@dataclass(frozen=True)
+class KeyErrorPolicy(PassivePolicy):
+    @property
+    def name(self) -> str:
+        return "key-error-test"
+
+    def on_signal(
+        self, view: ClusterView, event: CurtailmentEvent, state: tuple[int, ...]
+    ) -> tuple[list[Action], tuple[int, ...]]:
+        raise KeyError("policy bug")
+
+
+def test_policy_errors_are_not_reported_as_unsupported_events() -> None:
+    events = (CurtailmentEvent(1, 10 * MINUTE, 20 * MINUTE, 30 * MINUTE, 1_000),)
+    sim = create_sim(_single_tenant((_job(1, "A", 8, 60 * MINUTE),), events), KeyErrorPolicy())
+    with pytest.raises(KeyError, match="policy bug"):
+        run_until(sim, 15 * MINUTE)
+
+
+def test_warm_start_runs_every_running_carry_over_before_queued_ones() -> None:
+    jobs = (
+        _job(20, "A", 4, 60 * MINUTE, submit=0),
+        _job(30, "A", 4, 60 * MINUTE, submit=0),
+        _job(10, "A", 4, 60 * MINUTE, submit=1),
+    )
+    sim = create_sim(_single_tenant(jobs, ()), PassivePolicy())
+    run_until(sim, 2)
+    states = {job.job_id: job.state for job in observe_jobs(sim)}
+    assert states == {10: JobState.QUEUED, 20: JobState.RUNNING, 30: JobState.RUNNING}

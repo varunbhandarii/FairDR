@@ -1,5 +1,5 @@
 """Baseline curtailment policies. Each satisfies CurtailmentPolicy[State]; a baseline whose
-behavior is not implemented yet raises NotImplementedError. Greedy-rank baselines call
+behavior is not implemented raises NotImplementedError. Greedy-rank baselines call
 fairdr.policies.common, never a copy of it."""
 
 from collections.abc import Callable, Sequence
@@ -127,7 +127,7 @@ def _headroom_actions(
     select: Callable[[ClusterView, int, int], tuple[int, ...]],
     resume_order: Callable[[ClusterView], tuple[int, ...]],
 ) -> list[Action]:
-    """The shared headroom skeleton (baselines section 2.5) for a baseline with its own
+    """The shared headroom skeleton for a baseline with its own
     victim order and resume order. It follows common.headroom_actions step for step:
     during notice, re-prune this event's withdrawable plans with FairDR's prune and cancel
     the dropped ones; if the projection still exceeds the target, return only those

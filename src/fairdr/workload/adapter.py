@@ -3,21 +3,32 @@
 import csv
 from pathlib import Path
 
+from fairdr.config import CheckpointConfig
 from fairdr.model.inputs import JobSpec
 from fairdr.workload.attributes import job_power_permille, tenant_priority
+
+FIRST_NEW_ARRIVAL_MS = 1_000
 
 
 class HeliosSliceAdapter:
     """Load a deterministic Venus slice with optional tenant capacity validation.
 
-    Quotas are supplied by the caller because the sample's topology is not
-    encoded in the CSV and the repository's base.yaml is illustrative only.
+    Quotas are supplied by the caller because the sample's topology is not encoded in the
+    CSV. Checkpoint interval, stall and restore come from the run configuration; without
+    one, periodic checkpoints are off and the configuration defaults apply.
     """
 
-    def __init__(self, quotas: dict[str, int] | None = None) -> None:
+    def __init__(
+        self,
+        quotas: dict[str, int] | None = None,
+        checkpoint: CheckpointConfig | None = None,
+    ) -> None:
         if quotas is not None and any(v <= 0 for v in quotas.values()):
             raise ValueError("Tenant GPU quotas must be positive")
         self.quotas = dict(quotas) if quotas is not None else None
+        self.checkpoint = (
+            checkpoint if checkpoint is not None else CheckpointConfig(interval_ms=None)
+        )
 
     def load(self, path: Path, *, root_seed: int) -> tuple[JobSpec, ...]:
         if isinstance(root_seed, bool) or not isinstance(root_seed, int) or root_seed < 0:
@@ -55,6 +66,13 @@ class HeliosSliceAdapter:
                         raise ValueError("Empty tenant")
                     if job_id in seen:
                         raise ValueError(f"Duplicate job ID {job_id}")
+                    carry_over = row["carry_over"].strip().lower()
+                    if carry_over not in {"true", "false"}:
+                        raise ValueError("carry_over must be true or false")
+                    if carry_over == "true" and submit_ms not in (0, 1):
+                        raise ValueError("Carry-over jobs enter at 0 ms (running) or 1 ms (queued)")
+                    if carry_over == "false" and submit_ms < FIRST_NEW_ARRIVAL_MS:
+                        raise ValueError("New jobs must arrive at or after 1,000 ms")
                     if self.quotas is not None:
                         if tenant not in self.quotas:
                             raise ValueError(f"Unknown tenant {tenant!r}")
@@ -71,9 +89,13 @@ class HeliosSliceAdapter:
                             predicted_service_ms=service_ms,
                             gpus=gpus,
                             nodes=recorded_nodes,
-                            ckpt_interval_ms=None,
-                            ckpt_stall_ms=3600,
-                            restore_ms=40000 if gpus <= 8 else 60000,
+                            ckpt_interval_ms=self.checkpoint.interval_ms,
+                            ckpt_stall_ms=self.checkpoint.stall_ms,
+                            restore_ms=(
+                                self.checkpoint.restore_small_ms
+                                if gpus <= 8
+                                else self.checkpoint.restore_large_ms
+                            ),
                             active_power_frac_permille=job_power_permille(job_id, root_seed),
                             priority_tier=tenant_priority(tenant, root_seed),
                         )

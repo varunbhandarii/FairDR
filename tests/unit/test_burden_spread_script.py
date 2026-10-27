@@ -103,7 +103,7 @@ def test_analysis_of_exported_toy_runs(tmp_path: Path) -> None:
 
     runs = load_runs(results)
     assert len(runs) == 6
-    analysis = script.analyze(runs, raw, seeds=[0, 1], identity_passed=True)
+    analysis = script.analyze(runs, raw, seeds=[0, 1], identity_passed=True, required_seeds=2)
     decision = analysis["decision"]
     # x_A = 0 and x_B = 49/40, so S = (49/40) / (49/80) = 2 in every seed.
     assert [r.ratio for r in analysis["results"]["throughput-greedy"]] == [2, 2]
@@ -152,7 +152,7 @@ def test_runs_from_another_slice_or_missing_seeds_are_rejected(tmp_path: Path) -
     with pytest.raises(ValueError, match="different workload slice"):
         script.analyze(runs, raw + b"\n", seeds=[0], identity_passed=True)
     with pytest.raises(ValueError, match="Expected seeds"):
-        script.analyze(runs, raw, seeds=[0, 1], identity_passed=True)
+        script.analyze(runs, raw, seeds=[0, 1], identity_passed=True, required_seeds=2)
     with pytest.raises(ValueError, match="has no fairdr run"):
         script.analyze(
             [run for run in runs if run.policy != "fairdr"], raw, seeds=[0], identity_passed=True

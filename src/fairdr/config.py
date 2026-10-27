@@ -120,6 +120,12 @@ class FairDRConfig(FrozenModel):
             return Decimal(repr(value))
         return value
 
+    @field_validator("eta", "lambda_per_gpu_ms", mode="after")
+    @classmethod
+    def unsigned_zero(cls, value: Decimal) -> Decimal:
+        # Signed zeros behave identically, so they must hash identically in the run identity.
+        return Decimal(0) if value.is_zero() else value
+
     @model_validator(mode="after")
     def validate_window(self) -> Self:
         if self.residual_min_samples > self.residual_window:
@@ -185,8 +191,8 @@ class RunConfig(FrozenModel):
             right.notice_ms < left.end_ms for left, right in zip(ordered, ordered[1:], strict=False)
         ):
             raise ValueError("Event notice-to-end intervals must not overlap")
-        if any(event.end_ms > self.horizon_ms for event in ordered):
-            raise ValueError("Events must end within the run horizon")
+        if any(event.end_ms >= self.horizon_ms for event in ordered):
+            raise ValueError("Events must end before the run horizon")
         return self
 
 

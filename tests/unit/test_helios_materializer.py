@@ -88,6 +88,10 @@ def test_materializer_carry_order_and_hash(tmp_path: Path) -> None:
     metadata = materialize_slice(tmp_path / "raw", "2020-09-21", "2020-09-23", out, tenants=("A",))
     with out.open(newline="") as f:
         records = list(csv.DictReader(f))
+    service = {r["job_id"]: int(r["service_ms"]) for r in records}
+    # Job 20 was running at the window start with 24 h left of its 27 h; job 10 was queued.
+    assert service["20"] == 86_400_000
+    assert service["10"] == 86_400_000
     assert [(r["job_id"], r["submit_ms"]) for r in records] == [
         ("20", "0"),
         ("10", "1"),

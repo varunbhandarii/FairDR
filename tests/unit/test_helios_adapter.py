@@ -74,3 +74,28 @@ def test_rejects_invalid_jobs(tmp_path, rows, quotas):
 def test_invalid_seed(tmp_path):
     with pytest.raises(ValueError):
         HeliosSliceAdapter().load(make_csv(tmp_path, [sample()]), root_seed=-1)
+
+
+@pytest.mark.parametrize(
+    ("carry_over", "submit_ms"),
+    [("true", 5), ("false", 0), ("false", 999), ("maybe", 0)],
+)
+def test_adapter_enforces_carry_over_timing(tmp_path, carry_over, submit_ms):
+    row = sample() | {"carry_over": carry_over, "submit_ms": submit_ms}
+    with pytest.raises(ValueError):
+        HeliosSliceAdapter({"A": 8}).load(make_csv(tmp_path, [row]), root_seed=0)
+
+
+def test_adapter_takes_checkpoint_settings_from_the_configuration(tmp_path):
+    from fairdr.config import CheckpointConfig
+
+    checkpoint = CheckpointConfig(
+        interval_ms=None, stall_ms=5_000, restore_small_ms=30_000, restore_large_ms=50_000
+    )
+    jobs = HeliosSliceAdapter({"A": 8, "B": 16}, checkpoint).load(
+        make_csv(tmp_path, [sample(1), sample(2, "B", 10)]), root_seed=0
+    )
+    assert [(job.ckpt_stall_ms, job.restore_ms) for job in jobs] == [
+        (5_000, 30_000),
+        (5_000, 50_000),
+    ]

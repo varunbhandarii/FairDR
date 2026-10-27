@@ -15,6 +15,7 @@ from typing import Any
 from fairdr.experiments.single import RunResult
 from fairdr.metrics.api import TenantMetrics
 from fairdr.model.records import CapViolation, DirectCharge, JobObservation, TransitionRecord
+from fairdr.rng import BIT_GENERATOR, ENCODING_VERSION
 
 
 def _json(value: Any) -> Any:
@@ -67,6 +68,7 @@ def write_result(
         "final_digest": result.final_digest.hex(),
         "wall_time_ns": result.wall_time_ns,
         "materialized_inputs_sha256": hashlib.sha256(materialized).hexdigest(),
+        "rng": {"encoding": ENCODING_VERSION, "bit_generator": BIT_GENERATOR},
         "versions": {
             package: version(package) for package in ("fairdr", "numpy", "pydantic", "PyYAML")
         },

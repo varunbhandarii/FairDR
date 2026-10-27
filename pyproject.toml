@@ -55,5 +55,5 @@ filterwarnings = ["error"]
 markers = [
   "slow: long-running properties and model exploration",
   "data: requires the local Helios archive or materialized inputs",
-  "integration: requires implemented teammate components",
+  "integration: runs the engine end to end with real policies",
 ]

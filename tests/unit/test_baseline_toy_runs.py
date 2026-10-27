@@ -1,7 +1,7 @@
 """Throughput-greedy and fixed-priority driving the engine on the toy instances.
 
-Expected values are the hand-derived toy answers (toy-instances Toy 1 and Toy 2, and
-the baseline hand-runs), never output of the code under test.
+Expected values are the hand-derived Toy 1 and Toy 2 answers and baseline hand-runs,
+never output of the code under test.
 """
 
 from dataclasses import replace
