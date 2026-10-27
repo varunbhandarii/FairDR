@@ -1,0 +1,247 @@
+"""Stateful exploration of the engine under throughput-greedy.
+
+Each example draws a small instance, then interleaves advancing the clock with snapshot,
+restore and fork checks. After every step the engine invariants hold, no tenant holds
+more than its quota, power stays at or below an active cap unless a violation is open,
+and a twin run under FairDR at eta = 0 has produced exactly the same records.
+"""
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+
+from hypothesis import settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
+
+from fairdr.config import FairDRConfig
+from fairdr.core.engine import (
+    EngineInputs,
+    Sim,
+    _power,
+    create_sim,
+    digest,
+    fork,
+    observe_jobs,
+    records,
+    restore,
+    run_until,
+    snapshot,
+)
+from fairdr.core.invariants import check
+from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
+from fairdr.model.records import DirectCharge, NodeSpec, PowerModelSpec
+from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
+from fairdr.policies.baselines import ThroughputGreedy
+from fairdr.policies.fairdr import FairDR
+from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
+
+MINUTE = 60_000
+HORIZON_MS = 3_000 * MINUTE
+CONFIG = FairDRConfig(eta=Decimal(0))
+
+
+@dataclass(frozen=True, slots=True)
+class ViewChecked[State]:
+    """Delegates to a policy after checking that every view it is given is consistent."""
+
+    policy: CurtailmentPolicy[State]
+
+    @property
+    def name(self) -> str:
+        return self.policy.name
+
+    def init_state(self, tenants: Sequence[TenantSpec]) -> State:
+        return self.policy.init_state(tenants)
+
+    def on_signal(
+        self, view: ClusterView, event: CurtailmentEvent, state: State
+    ) -> tuple[list[Action], State]:
+        check_view(view)
+        assert view.active_event == event
+        return self.policy.on_signal(view, event, state)
+
+    def on_headroom(self, view: ClusterView, state: State) -> tuple[list[Action], State]:
+        check_view(view)
+        return self.policy.on_headroom(view, state)
+
+    def on_charge(self, charge: DirectCharge, state: State) -> State:
+        return self.policy.on_charge(charge, state)
+
+
+@st.composite
+def engine_instances(draw: st.DrawFn) -> EngineInputs:
+    """2 or 3 tenants of 1 or 2 nodes, 1 to 12 jobs and up to 2 events. Times are mostly
+    whole minutes, so arrivals, completions and event boundaries often coincide."""
+    names = draw(st.lists(st.sampled_from(TENANT_NAMES), min_size=2, max_size=3, unique=True))
+    specs = tenants(*((name, draw(st.integers(1, 2))) for name in names))
+    nodes = tuple(
+        NodeSpec(node, spec.tenant, GPUS_PER_NODE) for spec in specs for node in spec.node_ids
+    )
+    bare = draw(st.integers(0, 60))
+    power = PowerModelSpec(
+        gpu_tdp_w=300,
+        bare_idle_w=bare,
+        allocated_idle_w=draw(st.integers(bare, 120)),
+        host_w=draw(st.sampled_from((0, 560))),
+        waking_node_w=0,
+        wake_ms=0,
+        drain_empty_nodes=False,
+    )
+
+    def minutes(low: int, high: int) -> int:
+        jitter = draw(st.sampled_from((0, 0, 0, 1, 30_000)))
+        return draw(st.integers(low, high)) * MINUTE + jitter
+
+    jobs = []
+    for job_id in sorted(draw(st.lists(st.integers(0, 99), min_size=1, max_size=12, unique=True))):
+        spec = draw(st.sampled_from(specs))
+        service = minutes(1, 240)
+        exact = draw(st.booleans())
+        jobs.append(
+            JobSpec(
+                job_id=job_id,
+                tenant=spec.tenant,
+                user="u",
+                submit_ms=minutes(0, 120),
+                service_ms=service,
+                predicted_service_ms=service if exact else minutes(1, 480),
+                gpus=draw(st.sampled_from(sorted({1, 2, 4, 8, spec.quota_gpus}))),
+                nodes=1,
+                ckpt_interval_ms=None,
+                ckpt_stall_ms=draw(st.integers(0, 3)) * MINUTE,
+                restore_ms=draw(st.integers(0, 3)) * MINUTE,
+                active_power_frac_permille=draw(st.integers(0, 1000)),
+                priority_tier=0,
+            )
+        )
+    peak_w = sum(power.host_w + GPUS_PER_NODE * power.gpu_tdp_w for _ in nodes)
+    events = []
+    cursor = 0
+    for event_id in range(draw(st.integers(0, 2))):
+        notice = cursor + minutes(0, 200)
+        # Short leads force rollback when notice is shorter than the stall; long ones let
+        # completions during notice make plans unnecessary.
+        start = notice + draw(st.sampled_from((0, 1, 2, 3, 10, 30, 60))) * MINUTE
+        end = start + draw(st.integers(1, 120)) * MINUTE
+        events.append(CurtailmentEvent(event_id, notice, start, end, draw(st.integers(0, peak_w))))
+        cursor = end
+    return EngineInputs(tuple(jobs), specs, nodes, power, tuple(events), 0, HORIZON_MS)
+
+
+def _trajectory(sim: Sim) -> tuple[object, ...]:
+    log = records(sim)
+    return (sim.now_ms, log.transitions, log.charges, log.violations, observe_jobs(sim))
+
+
+class EngineMachine(RuleBasedStateMachine):
+    def __init__(self) -> None:
+        super().__init__()
+        self.inputs: EngineInputs | None = None
+        self.sim: Sim | None = None
+        self.twin: Sim | None = None
+        self.last_now = 0
+
+    @initialize(inputs=engine_instances())
+    def build(self, inputs: EngineInputs) -> None:
+        self.inputs = inputs
+        self.sim = create_sim(inputs, ViewChecked(ThroughputGreedy(CONFIG)))
+        self.twin = create_sim(inputs, ViewChecked(FairDR(CONFIG)))
+
+    def _later(self, minutes: int, extra_ms: int) -> int:
+        assert self.inputs is not None and self.sim is not None
+        return min(self.inputs.horizon_ms, self.sim.now_ms + minutes * MINUTE + extra_ms)
+
+    def _advance_twin(self) -> None:
+        assert self.sim is not None and self.twin is not None
+        run_until(self.twin, self.sim.now_ms)
+
+    @rule(minutes=st.integers(0, 240), extra_ms=st.sampled_from((0, 1, 30_000)))
+    def advance(self, minutes: int, extra_ms: int) -> None:
+        assert self.sim is not None
+        run_until(self.sim, self._later(minutes, extra_ms))
+        self._advance_twin()
+
+    @rule(minutes=st.integers(0, 240))
+    def snapshot_and_restore_agree(self, minutes: int) -> None:
+        assert self.sim is not None
+        before = digest(self.sim)
+        snap = snapshot(self.sim)
+        assert digest(self.sim) == before
+        restored, spare = restore(snap), restore(snap)
+        assert digest(restored) == digest(spare) == before
+        later = self._later(minutes, 0)
+        run_until(restored, later)
+        run_until(self.sim, later)
+        assert digest(restored) == digest(self.sim)
+        assert _trajectory(restored) == _trajectory(self.sim)
+        # Advancing one restored copy leaves the snapshot and the other copy untouched.
+        assert digest(spare) == before == digest(restore(snap))
+        self.sim = restored
+        self._advance_twin()
+
+    @rule(first=st.integers(0, 120), second=st.integers(0, 120))
+    def split_runs_and_observation_are_neutral(self, first: int, second: int) -> None:
+        assert self.sim is not None
+        snap = snapshot(self.sim)
+        direct, split = restore(snap), restore(snap)
+        middle = self._later(first, 0)
+        end = min(self.sim.inputs.horizon_ms, middle + second * MINUTE)
+        run_until(direct, end)
+        run_until(split, middle)
+        observe_jobs(split)
+        records(split, after_record_id=0)
+        digest(split)
+        run_until(split, end)
+        assert digest(direct) == digest(split)
+        self.sim = split
+        self._advance_twin()
+
+    @rule()
+    def fork_without_a_drop_continues_the_run(self) -> None:
+        assert self.sim is not None
+        forked = fork(snapshot(self.sim))
+        assert digest(forked) == digest(self.sim)
+        later = self._later(60, 0)
+        run_until(forked, later)
+        run_until(self.sim, later)
+        assert digest(forked) == digest(self.sim)
+        self._advance_twin()
+
+    @invariant()
+    def engine_invariants_hold(self) -> None:
+        if self.sim is None:
+            return
+        check(self.sim)
+        assert self.sim.now_ms >= self.last_now
+        self.last_now = self.sim.now_ms
+
+    @invariant()
+    def tenants_stay_within_quota(self) -> None:
+        if self.sim is None:
+            return
+        held = dict.fromkeys((spec.tenant for spec in self.sim.inputs.tenants), 0)
+        for job in observe_jobs(self.sim):
+            if job.state in ALLOCATED:
+                held[job.tenant] += job.gpus
+        assert all(held[spec.tenant] <= spec.quota_gpus for spec in self.sim.inputs.tenants)
+
+    @invariant()
+    def active_cap_holds_unless_a_violation_is_open(self) -> None:
+        if self.sim is None or self.sim._active is None:
+            return
+        target = self.sim._events[self.sim._active].target_w
+        # The audit has run for every processed instant; an excess must be on an open interval.
+        assert _power(self.sim) <= target or self.sim._violation is not None
+
+    @invariant()
+    def fairdr_at_eta_zero_follows_the_same_trajectory(self) -> None:
+        if self.sim is None or self.twin is None:
+            return
+        assert _trajectory(self.twin) == _trajectory(self.sim)
+
+
+EngineMachine.TestCase.settings = settings(
+    EngineMachine.TestCase.settings, stateful_step_count=20, deadline=None
+)
+TestEngineMachine = EngineMachine.TestCase

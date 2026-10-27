@@ -1,0 +1,38 @@
+name: Randomized properties
+
+on:
+  schedule:
+    - cron: "23 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  properties:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      HYPOTHESIS_PROFILE: randomized
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.12.24"
+          enable-cache: true
+      - run: uv python install
+      - run: uv sync --locked
+      - run: uv run --locked pytest tests/property tests/stateful -m "not data" -n auto --junitxml=randomized-results.xml
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: hypothesis-failures-${{ matrix.os }}
+          path: |
+            .hypothesis/
+            randomized-results.xml
