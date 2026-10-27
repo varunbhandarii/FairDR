@@ -55,15 +55,21 @@ def main() -> None:
                 if not events:
                     raise ValueError("No calibrated events found for the selected seed")
         try:
-            adapter_module = import_module("fairdr.workload.helios")
+            adapter_module = import_module("fairdr.workload.adapter")
         except ModuleNotFoundError as error:
-            if error.name != "fairdr.workload.helios":
+            if error.name != "fairdr.workload.adapter":
                 raise
             raise NotImplementedError(
                 "The workload owner's HeliosSliceAdapter has not been supplied"
             ) from error
-        jobs = adapter_module.HeliosSliceAdapter(config.checkpoint).load(
-            Path(config.workload_path), root_seed=config.root_seed
+        quotas = {
+    tenant.tenant: tenant.quota_gpus
+    for tenant in config.topology.tenants
+        }
+
+        jobs = adapter_module.HeliosSliceAdapter(quotas).load(
+    Path(config.workload_path),
+    root_seed=config.root_seed,
         )
         result = run(config, jobs, events)
         print(write_result(result, args.output_root))
