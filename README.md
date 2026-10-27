@@ -1,9 +1,10 @@
 # FairDR
 
 FairDR is a Python library for deterministic GPU demand-response scheduling experiments.
-The repository currently supplies typed contracts and validated configuration. The event
-engine, policies, trace adapter, and experiment runner are not implemented yet; their
-entry points raise `NotImplementedError` rather than produce simulated results.
+The repository supplies validated configuration, keyed randomness, shared greedy
+selection, FairDR's quota-capped direct-debt ledger, and a single-run driver. The event
+engine, baseline adapters, workload adapter and metrics still require their component
+implementations before the driver can produce simulation results.
 
 ## Development
 
@@ -25,6 +26,35 @@ uv build
 checks on Ubuntu and Windows with the deterministic Hypothesis profile. Use
 `uv lock --upgrade` deliberately when updating dependencies and review the lockfile.
 Pre-commit checks lint/format, lock consistency, and strips notebook outputs.
+
+The `randomized` Hypothesis profile explores 1,000 examples per property without
+derandomization. Run it locally by setting `HYPOTHESIS_PROFILE=randomized`, then running
+`uv run pytest tests/property`. The Randomized properties workflow also runs on both
+operating systems and can be dispatched manually. An explicitly skipped integration
+property identifies the missing throughput-greedy adapter until that component merges.
+
+## Single-run execution
+
+Inspect the command with `uv run python scripts/run_single.py --help`. Once the workload
+adapter and engine are available, run a materialized scenario from a clean, committed
+checkout:
+
+```console
+uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --reference --seed 0
+uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --events data/interim/events_venus_top5_2day.csv --policy fairdr --seed 0
+```
+
+The scenario, seed-free slice and per-seed calibrated calendar come from the workload
+component. The supported model requires draining disabled, periodic checkpoint interval
+`null`, and zero resume ramp. The driver rejects unsupported options explicitly. It binds
+the supplied calendar into the effective configuration and verifies jobs against the
+hashed slice before calling the engine at the half-open horizon.
+
+Exports under `data/results/<first-16-run-ID-characters>/` contain a manifest and raw
+transition, charge, violation and observation CSVs, with LF endings and integer physical
+values. Existing exports are never overwritten. The metrics layer can supply exact
+`TenantMetrics` to `fairdr.experiments.output.write_result`; until then, the manifest
+marks metrics as `not_computed` and no metrics file or statistical validity claim is made.
 
 ## Data
 
