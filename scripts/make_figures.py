@@ -14,6 +14,7 @@ Needs the analysis dependency group (matplotlib).
 import argparse
 import csv
 import json
+import sys
 from collections import defaultdict
 from collections.abc import Sequence
 from fractions import Fraction
@@ -21,6 +22,10 @@ from pathlib import Path
 from typing import Any
 
 from fairdr.metrics.stats import paired_bootstrap
+
+# Exact fractions summed over 30 seeds can exceed the default 4,300-digit limit on
+# integer text conversion; the outputs keep every digit.
+sys.set_int_max_str_digits(0)
 
 HOUR_MS = 3_600_000
 

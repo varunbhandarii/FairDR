@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import subprocess
+import sys
 from collections.abc import Sequence
 from dataclasses import asdict
 from decimal import Decimal, localcontext
@@ -35,6 +36,10 @@ from fairdr.metrics.feasibility import (
 from fairdr.metrics.stats import Interval, mean, paired_bootstrap, sign_test
 from fairdr.metrics.stored import StoredRun, load_runs
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
+
+# Exact fractions summed over 30 seeds can exceed the default 4,300-digit limit on
+# integer text conversion; the outputs keep every digit.
+sys.set_int_max_str_digits(0)
 
 SLICE_COLUMNS = (
     "job_id",
