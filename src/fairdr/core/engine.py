@@ -246,6 +246,8 @@ def _validate(inputs: EngineInputs) -> None:
             raise InvalidInputError("Tenant quota must equal partition capacity")
     if owned != set(nodes):
         raise InvalidInputError("Every node must belong to exactly one tenant")
+    if len({node.gpu_count for node in nodes.values()}) > 1:
+        raise InvalidInputError("Every node must have the same GPU count")
     seen: set[int] = set()
     for job in inputs.jobs:
         _integer("job_id", job.job_id)
@@ -267,8 +269,8 @@ def _validate(inputs: EngineInputs) -> None:
             ("priority_tier", 0),
         ):
             _integer(name, getattr(job, name), minimum)
-        if job.submit_ms > inputs.horizon_ms or job.gpus > tenant.quota_gpus:
-            raise InvalidInputError("Job must arrive in-horizon and fit its partition")
+        if job.submit_ms >= inputs.horizon_ms or job.gpus > tenant.quota_gpus:
+            raise InvalidInputError("Job must arrive before the horizon and fit its partition")
         if job.ckpt_interval_ms is not None:
             raise NotImplementedError("Periodic checkpoints are not implemented")
         if job.active_power_frac_permille > 1000:
@@ -281,8 +283,8 @@ def _validate(inputs: EngineInputs) -> None:
         if event.event_id in seen or not event.notice_ms <= event.start_ms < event.end_ms:
             raise InvalidInputError("Events need unique IDs and valid notice/start/end times")
         seen.add(event.event_id)
-        if event.end_ms > inputs.horizon_ms:
-            raise InvalidInputError("Event ends after the horizon")
+        if event.end_ms >= inputs.horizon_ms:
+            raise InvalidInputError("Event must end before the horizon")
     if any(b.notice_ms < a.end_ms for a, b in zip(ordered, ordered[1:], strict=False)):
         raise InvalidInputError("Event notice-to-end intervals must not overlap")
 
@@ -429,10 +431,10 @@ def _handle(sim: Sim, kind: EventKind, entity: int, generation: int, cause: int)
         EventKind.CAP_START: lambda: _cap_start(sim, entity),
         EventKind.DISPATCH: lambda: _run_dispatch(sim),
     }
-    try:
-        handlers[kind]()
-    except KeyError as error:
-        raise RuntimeError(f"Unsupported event {kind.name}") from error
+    handler = handlers.get(kind)
+    if handler is None:
+        raise RuntimeError(f"Unsupported event {kind.name}")
+    handler()
 
 
 def _run_dispatch(sim: Sim) -> None:
@@ -812,11 +814,7 @@ def _pause_action(sim: Sim, index: int) -> None:
         _rejection(sim, index, TransitionReason.INVALID_STATE)
         return
     deadline = sim.now_ms if sim._active is not None else sim._events[cause].start_ms
-    begin = (
-        deadline - job.ckpt_stall_ms
-        if _state(sim, index) is JobState.RUNNING and deadline - sim.now_ms >= job.ckpt_stall_ms
-        else None
-    )
+    begin = deadline - job.ckpt_stall_ms if deadline - sim.now_ms >= job.ckpt_stall_ms else None
     with _write(sim._plan_generation, sim._pause_deadline):
         sim._plan_generation[index] += 1
         sim._pause_deadline[index] = deadline
@@ -835,6 +833,9 @@ def _pause_action(sim: Sim, index: int) -> None:
                 generation=plan.generation,
                 cause=cause,
             )
+    if deadline == sim.now_ms and sim._active is not None:
+        _pause_deadline(sim, job.job_id, cause)
+        return
     _push(
         sim, deadline, EventKind.PAUSE_DEADLINE, job.job_id, generation=plan.generation, cause=cause
     )
@@ -940,14 +941,17 @@ def _placement(sim: Sim, index: int) -> Allocation | None:
             slot for slot in range(node.gpu_count) if int(sim._node_slots[node_index, slot]) == -1
         ]
         candidates.append((node.node_id, node_index, free))
-    if job.gpus <= 8:
+    width = sim._nodes[0].gpu_count
+    if job.gpus <= width:
         fitting = [entry for entry in candidates if len(entry[2]) >= job.gpus]
         if not fitting:
             return None
         node_id, _, free = min(fitting, key=lambda entry: (len(entry[2]), entry[0]))
         return tuple((node_id, slot) for slot in free[: job.gpus])
-    whole, remainder = divmod(job.gpus, 8)
-    full = sorted((entry for entry in candidates if len(entry[2]) == 8), key=lambda entry: entry[0])
+    whole, remainder = divmod(job.gpus, width)
+    full = sorted(
+        (entry for entry in candidates if len(entry[2]) == width), key=lambda entry: entry[0]
+    )
     if len(full) < whole:
         return None
     selected: list[tuple[int, int]] = []
