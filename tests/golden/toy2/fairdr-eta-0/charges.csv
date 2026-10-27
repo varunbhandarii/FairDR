@@ -1,0 +1,4 @@
+job_id,cause_event_id,kind,interval_start_ms,interval_end_ms,duration_ms,gpu_ms
+1,1,pause,3600000,7200000,3600000,57600000
+1,2,pause,10800000,14400000,3600000,57600000
+1,3,pause,18000000,21600000,3600000,57600000

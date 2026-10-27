@@ -1,0 +1,90 @@
+"""Atomic, non-overwriting export of offline run records and optional exact metrics."""
+
+import csv
+import hashlib
+import json
+from collections.abc import Sequence
+from dataclasses import asdict, fields, is_dataclass
+from enum import Enum
+from fractions import Fraction
+from importlib.metadata import version
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from typing import Any
+
+from fairdr.experiments.single import RunResult
+from fairdr.metrics.api import TenantMetrics
+from fairdr.model.records import CapViolation, DirectCharge, JobObservation, TransitionRecord
+
+
+def _json(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return value.value
+    if isinstance(value, Fraction):
+        return f"{value.numerator}/{value.denominator}"
+    if is_dataclass(value) and not isinstance(value, type):
+        return _json(asdict(value))
+    if isinstance(value, dict):
+        return {key: _json(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_json(item) for item in value]
+    return value
+
+
+def _csv(path: Path, record_type: Any, records: Sequence[Any]) -> None:
+    columns = [field.name for field in fields(record_type)]
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(columns)
+        for record in records:
+            row = []
+            for field in columns:
+                value = _json(getattr(record, field))
+                if value is None:
+                    value = ""
+                elif isinstance(value, (list, dict)):
+                    value = json.dumps(value, sort_keys=True, separators=(",", ":"))
+                row.append(value)
+            writer.writerow(row)
+
+
+def write_result(
+    result: RunResult,
+    output_root: Path,
+    *,
+    metrics: Sequence[TenantMetrics] | None = None,
+) -> Path:
+    """Commit a complete export under the first 16 identity characters; never repair a run."""
+    root = output_root.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    destination = root / result.identity.run_id[:16]
+    if destination.exists():
+        raise FileExistsError(f"Stored run already exists: {destination}")
+    materialized = json.dumps(_json(result.inputs), sort_keys=True, separators=(",", ":")).encode()
+    manifest = {
+        "identity": asdict(result.identity),
+        "configuration": result.config.model_dump(mode="json"),
+        "final_digest": result.final_digest.hex(),
+        "wall_time_ns": result.wall_time_ns,
+        "materialized_inputs_sha256": hashlib.sha256(materialized).hexdigest(),
+        "versions": {
+            package: version(package) for package in ("fairdr", "numpy", "pydantic", "PyYAML")
+        },
+        "cap_violation_count": len(result.records.violations),
+        "metrics_status": "provided" if metrics is not None else "not_computed",
+    }
+    with TemporaryDirectory(dir=root, prefix=".export-") as temporary:
+        staging = Path(temporary).resolve()
+        if staging.parent != root or destination.parent != root:
+            raise ValueError("Run export must stay within the requested output root")
+        _csv(staging / "transitions.csv", TransitionRecord, result.records.transitions)
+        _csv(staging / "charges.csv", DirectCharge, result.records.charges)
+        _csv(staging / "violations.csv", CapViolation, result.records.violations)
+        _csv(staging / "observations.csv", JobObservation, result.observations)
+        if metrics is not None:
+            _csv(staging / "metrics.csv", TenantMetrics, metrics)
+        (staging / "manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n"
+        )
+        staging.rename(destination)
+    return destination
