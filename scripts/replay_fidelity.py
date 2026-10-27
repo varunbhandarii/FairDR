@@ -61,9 +61,7 @@ def main() -> None:
 
     print(f"Exact start-time matches: {exact_matches}")
     print(f"Exact start-time accuracy: {accuracy:.2f}%")
-    mean_absolute_error = sum(
-    abs(error) for error in start_errors_ms
-) / len(start_errors_ms)
+    mean_absolute_error = sum(abs(error) for error in start_errors_ms) / len(start_errors_ms)
 
     print(f"Mean absolute start error (ms): {mean_absolute_error:.2f}")
     recorded_queues = []
