@@ -227,6 +227,8 @@ class NodeView:
 
 @dataclass(frozen=True, slots=True)
 class JobAllocationView:
+    """Current slots and known active GPU draw; unallocated live jobs have no slots."""
+
     job_id: int
     allocation: Allocation
     active_gpu_w: PowerW
