@@ -64,7 +64,13 @@ class TenantUsageView:
 @dataclass(frozen=True, slots=True)
 class ClusterView:
     """Policy-visible state at one callback. ``new_completions`` holds only the completions
-    since the previous callback, ordered by (completed_ms, job_id)."""
+    since the previous callback, ordered by (completed_ms, job_id).
+
+    ``allocations`` supplies active-power metadata for every live job, including an
+    empty allocation for an unallocated job. Queue-aware scoring needs the queued
+    head's active GPU draw without revealing its true runtime. ``pause_plans`` retains
+    accepted selection order, so reversing it gives a deterministic pruning order.
+    """
 
     now_ms: int
     power_w: int
