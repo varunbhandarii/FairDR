@@ -1,7 +1,7 @@
 """Read stored run exports back into the engine's record types, without repairing them.
 
 A run directory holds ``manifest.json`` and the raw CSV files of the run-output record
-(D18): one column per dataclass field, integers in decimal, optional values blank, enums
+one column per dataclass field, integers in decimal, optional values blank, enums
 by their closed values, and nested records as compact JSON. Any deviation raises.
 """
 

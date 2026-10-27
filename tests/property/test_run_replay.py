@@ -11,10 +11,7 @@ from tests.unit.test_run_inputs import config, jobs
 @pytest.mark.integration
 def test_same_materialized_configuration_replays_records_observations_and_digest() -> None:
     inputs = build_engine_inputs(config(), jobs(), (CurtailmentEvent(1, 500, 1000, 4000, 3000),))
-    try:
-        first = engine.create_sim(inputs, FairDR(FairDRConfig()))
-    except NotImplementedError:
-        pytest.skip("The event engine implementation has not been supplied by its owner")
+    first = engine.create_sim(inputs, FairDR(FairDRConfig()))
     second = engine.create_sim(inputs, FairDR(FairDRConfig()))
     engine.run_until(first, inputs.horizon_ms)
     engine.run_until(second, inputs.horizon_ms)

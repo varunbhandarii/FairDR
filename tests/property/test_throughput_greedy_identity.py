@@ -1,5 +1,5 @@
 """Throughput-greedy returns FairDR's actions and fallback flags at eta = 0 in every
-callback, even after FairDR has accrued unequal debt (baselines section 3)."""
+callback, even after FairDR has accrued unequal debt."""
 
 from dataclasses import dataclass, replace
 from decimal import Decimal

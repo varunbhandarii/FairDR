@@ -1,5 +1,4 @@
-"""Fixed-priority tiers, selection order, prune, resumes and micro-scenarios
-(baselines sections 7 and 12)."""
+"""Fixed-priority tiers, selection order, prune, resumes and micro-scenarios."""
 
 from collections.abc import Sequence
 from dataclasses import replace
