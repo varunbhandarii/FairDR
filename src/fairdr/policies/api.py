@@ -55,7 +55,7 @@ class CompletionObservation:
 
 @dataclass(frozen=True, slots=True)
 class TenantUsageView:
-    """Cumulative useful GPU-milliseconds a tenant has attained, including finished jobs."""
+    """Cumulative allocated GPU-ms, including checkpoint, restore and rolled-back work."""
 
     tenant: str
     attained_gpu_ms: int
