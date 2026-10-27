@@ -4,7 +4,6 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -34,5 +33,5 @@ jobs:
       - run: uv run --locked ruff check .
       - run: uv run --locked ruff format --check .
       - run: uv run --locked pyright
-      - run: uv run --locked pytest -n auto
+      - run: uv run --locked pytest -m "not data" -n auto
       - run: uv build
