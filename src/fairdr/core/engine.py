@@ -1,4 +1,4 @@
-"""Deterministic heap-based simulator for the Phase 2 walking skeleton."""
+"""Deterministic heap-based discrete-event simulator for curtailment of GPU clusters."""
 
 from __future__ import annotations
 
@@ -207,7 +207,7 @@ def _validate(inputs: EngineInputs) -> None:
     _integer("horizon_ms", inputs.horizon_ms, 1)
     _integer("resume_ramp_ms", inputs.resume_ramp_ms)
     if inputs.resume_ramp_ms:
-        raise NotImplementedError("Phase 2 supports resume_ramp_ms = 0 only")
+        raise NotImplementedError("Only resume_ramp_ms = 0 is supported")
     power = inputs.power
     for name in (
         "gpu_tdp_w",
@@ -223,7 +223,7 @@ def _validate(inputs: EngineInputs) -> None:
     if type(power.drain_empty_nodes) is not bool:
         raise InvalidInputError("drain_empty_nodes must be boolean")
     if power.drain_empty_nodes:
-        raise NotImplementedError("Node draining is outside the Phase 2 scope")
+        raise NotImplementedError("Node draining is not implemented")
     tenants = {value.tenant: value for value in inputs.tenants}
     if not tenants or len(tenants) != len(inputs.tenants) or any(not name for name in tenants):
         raise InvalidInputError("Tenant names must be nonempty and unique")
@@ -270,7 +270,7 @@ def _validate(inputs: EngineInputs) -> None:
         if job.submit_ms > inputs.horizon_ms or job.gpus > tenant.quota_gpus:
             raise InvalidInputError("Job must arrive in-horizon and fit its partition")
         if job.ckpt_interval_ms is not None:
-            raise NotImplementedError("Periodic checkpoints are outside the Phase 2 scope")
+            raise NotImplementedError("Periodic checkpoints are not implemented")
         if job.active_power_frac_permille > 1000:
             raise InvalidInputError("Active power fraction must be <= 1000 permille")
     ordered = sorted(inputs.events, key=lambda value: (value.notice_ms, value.event_id))
@@ -432,7 +432,7 @@ def _handle(sim: Sim, kind: EventKind, entity: int, generation: int, cause: int)
     try:
         handlers[kind]()
     except KeyError as error:
-        raise RuntimeError(f"Unsupported Phase 2 event {kind.name}") from error
+        raise RuntimeError(f"Unsupported event {kind.name}") from error
 
 
 def _run_dispatch(sim: Sim) -> None:
@@ -1423,7 +1423,7 @@ def fork(
 ) -> Sim:
     """Restore and optionally remove an event whose notice is still pending."""
     if perturb is not None:
-        raise NotImplementedError("Execution-hold perturbations are a Phase 3 feature")
+        raise NotImplementedError("Execution-hold perturbations are not implemented")
     sim = restore(snap)
     if drop_event is None:
         return sim
