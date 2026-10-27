@@ -1,1 +1,1 @@
-"""Engine interface declarations; no simulation is implemented yet."""
+"""Deterministic simulator engine and diagnostic invariants."""

@@ -1,0 +1,5 @@
+job_id,cause_event_id,kind,interval_start_ms,interval_end_ms,duration_ms,gpu_ms
+3,1,signal_checkpoint,2940000,3000000,60000,480000
+3,1,pause,3000000,6600000,3600000,28800000
+3,1,restore,6600000,6720000,120000,960000
+4,1,defer,3000000,6600000,3600000,28800000
