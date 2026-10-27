@@ -1,4 +1,4 @@
-"""Create the Phase 2 Venus sample from the locally downloaded trace."""
+"""Create the five-tenant Venus sample from the locally downloaded trace."""
 
 import argparse
 import json

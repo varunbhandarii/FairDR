@@ -1,4 +1,4 @@
-"""Deterministic Phase 2 job attributes derived from stable entity keys."""
+"""Deterministic job attributes derived from stable entity keys."""
 
 from fairdr.rng import DrawKey, job_entity_id, uniform_int
 

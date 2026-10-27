@@ -1,4 +1,4 @@
-"""Synthetic D15/D16 tests; no downloaded trace required."""
+"""Synthetic slice tests; no downloaded trace required."""
 
 import csv
 import hashlib
