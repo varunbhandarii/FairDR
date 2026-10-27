@@ -62,14 +62,11 @@ def main() -> None:
             raise NotImplementedError(
                 "The workload owner's HeliosSliceAdapter has not been supplied"
             ) from error
-        quotas = {
-    tenant.tenant: tenant.quota_gpus
-    for tenant in config.topology.tenants
-        }
+        quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
 
         jobs = adapter_module.HeliosSliceAdapter(quotas).load(
-    Path(config.workload_path),
-    root_seed=config.root_seed,
+            Path(config.workload_path),
+            root_seed=config.root_seed,
         )
         result = run(config, jobs, events)
         print(write_result(result, args.output_root))
