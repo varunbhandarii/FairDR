@@ -1,4 +1,4 @@
-"""Engine lifecycle, checkpoint, snapshot and validation tests owned by Anuj."""
+"""Engine lifecycle, checkpoint, snapshot and validation tests."""
 
 from dataclasses import dataclass
 from decimal import Decimal
@@ -171,7 +171,7 @@ def test_snapshot_restore_digest_and_observation_are_neutral() -> None:
     assert observe_jobs(dropped)[2].finish_ms == 180 * MINUTE
 
 
-def test_phase2_validation_rejects_bad_capacity() -> None:
+def test_validation_rejects_bad_capacity() -> None:
     inputs = _inputs()
     bad = EngineInputs(
         inputs.jobs,
