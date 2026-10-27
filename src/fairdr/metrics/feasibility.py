@@ -35,6 +35,8 @@ THRESHOLD = Fraction(3, 2)
 """The worst tenant must carry at least half again the average tenant's slowdown."""
 MAX_MISSING = 3
 """Seeds allowed without a defined ratio before the outcome is inconclusive."""
+REQUIRED_SEEDS = 30
+"""The protocol evaluates exactly seeds 0 to 29."""
 SMALL_M1 = Fraction(1, 100)
 """A GO with mean M1 below this is flagged as concentrated but small."""
 SENSITIVITY_TAUS_MS = (60_000, 600_000)
@@ -193,11 +195,13 @@ def decide(
     all_runs_valid: bool,
     identity_passed: bool,
     analysis_seed: int = 0,
+    required_seeds: int = REQUIRED_SEEDS,
 ) -> Decision:
     """Apply the pre-registered rule to the evaluated policy's seeds.
 
     GO needs the lower of the two lower ends above 1.5, every run valid, zero-event
-    identity passing and at most three seeds without a ratio. More missing seeds or any
+    identity passing, exactly ``required_seeds`` seeds and at most three seeds without a
+    ratio. Another seed count, more missing seeds or any
     invalid run is INCONCLUSIVE; so is a failed identity check, because the comparison
     then cannot be trusted. Otherwise a mean at or below 1.5 is NO-GO and the rest WEAK.
     """
@@ -212,6 +216,8 @@ def decide(
     )
     lower = min(t_interval.lower, boot.lower) if t_interval and boot else None
     reasons: list[str] = []
+    if len(evaluated) != required_seeds:
+        reasons.append(f"{len(evaluated)} seeds evaluated ({required_seeds} required)")
     if missing > MAX_MISSING:
         reasons.append(f"{missing} seeds have no ratio (at most {MAX_MISSING} allowed)")
     if not all_runs_valid:

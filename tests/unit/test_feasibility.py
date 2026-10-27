@@ -101,6 +101,8 @@ def test_inconclusive_conditions() -> None:
     seeds = [_seed(s, Fraction(2)) for s in range(30)]
     assert decide(seeds, all_runs_valid=False, identity_passed=True).outcome == "INCONCLUSIVE"
     assert decide(seeds, all_runs_valid=True, identity_passed=False).outcome == "INCONCLUSIVE"
+    short = decide(seeds[:29], all_runs_valid=True, identity_passed=True)
+    assert (short.outcome, short.reasons) == ("INCONCLUSIVE", ("29 seeds evaluated (30 required)",))
 
 
 def test_go_with_tiny_absolute_harm_is_flagged() -> None:

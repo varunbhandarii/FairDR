@@ -24,6 +24,7 @@ from fairdr.metrics.core import validity
 from fairdr.metrics.feasibility import (
     EVALUATED_POLICY,
     INDICATOR_POLICY,
+    REQUIRED_SEEDS,
     SENSITIVITY_TAUS_MS,
     THRESHOLD,
     Decision,
@@ -147,6 +148,7 @@ def analyze(
     seeds: Sequence[int],
     identity_passed: bool,
     analysis_seed: int = 0,
+    required_seeds: int = REQUIRED_SEEDS,
 ) -> dict[str, Any]:
     """Every per-seed result, the decision and the indicator comparison."""
     digest = hashlib.sha256(slice_bytes).hexdigest()
@@ -188,6 +190,7 @@ def analyze(
         all_runs_valid=all(check.valid for check in validities.values()),
         identity_passed=identity_passed,
         analysis_seed=analysis_seed,
+        required_seeds=required_seeds,
     )
     m1_diff = [
         evaluated.m1 - indicator.m1
@@ -487,11 +490,6 @@ def write_outputs(analysis: dict[str, Any], out: Path) -> None:
         stream.write(markdown(analysis))
 
 
-def _seed_range(text: str) -> list[int]:
-    first, _, last = text.partition("-")
-    return list(range(int(first), int(last or first) + 1))
-
-
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", type=Path, help="Folder of exported run directories")
@@ -503,13 +501,12 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Outcome of the zero-event identity tests at the analysed code commit",
     )
     parser.add_argument("--out", type=Path, required=True, help="New folder for the outputs")
-    parser.add_argument("--seeds", type=_seed_range, default=list(range(30)))
     parser.add_argument("--analysis-seed", type=int, default=0)
     args = parser.parse_args(argv)
     analysis = analyze(
         load_runs(args.results),
         args.slice.read_bytes(),
-        seeds=args.seeds,
+        seeds=range(REQUIRED_SEEDS),
         identity_passed=args.identity == "passed",
         analysis_seed=args.analysis_seed,
     )
