@@ -1,5 +1,10 @@
-"""Calibrate Venus curtailment targets from zero-event reference runs."""
+"""Calibrate per-seed curtailment targets for the two-day Venus calendar from reference runs.
 
+Reads every exported zero-event run under REFERENCES (one per seed), takes each event's
+reference draw just before its start, and writes the calibrated calendar CSV.
+"""
+
+import argparse
 import csv
 import json
 from pathlib import Path
@@ -11,7 +16,7 @@ from fairdr.workload.events import (
     write_calibrated_events_csv,
 )
 
-REFERENCE_ROOT = Path("data/results/reference")
+REFERENCE_ROOT = Path("data/results")
 OUTPUT = Path("data/interim/events_venus_top5_2day.csv")
 
 
@@ -68,6 +73,14 @@ def reference_runner(seed: int):
 
 
 def main() -> None:
+    global REFERENCE_ROOT
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--references", type=Path, default=REFERENCE_ROOT)
+    parser.add_argument("--output", type=Path, default=OUTPUT)
+    parser.add_argument("--seeds", type=int, default=30, help="Seeds 0 to SEEDS - 1")
+    parser.add_argument("--depth-permille", type=int, default=250)
+    args = parser.parse_args()
+    REFERENCE_ROOT = args.references
     calendar = daily_calendar(
         start_day=0,
         end_day=2,
@@ -78,18 +91,18 @@ def main() -> None:
 
     calibrated = calibrate_targets(
         calendar=calendar,
-        seeds=range(30),
+        seeds=range(args.seeds),
         reference_runner=reference_runner,
-        depth_permille=250,
+        depth_permille=args.depth_permille,
     )
 
-    if len(calibrated) != 60:
-        raise ValueError(f"Expected 60 calibrated events, got {len(calibrated)}")
+    if len(calibrated) != 2 * args.seeds:
+        raise ValueError(f"Expected {2 * args.seeds} calibrated events, got {len(calibrated)}")
 
-    write_calibrated_events_csv(calibrated, OUTPUT)
+    write_calibrated_events_csv(calibrated, args.output)
 
     print(f"Generated {len(calibrated)} calibrated events")
-    print(f"Saved to: {OUTPUT}")
+    print(f"Saved to: {args.output}")
 
     for event in calibrated[:2]:
         print(

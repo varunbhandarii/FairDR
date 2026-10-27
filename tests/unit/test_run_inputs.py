@@ -97,36 +97,14 @@ def test_policy_factory_selects_existing_configured_class(name: str) -> None:
     assert build_policy(value, inputs.tenants, value.root_seed).name == name
 
 
-def test_fixed_priority_factory_reports_missing_shared_tier_helper() -> None:
-    from importlib import import_module
+def test_fixed_priority_factory_draws_tiers_from_the_tenant_tier_stream() -> None:
+    from fairdr.policies.baselines import FixedPriority
 
-    value = config(policy={"name": "fixed-priority"})
-    inputs = build_engine_inputs(value, jobs(), ())
-    try:
-        import_module("fairdr.workload.attributes")
-    except ModuleNotFoundError:
-        with pytest.raises(NotImplementedError, match="tenant_tiers"):
-            build_policy(value, inputs.tenants, value.root_seed)
-
-
-def test_fixed_priority_factory_uses_owner_supplied_helper(monkeypatch: pytest.MonkeyPatch) -> None:
-    import sys
-    from types import ModuleType
-
-    from fairdr.policies.baselines import FixedPriority, TenantTier
-
-    module = ModuleType("fairdr.workload.attributes")
-    calls: list[tuple[int, tuple[str, ...]]] = []
-
-    def tiers(root_seed: int, tenants: Any) -> tuple[TenantTier, ...]:
-        calls.append((root_seed, tuple(tenants)))
-        return (TenantTier("A", 2), TenantTier("B", 0))
-
-    module.tenant_tiers = tiers  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, module.__name__, module)
     value = config(policy={"name": "fixed-priority"})
     inputs = build_engine_inputs(value, jobs(), ())
     policy = build_policy(value, inputs.tenants, 0)
     assert isinstance(policy, FixedPriority)
-    assert calls == [(0, ("A", "B"))]
-    assert [tier.tier for tier in policy.tenant_tiers] == [2, 0]
+    assert [(tier.tenant, tier.tier) for tier in policy.tenant_tiers] == [("A", 2), ("B", 0)]
+    root_one = build_policy(value, inputs.tenants, 1)
+    assert isinstance(root_one, FixedPriority)
+    assert [tier.tier for tier in root_one.tenant_tiers] == [1, 0]

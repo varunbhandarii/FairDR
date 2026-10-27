@@ -2,7 +2,6 @@
 
 from collections.abc import Sequence
 from dataclasses import asdict
-from importlib import import_module
 from typing import Any
 
 from fairdr.config import RunConfig
@@ -13,6 +12,7 @@ from fairdr.policies import baselines
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.common import _require_int
 from fairdr.policies.fairdr import FairDR
+from fairdr.workload.attributes import tenant_tiers
 
 
 def build_engine_inputs(
@@ -92,20 +92,6 @@ def build_policy(
         case "round-robin-burden":
             return baselines.RoundRobinBurden()
         case "fixed-priority":
-            try:
-                attributes = import_module("fairdr.workload.attributes")
-            except ModuleNotFoundError as error:
-                if error.name != "fairdr.workload.attributes":
-                    raise
-                raise NotImplementedError(
-                    "Fixed-priority needs the workload owner's tenant_tiers helper"
-                ) from error
-            names = tuple(
-                sorted((tenant.tenant for tenant in tenants), key=lambda t: t.encode("utf-8"))
+            return baselines.FixedPriority(
+                tenant_tiers(root_seed, (tenant.tenant for tenant in tenants))
             )
-            tiers = tuple(attributes.tenant_tiers(root_seed, names))
-            if tuple(tier.tenant for tier in tiers) != names:
-                raise ValueError(
-                    "Shared tenant_tiers must cover the configured tenants in UTF-8 order"
-                )
-            return baselines.FixedPriority(tiers)

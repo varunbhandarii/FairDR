@@ -106,9 +106,13 @@ def materialize_slice(
         new = begin <= submit < end
         if not (carry or new):
             continue
+        service_ms = round(float(row["duration"]) * 1000)
         if carry:
             running = start < begin
             submit_ms = 0 if running else 1
+            if running:
+                # A job already running at the window start replays only its remaining time.
+                service_ms = _millis(finish, begin)
             counts["running_carry" if running else "queued_carry"] += 1
         else:
             submit_ms = _millis(submit, begin)
@@ -123,7 +127,7 @@ def materialize_slice(
                 "tenant": tenant,
                 "user": row.get("user", ""),
                 "submit_ms": submit_ms,
-                "service_ms": round(float(row["duration"]) * 1000),
+                "service_ms": service_ms,
                 "gpus": gpus,
                 "recorded_nodes": int(float(row["node_num"])),
                 "carry_over": str(carry).lower(),
@@ -132,7 +136,7 @@ def materialize_slice(
         )
     if len({r["job_id"] for r in records}) != len(records):
         raise ValueError("Duplicate job IDs in slice")
-    records.sort(key=lambda r: (r["submit_ms"], r["job_id"]))
+    records.sort(key=lambda r: (r["submit_ms"], int(r["job_id"])))
     output_csv = Path(output_csv)
     output_csv.parent.mkdir(parents=True, exist_ok=True)
     with output_csv.open("w", encoding="utf-8", newline="") as stream:
@@ -140,9 +144,10 @@ def materialize_slice(
         writer.writeheader()
         writer.writerows(records)
     archive = Path(raw_dir) / "data.zip"
-    archive_sha256 = (
-        hashlib.file_digest(archive.open("rb"), "sha256").hexdigest() if archive.is_file() else None
-    )
+    archive_sha256 = None
+    if archive.is_file():
+        with archive.open("rb") as stream:
+            archive_sha256 = hashlib.file_digest(stream, "sha256").hexdigest()
     metadata = {
         "archive_sha256": archive_sha256,
         "window_start": window_start,
@@ -155,6 +160,6 @@ def materialize_slice(
         "inputs_sha256": hashlib.sha256(output_csv.read_bytes()).hexdigest(),
     }
     output_csv.with_suffix(".json").write_text(
-        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
     )
     return metadata
