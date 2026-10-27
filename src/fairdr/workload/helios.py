@@ -1,4 +1,4 @@
-"""Deterministic Helios Venus trace slicing (D15/D16).
+"""Deterministic Helios Venus trace slicing with a warm start.
 
 This module deliberately uses only the standard library. Input files remain local.
 """
@@ -56,7 +56,7 @@ def materialize_slice(
     """Write seed-free UTF-8/LF slice and sidecar; return the sidecar metadata.
 
     ``top_k`` ranks tenants by GPU-hours of new jobs in the full September window,
-    consistent with the Phase 1 profile. Pass explicit tenants for reproducibility.
+    consistent with the recorded trace profile. Pass explicit tenants for reproducibility.
     """
     if (tenants is None) == (top_k is None):
         raise ValueError("Provide exactly one of tenants or top_k")
@@ -113,7 +113,9 @@ def materialize_slice(
         else:
             submit_ms = _millis(submit, begin)
             if submit_ms < 1000:
-                raise ValueError("New job arrives before 1,000 ms; violates D16")
+                raise ValueError(
+                    "New job arrives before 1,000 ms, where only carry-over jobs may start"
+                )
             counts["new"] += 1
         records.append(
             {
