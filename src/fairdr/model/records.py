@@ -253,6 +253,7 @@ class Perturbation:
     job_ids: tuple[int, ...]
     duration_ms: TimeMs
     kind: Literal["execution_hold"]
+    start_offsets_ms: tuple[TimeMs, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
