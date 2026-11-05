@@ -1,4 +1,4 @@
-"""The two hand-solved toy instances as engine inputs, with their policy configurations.
+"""The hand-solved toy instances as engine inputs, with their policy configurations.
 
 Values follow the toy manifests exactly: whole minutes converted to integer milliseconds,
 host draw 0 W, 240 W active and 30 W idle per GPU, no draining, no periodic checkpoints,
@@ -125,6 +125,30 @@ def toy2(*, events: bool = True) -> EngineInputs:
         events=calendar if events else (),
         resume_ramp_ms=0,
         horizon_ms=1_200 * MINUTE_MS,
+    )
+
+
+def toy3(*, events: bool = True) -> EngineInputs:
+    """Toy 3: a 14-GPU gang across two nodes, a restore at ``d - s`` and a rollback.
+
+    ``events=False`` gives the zero-event reference with otherwise identical inputs.
+    """
+    stall, restore = 2 * MINUTE_MS, 4 * MINUTE_MS
+    jobs = (
+        _job(1, "A", 14, 300, stall_ms=stall, restore_ms=restore),
+        _job(2, "A", 2, 300, stall_ms=stall, restore_ms=restore),
+        _job(3, "B", 8, 300, stall_ms=stall, restore_ms=restore),
+    )
+    tenants = (TenantSpec("A", 16, (0, 1)), TenantSpec("B", 8, (2,)))
+    calendar = (_event(1, 50, 60, 120, 2_820), _event(2, 121, 125, 185, 2_820))
+    return EngineInputs(
+        jobs=jobs,
+        tenants=tenants,
+        nodes=_nodes(tenants),
+        power=TOY_POWER,
+        events=calendar if events else (),
+        resume_ramp_ms=0,
+        horizon_ms=600 * MINUTE_MS,
     )
 
 
