@@ -1,13 +1,50 @@
-"""Reserved command interface for experiment execution."""
+"""Run a sweep in parallel from a clean checkout and write its results index."""
 
 import argparse
+import sys
+from pathlib import Path
+
+from fairdr.config import load_sweep
+from fairdr.experiments.sweep import Attribution, SweepFailedError, load_calendar, run_sweep
+from fairdr.metrics.core import WINDOW_MS
+from fairdr.metrics.placebo import PLACEBO_K
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("config", help="Sweep configuration path")
-    parser.parse_args()
-    parser.exit(2, "Experiment execution is not implemented yet.\n")
+    parser.add_argument("sweep", type=Path, help="Sweep YAML: base run, seeds and grid")
+    calendar = parser.add_mutually_exclusive_group()
+    calendar.add_argument(
+        "--events", type=Path, help="Calibrated event CSV with each seed's calendar"
+    )
+    calendar.add_argument("--reference", action="store_true", help="Use empty calendars")
+    parser.add_argument(
+        "--attribution", action="store_true", help="Add forked attribution and placebos"
+    )
+    parser.add_argument("--placebos", type=int, default=PLACEBO_K)
+    parser.add_argument("--window-ms", type=int, default=WINDOW_MS)
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--output-root", type=Path, default=Path("data/results"))
+    args = parser.parse_args()
+    if args.reference and args.attribution:
+        parser.error("A reference run has no events to attribute")
+    try:
+        index = run_sweep(
+            load_sweep(args.sweep),
+            args.output_root,
+            workers=args.workers,
+            calendar=load_calendar(args.events) if args.events else None,
+            reference=args.reference,
+            attribution=(Attribution(args.window_ms, args.placebos) if args.attribution else None),
+        )
+    except SweepFailedError as error:
+        print(error.index)
+        for run_id, message in sorted(error.failures.items()):
+            print(f"{run_id[:16]}: {message}", file=sys.stderr)
+        parser.exit(1, f"{error}\n")
+    except (ValueError, OSError, NotImplementedError) as error:
+        parser.exit(2, f"Sweep unavailable: {error}\n")
+    print(index)
 
 
 if __name__ == "__main__":
