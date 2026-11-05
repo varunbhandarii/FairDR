@@ -8,6 +8,7 @@ from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter_ns
+from typing import Any
 
 from fairdr.config import RunConfig
 from fairdr.core import engine
@@ -16,6 +17,7 @@ from fairdr.experiments.identity import RunIdentity, make_run_identity
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobObservation, SimRecords
+from fairdr.policies.api import CurtailmentPolicy
 from fairdr.workload.attributes import scenario_predicted_service_ms
 
 
@@ -36,7 +38,28 @@ class RunResult:
     wall_time_ns: int
 
 
-def _provenance(config: RunConfig) -> tuple[str, bytes, bytes]:
+@dataclass(frozen=True, slots=True)
+class Provenance:
+    """The committed code, locked dependencies and exact workload bytes a run uses."""
+
+    git_commit: str
+    lockfile: bytes
+    workload: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedRun:
+    """A run's effective configuration, engine inputs, identity and configured policy."""
+
+    config: RunConfig
+    inputs: EngineInputs
+    identity: RunIdentity
+    policy: CurtailmentPolicy[Any]
+
+
+def checkout() -> tuple[Path, str, bytes]:
+    """The clean Git checkout this source belongs to: its root, commit and lockfile."""
+
     def git(*args: str) -> str:
         result = subprocess.run(["git", *args], capture_output=True, text=True, check=False)
         if result.returncode:
@@ -48,8 +71,12 @@ def _provenance(config: RunConfig) -> tuple[str, bytes, bytes]:
         raise ValueError("The imported FairDR source must belong to the current Git checkout")
     if git("status", "--porcelain", "--untracked-files=all"):
         raise ValueError("Commit source changes before running; the working tree is dirty")
-    commit = git("rev-parse", "HEAD")
-    return commit, (root / "uv.lock").read_bytes(), (root / config.workload_path).read_bytes()
+    return root, git("rev-parse", "HEAD"), (root / "uv.lock").read_bytes()
+
+
+def _provenance(config: RunConfig) -> tuple[str, bytes, bytes]:
+    root, commit, lockfile = checkout()
+    return commit, lockfile, (root / config.workload_path).read_bytes()
 
 
 def _slice_rows(raw: bytes) -> dict[int, dict[str, str]]:
@@ -123,32 +150,61 @@ def _validate_predictions(raw: bytes, jobs: Sequence[JobSpec], config: RunConfig
             )
 
 
-def run(
-    config: RunConfig, jobs: Sequence[JobSpec], events: Sequence[CurtailmentEvent]
-) -> RunResult:
-    """Run materialized inputs in a clean committed checkout and return offline output."""
-    inputs = build_engine_inputs(config, jobs, events)
+def effective_config(config: RunConfig, events: Sequence[CurtailmentEvent]) -> RunConfig:
+    """The configuration with the supplied calendar, in notice order, as the run records it."""
     raw = config.model_dump()
-    raw["events"] = [asdict(event) for event in inputs.events]
-    effective = RunConfig.model_validate(raw)
-    commit, lockfile, workload = _provenance(effective)
-    _validate_slice(workload, inputs.jobs)
-    _validate_predictions(workload, inputs.jobs, effective)
+    ordered = sorted(events, key=lambda event: (event.notice_ms, event.event_id))
+    raw["events"] = [asdict(event) for event in ordered]
+    return RunConfig.model_validate(raw)
+
+
+def prepare(
+    config: RunConfig,
+    jobs: Sequence[JobSpec],
+    events: Sequence[CurtailmentEvent],
+    *,
+    provenance: Provenance | None = None,
+) -> PreparedRun:
+    """Bind materialized inputs to their provenance; read it from Git unless supplied."""
+    inputs = build_engine_inputs(config, jobs, events)
+    effective = effective_config(config, inputs.events)
+    if provenance is None:
+        provenance = Provenance(*_provenance(effective))
+    _validate_slice(provenance.workload, inputs.jobs)
+    _validate_predictions(provenance.workload, inputs.jobs, effective)
     identity = make_run_identity(
         effective,
-        git_commit=commit,
-        lockfile=lockfile,
-        inputs_sha256=hashlib.sha256(workload).hexdigest(),
+        git_commit=provenance.git_commit,
+        lockfile=provenance.lockfile,
+        inputs_sha256=hashlib.sha256(provenance.workload).hexdigest(),
     )
     policy = build_policy(effective, inputs.tenants, effective.root_seed)
+    return PreparedRun(effective, inputs, identity, policy)
+
+
+def simulate(prepared: PreparedRun) -> RunResult:
+    """Run a prepared run to its half-open horizon and return its offline output."""
     started = perf_counter_ns()
-    sim = engine.create_sim(inputs, policy)
-    engine.run_until(sim, inputs.horizon_ms)
+    sim = engine.create_sim(prepared.inputs, prepared.policy)
+    engine.run_until(sim, prepared.inputs.horizon_ms)
     output = engine.records(sim)
     observations = engine.observe_jobs(sim)
     final_digest = engine.digest(sim)
     if len(final_digest) != 32:
         raise ValueError("The engine must return its canonical 32-byte digest")
     return RunResult(
-        effective, inputs, identity, output, observations, final_digest, perf_counter_ns() - started
+        prepared.config,
+        prepared.inputs,
+        prepared.identity,
+        output,
+        observations,
+        final_digest,
+        perf_counter_ns() - started,
     )
+
+
+def run(
+    config: RunConfig, jobs: Sequence[JobSpec], events: Sequence[CurtailmentEvent]
+) -> RunResult:
+    """Run materialized inputs in a clean committed checkout and return offline output."""
+    return simulate(prepare(config, jobs, events))
