@@ -29,6 +29,7 @@ class PlaceboRecord:
     branch: int
     held_job_id: int
     statistic_gpu_ms: int
+    hold_offset_ms: int
 
 
 @dataclass(frozen=True, slots=True)
