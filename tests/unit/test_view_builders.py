@@ -112,6 +112,17 @@ def test_inconsistent_inputs_are_rejected(
         cluster_view(tenants(("A", 1), ("B", 1)), drafts, now_ms=now, event=EVENT, plans=plans)
 
 
+def test_a_job_that_finished_restoring_after_its_planned_begin_keeps_its_plan() -> None:
+    # Restored at 1,300 after the planned checkpoint begin at 1,200: too late to start.
+    plan = pause_plan(1, EVENT, checkpoint_begin_ms=1_200)
+    late = JobDraft(1, "A", state_enter_ms=1_300)
+    view = cluster_view(tenants(("A", 1)), (late,), now_ms=1_500, event=EVENT, plans=(plan,))
+    assert view.pause_plans == (plan,)
+    early = replace(late, state_enter_ms=1_199)
+    with pytest.raises(ValueError, match="already be checkpointing"):
+        cluster_view(tenants(("A", 1)), (early,), now_ms=1_500, event=EVENT, plans=(plan,))
+
+
 def test_an_event_without_lead_is_announced_at_its_start() -> None:
     event = CurtailmentEvent(1, 2_000, 2_000, 9_000, 2_500)
     for now, valid in ((2_000, True), (2_001, False)):
