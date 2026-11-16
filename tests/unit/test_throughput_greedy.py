@@ -10,7 +10,7 @@ from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
 from fairdr.model.records import DirectCharge, JobState
 from fairdr.policies.api import Action, CancelPause, CompletionObservation, Pause, Resume
-from fairdr.policies.baselines import GreedyState, ThroughputGreedy
+from fairdr.policies.baselines import GreedyState, TenantQuota, ThroughputGreedy
 from fairdr.policies.fairdr import FairDR
 from tests.fixtures.views import JobDraft, cluster_view, pause_plan, tenants
 from tests.policy_cases import MINUTE, toy1, toy2
@@ -26,7 +26,7 @@ def _fresh(specs: tuple[TenantSpec, ...]) -> GreedyState:
 
 def test_name_and_initial_state() -> None:
     assert POLICY.name == "throughput-greedy"
-    assert _fresh(tenants(("A", 1))) == GreedyState(None, (), False)
+    assert _fresh(tenants(("A", 1))) == GreedyState((TenantQuota("A", 8),), None, (), False)
 
 
 @pytest.mark.parametrize(
@@ -186,4 +186,4 @@ def test_valid_charges_only_advance_the_cursor() -> None:
     state = _fresh(tenants(("A", 1)))
     state = POLICY.on_charge(charge(3, 1, "A", "rollback", 7, 7, 2, 5), state)
     state = POLICY.on_charge(charge(8, 1, "A", "restore", 7, 9, 2), state)
-    assert state == GreedyState(8, (), False)
+    assert state == GreedyState((TenantQuota("A", 8),), 8, (), False)

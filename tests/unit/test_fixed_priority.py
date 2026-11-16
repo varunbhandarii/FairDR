@@ -11,7 +11,7 @@ from hypothesis import strategies as st
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
 from fairdr.model.records import JobState
 from fairdr.policies.api import Action, CancelPause, ClusterView, Pause, Resume
-from fairdr.policies.baselines import ChargeCursorState, FixedPriority, TenantTier
+from fairdr.policies.baselines import ChargeCursorState, FixedPriority, TenantQuota, TenantTier
 from fairdr.policies.common import marginal_relief_w, projected_reserved_w
 from fairdr.rng import DrawKey, uniform_int
 from tests.fixtures.views import (
@@ -140,7 +140,7 @@ def test_resumes_highest_tier_first_then_entry_time_tenant_and_job_id() -> None:
         view = cluster_view(specs, drafts, now_ms=now, event=event)
         actions, state = fixed.on_headroom(view, fixed.init_state(specs))
         assert actions == [Resume(4), Resume(6), Resume(2), Resume(3), Resume(1)]
-        assert state == ChargeCursorState(None)
+        assert state == ChargeCursorState(tuple(TenantQuota(name, 8) for name in "ABC"), None)
 
 
 def test_over_cap_headroom_returns_only_pauses_by_tier() -> None:
@@ -172,7 +172,9 @@ def test_notice_headroom_withdraws_unneeded_plans_before_their_checkpoint() -> N
 def test_every_tenant_needs_a_tier_and_tiers_must_be_integers() -> None:
     with pytest.raises(ValueError, match="no priority tier"):
         policy(A=0).init_state(TWO)
-    assert policy(A=0, B=1, C=2).init_state(TWO) == ChargeCursorState(None)
+    assert policy(A=0, B=1, C=2).init_state(TWO) == ChargeCursorState(
+        (TenantQuota("A", 8), TenantQuota("B", 8)), None
+    )
     with pytest.raises(ValueError):
         FixedPriority((TenantTier("A", True),))
     with pytest.raises(ValueError):
@@ -183,7 +185,7 @@ def test_every_tenant_needs_a_tier_and_tiers_must_be_integers() -> None:
 def test_invalid_charges_are_rejected(record: Any) -> None:
     fixed = policy(A=0)
     state = fixed.on_charge(charge(4, 1, "A", "pause", 0, 10, 2), fixed.init_state(TWO[:1]))
-    assert state == ChargeCursorState(4)
+    assert state == ChargeCursorState((TenantQuota("A", 8),), 4)
     with pytest.raises(ValueError):
         fixed.on_charge(record, state)
 

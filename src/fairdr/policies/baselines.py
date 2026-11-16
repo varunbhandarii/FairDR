@@ -2,7 +2,7 @@
 behavior is not implemented raises NotImplementedError. Greedy-rank baselines call
 fairdr.policies.common, never a copy of it."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 
@@ -25,9 +25,19 @@ _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTO
 
 
 @dataclass(frozen=True, slots=True)
-class GreedyState:
-    """Charge cursor plus the shared prediction-residual window."""
+class TenantQuota:
+    """One row of the run's tenant table, which every baseline state carries so that a
+    charge naming an unknown tenant or exceeding its quota fails under every policy."""
 
+    tenant: str
+    quota_gpus: int
+
+
+@dataclass(frozen=True, slots=True)
+class GreedyState:
+    """Tenant table, charge cursor and the shared prediction-residual window."""
+
+    tenants: tuple[TenantQuota, ...]
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
     prediction_fallback: bool
@@ -42,6 +52,8 @@ class TenantWattTime:
 
 @dataclass(frozen=True, slots=True)
 class HyPPState:
+    """Committed watt-time per tenant, which doubles as the tenant table."""
+
     watt_time: tuple[TenantWattTime, ...]
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
@@ -50,12 +62,14 @@ class HyPPState:
 
 @dataclass(frozen=True, slots=True)
 class ChargeCursorState:
+    tenants: tuple[TenantQuota, ...]
     last_charge_record_id: int | None
 
 
 @dataclass(frozen=True, slots=True)
 class RoundRobinState:
     pointer: int
+    tenants: tuple[TenantQuota, ...]
     last_charge_record_id: int | None
 
 
@@ -65,20 +79,27 @@ class TenantTier:
     tier: int
 
 
-def _require_tenants(tenants: Sequence[TenantSpec]) -> None:
-    """Reject the tenant lists FairDR's init_state rejects."""
+def _tenant_table(tenants: Sequence[TenantSpec]) -> tuple[TenantQuota, ...]:
+    """The run's tenants sorted by UTF-8 bytes; rejects the lists FairDR's init_state rejects."""
     if not tenants or len({tenant.tenant for tenant in tenants}) != len(tenants):
         raise ValueError("Tenants must be nonempty and unique")
     for tenant in tenants:
         common._require_int("quota_gpus", tenant.quota_gpus, minimum=1)
+    return tuple(
+        TenantQuota(tenant.tenant, tenant.quota_gpus)
+        for tenant in sorted(tenants, key=lambda tenant: tenant.tenant.encode("utf-8"))
+    )
 
 
-def _charge_cursor(charge: DirectCharge, last_record_id: int | None) -> int:
-    """Validate a charge record as FairDR does before touching state; return its record ID.
+def _quotas(table: Sequence[TenantQuota] | Sequence[TenantWattTime]) -> dict[str, int]:
+    return {entry.tenant: entry.quota_gpus for entry in table}
 
-    Baseline states carry no tenant table, so a charge's tenant and quota are left to the
-    engine's input validation, which rejects jobs of unknown tenants or above quota.
-    """
+
+def _charge_cursor(
+    charge: DirectCharge, last_record_id: int | None, quotas: Mapping[str, int]
+) -> int:
+    """Validate a charge record exactly as FairDR does before touching state, including its
+    tenant's membership and quota; return its record ID."""
     for name in (
         "record_id",
         "cause_event_id",
@@ -96,13 +117,15 @@ def _charge_cursor(charge: DirectCharge, last_record_id: int | None) -> int:
         raise ValueError("Unknown charge kind")
     if charge.gpu_ms != charge.gpus * charge.duration_ms:
         raise ValueError("Charge GPU-time does not match duration and gang size")
+    if not isinstance(charge.tenant, str) or charge.tenant not in quotas:
+        raise ValueError("Charge names an unknown tenant")
+    if charge.gpus > quotas[charge.tenant]:
+        raise ValueError("A charged job exceeds its tenant quota")
     if charge.kind == "rollback":
         if charge.interval_start_ms != charge.interval_end_ms:
             raise ValueError("Rollback is an instantaneous lost-work charge")
     elif charge.interval_end_ms - charge.interval_start_ms != charge.duration_ms:
         raise ValueError("Slot-time charge must equal its interval duration")
-    if not isinstance(charge.tenant, str) or not charge.tenant:
-        raise ValueError("Charge names no tenant")
     return charge.record_id
 
 
@@ -179,8 +202,7 @@ class ThroughputGreedy:
         return "throughput-greedy"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> GreedyState:
-        _require_tenants(tenants)
-        return GreedyState(None, (), False)
+        return GreedyState(_tenant_table(tenants), None, (), False)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: GreedyState
@@ -207,7 +229,10 @@ class ThroughputGreedy:
 
     def on_charge(self, charge: DirectCharge, state: GreedyState) -> GreedyState:
         return replace(
-            state, last_charge_record_id=_charge_cursor(charge, state.last_charge_record_id)
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
         )
 
 
@@ -315,10 +340,10 @@ class FixedPriority:
         raise ValueError(f"Tenant {tenant!r} has no priority tier")
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
-        _require_tenants(tenants)
-        for tenant in tenants:
+        table = _tenant_table(tenants)
+        for tenant in table:
             self._tier(tenant.tenant)
-        return ChargeCursorState(None)
+        return ChargeCursorState(table, None)
 
     def _select(self, view: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
         """Lowest tier first, then largest marginal relief, tenant bytes and job_id; only
@@ -374,7 +399,12 @@ class FixedPriority:
         return _headroom_actions(view, self._select, self._resume_order), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
-        return ChargeCursorState(_charge_cursor(charge, state.last_charge_record_id))
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
