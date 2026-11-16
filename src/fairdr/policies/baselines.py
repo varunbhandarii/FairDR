@@ -593,27 +593,114 @@ class HyPPCumulativeWatts:
 
 @dataclass(frozen=True, slots=True)
 class AstraeaStyle:
-    """The tenant with the most attained GPU-time per quota GPU sheds first."""
+    """The tenant with the most attained GPU-time per quota GPU, projected to the event's
+    end, sheds first; within it, the job with the most attained service. Attainment is
+    allocated GPU time read from view.tenant_usage, so finished jobs count. Positive
+    relief only, then FairDR's prune; the least-served tenant resumes first."""
 
     @property
     def name(self) -> str:
         return "astraea-style"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return ChargeCursorState(_tenant_table(tenants), None)
+
+    @staticmethod
+    def _attained(view: ClusterView, state: ChargeCursorState) -> dict[str, int]:
+        attained = {usage.tenant: usage.attained_gpu_ms for usage in view.tenant_usage}
+        missing = [row.tenant for row in state.tenants if row.tenant not in attained]
+        if missing:
+            raise ValueError(f"No attained GPU-time for tenant {missing[0]!r}")
+        return attained
+
+    def _select(
+        self, view: ClusterView, state: ChargeCursorState, target_w: int, deadline_ms: int
+    ) -> tuple[int, ...]:
+        """Most served tenant by projected ratio, then earliest UTF-8; within it the most
+        attained service (gpus x elapsed_ms), then lowest job_id; rescored each pick."""
+        event = view.active_event
+        if event is None:
+            raise ValueError("Selection requires an announced or active event")
+        attained = self._attained(view, state)
+        quotas = _quotas(state.tenants)
+        jobs = {job.job_id: job for job in view.jobs}
+        pool = _candidates(view)
+        selected: list[int] = []
+        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+            remaining = [job_id for job_id in pool if job_id not in selected]
+            positive = [
+                job_id
+                for job_id in remaining
+                if common.marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms) > 0
+            ]
+            if not positive:
+                break
+            unselected_gpus: dict[str, int] = {}
+            for job_id in remaining:
+                job = jobs[job_id]
+                unselected_gpus[job.tenant] = unselected_gpus.get(job.tenant, 0) + job.gpus
+
+            remaining_ms = event.end_ms - view.now_ms
+            ratios = {
+                name: Fraction(
+                    attained[name] + unselected_gpus[name] * remaining_ms,
+                    quotas[name] * event.end_ms,
+                )
+                for name in sorted({jobs[job_id].tenant for job_id in positive})
+            }
+            tenant = min(ratios, key=lambda name: (-ratios[name], name.encode("utf-8")))
+            selected.append(
+                min(
+                    (job_id for job_id in positive if jobs[job_id].tenant == tenant),
+                    key=lambda job_id: (-jobs[job_id].gpus * jobs[job_id].elapsed_ms, job_id),
+                )
+            )
+        return common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+
+    def _resume_order(self, view: ClusterView, state: ChargeCursorState) -> tuple[int, ...]:
+        """Least attained GPU-time per quota GPU first, then (state_enter_ms, tenant bytes,
+        job_id)."""
+        attained = self._attained(view, state)
+        quotas = _quotas(state.tenants)
+        planned = {plan.job_id for plan in view.pause_plans}
+        eligible = [
+            job for job in view.jobs if job.state is JobState.PAUSED and job.job_id not in planned
+        ]
+        eligible.sort(
+            key=lambda job: (
+                Fraction(attained[job.tenant], quotas[job.tenant]),
+                job.state_enter_ms,
+                job.tenant.encode("utf-8"),
+                job.job_id,
+            )
+        )
+        return tuple(job.job_id for job in eligible)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return _headroom_actions(
+            view,
+            lambda current, target_w, deadline_ms: self._select(
+                current, state, target_w, deadline_ms
+            ),
+            lambda current: self._resume_order(current, state),
+        ), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
