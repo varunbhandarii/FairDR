@@ -5,10 +5,11 @@ fairdr.policies.common, never a copy of it."""
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from fractions import Fraction
 
 from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
-from fairdr.model.records import DirectCharge, JobState
+from fairdr.model.records import DirectCharge, JobState, PausePlanView
 from fairdr.policies import common
 from fairdr.policies.api import (
     Action,
@@ -41,6 +42,27 @@ class GreedyState:
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
     prediction_fallback: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TenantDraw:
+    """A tenant's running-power reservation over its candidates at an event's notice."""
+
+    tenant: str
+    draw_w: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProportionalState:
+    """GreedyState's fields plus the current event's split: the tenants with positive draw
+    at its notice, in shedding order. The split is kept for that event only."""
+
+    tenants: tuple[TenantQuota, ...]
+    last_charge_record_id: int | None
+    completions: tuple[CompletionObservation, ...]
+    prediction_fallback: bool
+    event_id: int | None
+    draws: tuple[TenantDraw, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +151,9 @@ def _charge_cursor(
     return charge.record_id
 
 
-def _observe(view: ClusterView, state: GreedyState, config: FairDRConfig) -> GreedyState:
+def _observe[S: (GreedyState, ProportionalState, HyPPState)](
+    view: ClusterView, state: S, config: FairDRConfig
+) -> S:
     """Fold the view's new completions into the window and recompute the fallback flag."""
     completions = common.update_observations(
         state.completions, view.new_completions, size=config.residual_window
@@ -145,17 +169,26 @@ def _unit_weights(view: ClusterView) -> dict[str, Decimal]:
     return {tenant.tenant: Decimal(1) for tenant in view.tenants}
 
 
+def _fairdr_reprune(
+    view: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
+) -> tuple[int, ...]:
+    return common.prune(view, plans, target_w=target_w, deadline_ms=deadline_ms)
+
+
 def _headroom_actions(
     view: ClusterView,
     select: Callable[[ClusterView, int, int], tuple[int, ...]],
     resume_order: Callable[[ClusterView], tuple[int, ...]],
+    reprune: Callable[[ClusterView, tuple[int, ...], int, int], tuple[int, ...]] = (
+        _fairdr_reprune
+    ),
 ) -> list[Action]:
     """The shared headroom skeleton for a baseline with its own
     victim order and resume order. It follows common.headroom_actions step for step:
-    during notice, re-prune this event's withdrawable plans with FairDR's prune and cancel
-    the dropped ones; if the projection still exceeds the target, return only those
-    cancellations and Pause actions for new victims; otherwise also request every
-    eligible resume. Outside an event it only requests resumes.
+    during notice, re-prune this event's withdrawable plans (with FairDR's prune unless the
+    baseline has its own) and cancel the dropped ones; if the projection still exceeds the
+    target, return only those cancellations and Pause actions for new victims; otherwise
+    also request every eligible resume. Outside an event it only requests resumes.
     """
     event = view.active_event
     if event is None or view.now_ms >= event.end_ms:
@@ -178,7 +211,7 @@ def _headroom_actions(
             view,
             pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
         )
-        kept = common.prune(base, cancellable, target_w=event.target_w, deadline_ms=deadline)
+        kept = reprune(base, cancellable, event.target_w, deadline)
         cancelled = set(cancellable).difference(kept)
         actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
         view = replace(
@@ -188,6 +221,64 @@ def _headroom_actions(
     if common.projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
         return [*actions, *(Pause(job_id) for job_id in select(view, event.target_w, deadline))]
     return [*actions, *(Resume(job_id) for job_id in resume_order(view))]
+
+
+def _candidates(view: ClusterView) -> tuple[int, ...]:
+    """Allocated jobs without a pending pause plan, in view order."""
+    planned = {plan.job_id for plan in view.pause_plans}
+    return tuple(
+        job.job_id for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
+    )
+
+
+def _greedy_pick(
+    view: ClusterView,
+    selection: Sequence[int],
+    pool: Sequence[int],
+    deadline_ms: int,
+    *,
+    config: FairDRConfig,
+    fallback: bool,
+) -> int | None:
+    """The greedy-rank maximum over ``pool`` given ``selection``, from common.select_greedy
+    itself: the selection enters as due plans, exactly as select_greedy scores its own
+    picks, and the target sits one watt below the current projection, so the first pick
+    with positive relief ends the loop. None when no job in the pool frees anything."""
+    projection = common.projected_reserved_w(view, selection, deadline_ms=deadline_ms)
+    remaining = tuple(job_id for job_id in pool if job_id not in selection)
+    if projection == 0 or not remaining:
+        return None
+    event_id = view.active_event.event_id if view.active_event is not None else 0
+    planned = replace(
+        view,
+        pause_plans=(
+            *view.pause_plans,
+            *(PausePlanView(job_id, event_id, deadline_ms, None) for job_id in selection),
+        ),
+    )
+    picked = common.select_greedy(
+        planned,
+        target_w=projection - 1,
+        deadline_ms=deadline_ms,
+        weights=_unit_weights(view),
+        candidates=remaining,
+        config=config,
+        fallback=fallback,
+    )
+    return picked[0] if picked else None
+
+
+def _default_resume_order(view: ClusterView, held: frozenset[int] = frozenset()) -> tuple[int, ...]:
+    """Eligible PAUSED jobs (no pending plan, not held) by (state_enter_ms, tenant bytes,
+    job_id)."""
+    planned = {plan.job_id for plan in view.pause_plans}
+    eligible = [
+        job
+        for job in view.jobs
+        if job.state is JobState.PAUSED and job.job_id not in planned and job.job_id not in held
+    ]
+    eligible.sort(key=lambda job: (job.state_enter_ms, job.tenant.encode("utf-8"), job.job_id))
+    return tuple(job.job_id for job in eligible)
 
 
 @dataclass(frozen=True, slots=True)
@@ -238,7 +329,10 @@ class ThroughputGreedy:
 
 @dataclass(frozen=True, slots=True)
 class PerEventProportional:
-    """Each tenant sheds a share of the event's need proportional to its draw; no memory."""
+    """Each tenant sheds a share of the event's need proportional to its draw, with the
+    overshoot of its discrete gangs credited to the next tenant; victims are held until
+    the event ends. No memory across events: the split of an event is fixed at its notice
+    and used only for that event's re-prunes and extra victims."""
 
     config: FairDRConfig
 
@@ -246,21 +340,139 @@ class PerEventProportional:
     def name(self) -> str:
         return "per-event-proportional"
 
-    def init_state(self, tenants: Sequence[TenantSpec]) -> GreedyState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+    def init_state(self, tenants: Sequence[TenantSpec]) -> ProportionalState:
+        return ProportionalState(_tenant_table(tenants), None, (), False, None, ())
+
+    @staticmethod
+    def _draws(view: ClusterView) -> tuple[TenantDraw, ...]:
+        """Per-tenant gpus x active watts over the tenant's candidates, positive draws only,
+        larger draw first, then tenant bytes."""
+        allocations = {allocation.job_id: allocation for allocation in view.allocations}
+        jobs = {job.job_id: job for job in view.jobs}
+        totals: dict[str, int] = {}
+        for job_id in _candidates(view):
+            job = jobs[job_id]
+            draw = job.gpus * allocations[job_id].active_gpu_w
+            totals[job.tenant] = totals.get(job.tenant, 0) + draw
+        rows = [TenantDraw(tenant, draw) for tenant, draw in totals.items() if draw > 0]
+        rows.sort(key=lambda row: (-row.draw_w, row.tenant.encode("utf-8")))
+        return tuple(rows)
+
+    def _split(
+        self,
+        view: ClusterView,
+        draws: tuple[TenantDraw, ...],
+        pool: tuple[int, ...],
+        target_w: int,
+        deadline_ms: int,
+        fallback: bool,
+    ) -> tuple[int, ...]:
+        """Shares, carry, tenant-local prune and the unpruned tail sweep over ``pool``."""
+
+        def project(selection: Sequence[int]) -> int:
+            return common.projected_reserved_w(view, selection, deadline_ms=deadline_ms)
+
+        def pick(selection: Sequence[int], options: Sequence[int]) -> int | None:
+            return _greedy_pick(
+                view, selection, options, deadline_ms, config=self.config, fallback=fallback
+            )
+
+        need_w = project(()) - target_w
+        if need_w <= 0:
+            return ()
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        total = sum(row.draw_w for row in draws)
+        selected: list[int] = []
+        carry = Fraction(0)
+        for row in draws:
+            need = Fraction(need_w * row.draw_w, total) - carry
+            own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
+            before = project(selected)
+            mine: list[int] = []
+            while before - project((*selected, *mine)) < need:
+                chosen = pick((*selected, *mine), own)
+                if chosen is None:
+                    break
+                mine.append(chosen)
+            changed = True
+            while changed:  # tenant-local prune, in reverse selection order
+                changed = False
+                for job_id in tuple(reversed(mine)):
+                    reduced = [entry for entry in mine if entry != job_id]
+                    if before - project((*selected, *reduced)) >= need:
+                        mine = reduced
+                        changed = True
+            carry = before - project((*selected, *mine)) - need
+            selected.extend(mine)
+        while project(selected) > target_w:  # tail sweep, never pruned
+            chosen = pick(selected, pool)
+            if chosen is None:
+                break
+            selected.append(chosen)
+        return tuple(selected)
+
+    def _event_draws(self, view: ClusterView, state: ProportionalState) -> tuple[TenantDraw, ...]:
+        event = view.active_event
+        if event is not None and state.event_id == event.event_id:
+            return state.draws
+        return self._draws(view)
 
     def on_signal(
-        self, view: ClusterView, event: CurtailmentEvent, state: GreedyState
-    ) -> tuple[list[Action], GreedyState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        self, view: ClusterView, event: CurtailmentEvent, state: ProportionalState
+    ) -> tuple[list[Action], ProportionalState]:
+        state = _observe(view, state, self.config)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        draws = self._draws(view)
+        state = replace(state, event_id=event.event_id, draws=draws)
+        selected = self._split(
+            view,
+            draws,
+            _candidates(view),
+            event.target_w,
+            event.start_ms,
+            state.prediction_fallback,
+        )
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
-        self, view: ClusterView, state: GreedyState
-    ) -> tuple[list[Action], GreedyState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        self, view: ClusterView, state: ProportionalState
+    ) -> tuple[list[Action], ProportionalState]:
+        state = _observe(view, state, self.config)
+        draws = self._event_draws(view, state)
+        fallback = state.prediction_fallback
+        event = view.active_event
 
-    def on_charge(self, charge: DirectCharge, state: GreedyState) -> GreedyState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            return self._split(
+                current, draws, _candidates(current), target_w, deadline_ms, fallback
+            )
+
+        def reprune(
+            base: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
+        ) -> tuple[int, ...]:
+            # The event's own split over the plans that can still be withdrawn.
+            return self._split(base, draws, plans, target_w, deadline_ms, fallback)
+
+        def resume_order(current: ClusterView) -> tuple[int, ...]:
+            held = frozenset(
+                job.job_id
+                for job in current.jobs
+                if event is not None
+                and current.now_ms < event.end_ms
+                and job.state is JobState.PAUSED
+                and job.pause_cause_event_id == event.event_id
+            )
+            return _default_resume_order(current, held)
+
+        return _headroom_actions(view, select, resume_order, reprune), state
+
+    def on_charge(self, charge: DirectCharge, state: ProportionalState) -> ProportionalState:
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
