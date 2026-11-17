@@ -10,6 +10,9 @@ from fairdr.rng import DrawKey, generator, job_entity_id, uniform_int
 ACTIVE_POWER_STREAM = "attr.active_power_permille"
 TENANT_TIER_STREAM = "baseline.tenant_tier"
 PREDICTION_STREAM = "pred.z"
+EARLY_TERMINATION_STREAM = "pred.early"
+MIXTURE_STREAM = "pred.mix"
+PREDICTION_LEVELS = (0, 10, 25, 50, 100)
 
 
 def job_power_permille(job_id: int, root_seed: int, source_cluster: str = "venus") -> int:
@@ -49,3 +52,44 @@ def predicted_service_ms(
     z = float(generator(key).standard_normal())
     sigma = math.sqrt(math.log(1 + float(relative_error) ** 2))
     return max(1, round(service_ms * math.exp(-(sigma**2) / 2 + sigma * z)))
+
+
+def phase3_predicted_service_ms(
+    job_id: int,
+    service_ms: int,
+    root_seed: int,
+    error_percent: int,
+    state: str = "COMPLETED",
+    source_cluster: str = "venus",
+    *,
+    heavy_tail: bool = False,
+    early_termination: bool = False,
+) -> int:
+    """Materialize deterministic D28 predictions using independent keyed streams.
+
+    The early-termination scenario models CANCELLED/FAILED jobs with true
+    service divided by a uniform fraction; it does not compound lognormal error.
+    """
+    if error_percent not in PREDICTION_LEVELS:
+        raise ValueError("error_percent must be one of 0, 10, 25, 50, 100")
+    if service_ms <= 0:
+        raise ValueError("service_ms must be positive")
+    entity = job_entity_id(source_cluster, job_id)
+    if early_termination and state.upper() in {"CANCELLED", "FAILED"}:
+        key = DrawKey(root_seed, EARLY_TERMINATION_STREAM, entity)
+        fraction = float(generator(key).uniform(0.05, 1.0))
+        return max(1, round(service_ms / fraction))
+    if heavy_tail:
+        draw = uniform_int(DrawKey(root_seed, MIXTURE_STREAM, entity), 0, 9999)
+        relative_error = Decimal("1.50") if draw < 500 else Decimal("0.25")
+    else:
+        relative_error = Decimal(error_percent) / 100
+    return predicted_service_ms(job_id, service_ms, root_seed, relative_error, source_cluster)
+
+
+def within_100_percent_share(actual_and_predicted: Iterable[tuple[int, int]]) -> float:
+    """Fraction with absolute relative error <= 100%, excluding no observations."""
+    pairs = list(actual_and_predicted)
+    if not pairs or any(actual <= 0 for actual, _ in pairs):
+        raise ValueError("Require nonempty pairs with positive actual durations")
+    return sum(abs(predicted - actual) <= actual for actual, predicted in pairs) / len(pairs)

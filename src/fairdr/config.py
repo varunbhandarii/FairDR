@@ -187,6 +187,7 @@ class EventConfig(FrozenModel):
 class RunConfig(FrozenModel):
     schema_version: Literal[1] = 1
     root_seed: NonnegativeInt = 0
+    prediction_error_percent: Literal[0, 10, 25, 50, 100] = 0
     workload_path: str = "data/interim/jobs.csv"
     topology: TopologyConfig
     power: PowerConfig = Field(default_factory=PowerConfig)

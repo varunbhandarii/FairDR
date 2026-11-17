@@ -59,7 +59,7 @@ def main() -> None:
                 if not events:
                     raise ValueError("No calibrated events found for the selected seed")
         quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
-        jobs = HeliosSliceAdapter(quotas, config.checkpoint).load(
+        jobs = HeliosSliceAdapter(quotas, config.checkpoint, workload=config.workload).load(
             Path(config.workload_path),
             root_seed=config.root_seed,
         )

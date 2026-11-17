@@ -3,9 +3,13 @@
 import csv
 from pathlib import Path
 
-from fairdr.config import CheckpointConfig
+from fairdr.config import CheckpointConfig, WorkloadConfig
 from fairdr.model.inputs import JobSpec
-from fairdr.workload.attributes import job_power_permille, tenant_priority
+from fairdr.workload.attributes import (
+    job_power_permille,
+    phase3_predicted_service_ms,
+    tenant_priority,
+)
 
 FIRST_NEW_ARRIVAL_MS = 1_000
 
@@ -22,9 +26,17 @@ class HeliosSliceAdapter:
         self,
         quotas: dict[str, int] | None = None,
         checkpoint: CheckpointConfig | None = None,
+        prediction_error_percent: int = 0,
+        workload: WorkloadConfig | None = None,
     ) -> None:
         if quotas is not None and any(v <= 0 for v in quotas.values()):
             raise ValueError("Tenant GPU quotas must be positive")
+        if prediction_error_percent not in (0, 10, 25, 50, 100):
+            raise ValueError("Unsupported prediction error level")
+        self.workload = workload if workload is not None else WorkloadConfig(
+            prediction_error=prediction_error_percent / 100
+        )
+        self.prediction_error_percent = int(self.workload.prediction_error * 100)
         self.quotas = dict(quotas) if quotas is not None else None
         self.checkpoint = (
             checkpoint if checkpoint is not None else CheckpointConfig(interval_ms=None)
@@ -86,7 +98,15 @@ class HeliosSliceAdapter:
                             user=row["user"],
                             submit_ms=submit_ms,
                             service_ms=service_ms,
-                            predicted_service_ms=service_ms,
+                            predicted_service_ms=phase3_predicted_service_ms(
+                                job_id,
+                                service_ms,
+                                root_seed,
+                                self.prediction_error_percent,
+                                row["state"],
+                                heavy_tail=self.workload.heavy_tail,
+                                early_termination=self.workload.early_termination,
+                            ),
                             gpus=gpus,
                             nodes=recorded_nodes,
                             ckpt_interval_ms=self.checkpoint.interval_ms,
