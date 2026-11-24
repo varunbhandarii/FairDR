@@ -1,7 +1,7 @@
 schema_version: 1
 root_seed: 0
 workload_path: data/interim/venus_full_top5.csv
-horizon_ms: 2246400000
+horizon_ms: 3319079000
 topology:
   gpus_per_node: 8
   tenants:

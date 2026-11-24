@@ -8,10 +8,11 @@ tenant's node count from the quota table. Writes to configs/scenarios:
 - venus_full_no_cancelled.yaml: every tenant without CANCELLED jobs;
 - venus_top5_2day.yaml: the two-day sample.
 
-The two derived slices go to data/interim with a provenance sidecar. Full-window scenarios
-end with the submission window; the two-day sample runs one day past the latest recorded
-end of its jobs, read from the raw trace. Materialize both slices first with
-scripts/materialize_helios.py (with and without --full), then run:
+The two derived slices go to data/interim with a provenance sidecar. Every scenario runs
+until one day past the latest recorded end of its own jobs, read from the raw trace, so
+every job can finish in the zero-event reference and no exposure set or completion metric
+is cut off by the horizon. Materialize both slices first with scripts/materialize_helios.py
+(with and without --full), then run:
 
     uv run python scripts/generate_scenarios.py
 """
@@ -27,7 +28,7 @@ from typing import Any
 import yaml
 
 from fairdr.config import RunConfig, WorkloadConfig
-from fairdr.workload.helios import last_recorded_end
+from fairdr.workload.helios import recorded_end_times
 
 ROOT = Path(__file__).resolve().parents[1]
 FULL = Path("data/interim/venus_full.csv")
@@ -36,7 +37,7 @@ QUOTAS = Path("data/interim/venus_20200910_quota.csv")
 RAW = Path("data/raw/helios")
 OUTPUT = Path("configs/scenarios")
 GPUS_PER_NODE = 8
-SAMPLE_TAIL = timedelta(days=1)
+TAIL = timedelta(days=1)
 SETTINGS: dict[str, Any] = {
     "power": {"drain_empty_nodes": False},
     "checkpoint": {"interval_ms": None},
@@ -194,35 +195,32 @@ def generate(
     if len(top) != 5:
         raise ValueError("The two-day sample must hold exactly five tenants")
     top_topology = quota_topology(root / quotas, top)
-    begin, end = window(root / full)
-    full_horizon = milliseconds(end - begin)
-    sample_begin, _ = window(root / sample)
-    sample_end = last_recorded_end(
+    top_rows = [row for row in full_rows if row["tenant"] in top]
+    kept_rows = [row for row in full_rows if row["state"] != "CANCELLED"]
+    ends = recorded_end_times(
         raw_dir if raw_dir.is_absolute() else root / raw_dir,
-        (int(row["job_id"]) for row in sample_rows),
+        {int(row["job_id"]) for row in (*full_rows, *sample_rows)},
     )
-    sample_horizon = milliseconds(sample_end + SAMPLE_TAIL - sample_begin)
+    full_begin, _ = window(root / full)
+    sample_begin, _ = window(root / sample)
+
+    def horizon(rows: list[dict[str, str]], begin: datetime) -> int:
+        """One day past the latest recorded end of these jobs, from the window start."""
+        return milliseconds(max(ends[int(row["job_id"])] for row in rows) + TAIL - begin)
+
     top_full = full.with_name(f"{full.stem}_top5.csv")
     no_cancelled = full.with_name(f"{full.stem}_no_cancelled.csv")
     write_derived(
-        root / full,
-        full_fields,
-        [row for row in full_rows if row["tenant"] in top],
-        root / top_full,
-        "tenants of the two-day sample",
+        root / full, full_fields, top_rows, root / top_full, "tenants of the two-day sample"
     )
     write_derived(
-        root / full,
-        full_fields,
-        [row for row in full_rows if row["state"] != "CANCELLED"],
-        root / no_cancelled,
-        "state is not CANCELLED",
+        root / full, full_fields, kept_rows, root / no_cancelled, "state is not CANCELLED"
     )
     scenarios = {
-        "venus_full_all15": scenario(full, full_horizon, everyone),
-        "venus_full_top5": scenario(top_full, full_horizon, top_topology),
-        "venus_full_no_cancelled": scenario(no_cancelled, full_horizon, everyone),
-        "venus_top5_2day": scenario(sample, sample_horizon, top_topology),
+        "venus_full_all15": scenario(full, horizon(full_rows, full_begin), everyone),
+        "venus_full_top5": scenario(top_full, horizon(top_rows, full_begin), top_topology),
+        "venus_full_no_cancelled": scenario(no_cancelled, horizon(kept_rows, full_begin), everyone),
+        "venus_top5_2day": scenario(sample, horizon(sample_rows, sample_begin), top_topology),
     }
     written = {}
     for name, config in scenarios.items():

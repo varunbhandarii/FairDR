@@ -24,6 +24,10 @@ COLUMNS = [
 QUOTAS = {"vca": 2, "vcB": 1, "vcC": 3, "vcb": 1, "vcD": 2, "vcE": 1}
 SAMPLE_TENANTS = ("vcB", "vcC", "vcD", "vca", "vcb")
 COMMITTED = Path(__file__).resolve().parents[2] / "configs/scenarios/venus_top5_2day.yaml"
+# Full-window job IDs run 1 to 12, two per tenant in QUOTAS order (COMPLETED, then CANCELLED).
+# vcE's CANCELLED job ends last overall, vcE's COMPLETED job last among kept jobs, and vca's
+# CANCELLED job last among the sample's five tenants.
+FULL_ENDS = {12: "2020-10-05 06:00:00", 11: "2020-10-03 00:00:00", 2: "2020-10-01 12:00:00"}
 
 
 def write_csv(path: Path, header: list[str], rows: list[list[object]]) -> None:
@@ -62,6 +66,7 @@ def repository(root: Path) -> Path:
         root / "raw/data/Venus/cluster_log.csv",
         ["job_id", "end_time"],
         [[100 + index, f"2020-09-2{2 + index % 2} 0{index}:00:00"] for index in range(5)]
+        + [[job_id, FULL_ENDS.get(job_id, "2020-09-10 00:00:00")] for job_id in range(1, 13)]
         + [[999, "2020-10-30 00:00:00"]],
     )
     return root
@@ -121,9 +126,16 @@ def test_workloads_horizons_and_derived_slices(tmp_path: Path) -> None:
         "venus_full_no_cancelled": "data/interim/full_no_cancelled.csv",
         "venus_top5_2day": "data/interim/sample.csv",
     }
-    assert configs["venus_full_all15"].horizon_ms == 26 * 86_400_000
-    # Latest recorded end 2020-09-23 03:00 plus one day, from the 2020-09-21 window start.
-    assert configs["venus_top5_2day"].horizon_ms == (3 * 24 + 3) * 3_600_000
+    # Each horizon is one day past the latest recorded end of that scenario's own jobs,
+    # from its window start: 2020-09-01 for the full window, 2020-09-21 for the sample.
+    hours = {name: config.horizon_ms // 3_600_000 for name, config in configs.items()}
+    assert hours == {
+        "venus_full_all15": 35 * 24 + 6,
+        "venus_full_no_cancelled": 33 * 24,
+        "venus_full_top5": 31 * 24 + 12,
+        "venus_top5_2day": 3 * 24 + 3,
+    }
+    assert all(config.horizon_ms % 3_600_000 == 0 for config in configs.values())
     with (root / "data/interim/full_top5.csv").open(encoding="utf-8") as stream:
         top_rows = list(csv.DictReader(stream))
     assert {row["tenant"] for row in top_rows} == set(SAMPLE_TENANTS)
