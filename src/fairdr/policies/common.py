@@ -198,12 +198,9 @@ def projected_admission_w(
         by_node.setdefault(node_id, []).append(slot)
     for node_id, slots in by_node.items():
         node = projection.nodes[node_id]
-        increment = max(metadata.active_gpu_w, node.allocated_idle_w) - node.bare_idle_w
-        if node.state is NodeState.OFF:
-            promised = node.host_w + len(node.slot_job_ids) * node.bare_idle_w
-            result += max(node.waking_node_w, promised + len(slots) * increment)
-        else:
-            result += increment * sum(node.slot_reserved_for[slot] != job_id for slot in slots)
+        result += _placement_w(
+            node, slots, metadata.active_gpu_w, job_id, wakes=node.state is NodeState.OFF
+        )
     target = _projection_target(view, deadline_ms)
     if view.drain_empty_nodes and view.cap_w is None and target is not None:
         for node in sorted(view.nodes, key=lambda entry: entry.node_id, reverse=True):
@@ -219,6 +216,18 @@ def projected_admission_w(
             if {owner for owner in node.slot_job_ids if owner is not None}.issubset(selected):
                 result -= node.host_w + len(node.slot_job_ids) * node.bare_idle_w
     return result
+
+
+def _placement_w(
+    node: NodeView, slots: Sequence[int], active_gpu_w: int, job_id: int, *, wakes: bool
+) -> int:
+    """Reserved draw a placement adds on one node: the job's running reservation on each
+    slot not already reserved for it, or the promised draw of a node it must wake."""
+    increment = max(active_gpu_w, node.allocated_idle_w) - node.bare_idle_w
+    if wakes:
+        promised = node.host_w + len(node.slot_job_ids) * node.bare_idle_w
+        return max(node.waking_node_w, promised + len(slots) * increment)
+    return increment * sum(node.slot_reserved_for[slot] != job_id for slot in slots)
 
 
 def _estimated_cost(
@@ -319,7 +328,8 @@ def _blocked_head(job: JobView, view: ClusterView, deadline_ms: int) -> JobView 
     if not queued:
         return None
     head = min(queued, key=lambda entry: (entry.submit_ms, entry.job_id))
-    if not any(entry.job_id == head.job_id for entry in view.allocations):
+    metadata = next((a for a in view.allocations if a.job_id == head.job_id), None)
+    if metadata is None:
         raise ValueError("Queue-aware scoring needs active-power metadata for the queue head")
     projection = _Projection(view, deadline_ms)
     selected = projection.selected((job.job_id,))
@@ -332,11 +342,27 @@ def _blocked_head(job: JobView, view: ClusterView, deadline_ms: int) -> JobView 
         for slot, owner in enumerate(node.slot_reserved_for)
         if owner == head.job_id
     )
+    if view.cap_w is not None:
+        # Under an active cap the engine drains after every release, so the hypothetical
+        # pause's drains happen before dispatch prices the head: apply the drain rule to the
+        # post-release state, make drained nodes wake, and give the admission no further
+        # drain credit.
+        admitted, drained = projection.evaluate(selected)
+        if len(reserved) == head.gpus:
+            return head if admitted > cap else None
+        active = _head_placement(
+            head.gpus, head.job_id, nodes, selected, drained, view.drain_empty_nodes
+        )
+        if active is None:
+            return None
+        for node, slots, wakes in active:
+            admitted += _placement_w(node, slots, metadata.active_gpu_w, head.job_id, wakes=wakes)
+        return head if admitted > cap else None
     if len(reserved) == head.gpus:
         placement: tuple[tuple[int, int], ...] = reserved
     else:
-        # Only an OFF node must wake: a placement keeps its node ON, so the drain rule of
-        # projected_admission_w never drains a node the head occupies.
+        # At notice only an OFF node must wake: a placement keeps its node ON, so the
+        # cap-start drains credited by projected_admission_w never include the head's nodes.
         chosen = _head_placement(
             head.gpus, head.job_id, nodes, selected, set(), view.drain_empty_nodes
         )
