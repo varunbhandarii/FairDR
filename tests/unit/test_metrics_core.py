@@ -355,12 +355,16 @@ def test_small_definitions() -> None:
     assert gini([Fraction(0), Fraction(0)]) == 0
 
 
-def test_tenant_rows_need_a_finished_exposure_job() -> None:
-    rows = tenant_metrics(_toy1_metrics(), TOY1.jobs)
+def test_tenant_rows_cover_every_tenant_even_without_a_finished_exposure_job() -> None:
+    rows = tenant_metrics(_toy1_metrics())
     assert [(row.tenant, row.direct_gpu_ms, row.attributed_slowdown) for row in rows] == [
         ("A", 0, 0),
         ("B", 59_040_000, Fraction(49, 40)),
     ]
     assert [row.mean_bounded_slowdown for row in rows] == [1, Fraction(209, 40)]
-    with pytest.raises(ValueError, match="no finished exposure job"):
-        tenant_metrics(_toy1_metrics(exclude={1, 2}), TOY1.jobs)
+    # Without J1 and J2, tenant A's exposure set is empty: x_A = 0 and no BSD mean.
+    rows = tenant_metrics(_toy1_metrics(exclude={1, 2}))
+    assert [(row.tenant, row.mean_bounded_slowdown, row.attributed_slowdown) for row in rows] == [
+        ("A", None, 0),
+        ("B", Fraction(209, 40), Fraction(49, 40)),
+    ]

@@ -34,9 +34,16 @@ class PlaceboRecord:
 
 @dataclass(frozen=True, slots=True)
 class TenantMetrics:
+    """One tenant's exported row.
+
+    ``mean_bounded_slowdown`` is the mean over the tenant's finished exposure jobs and is
+    ``None`` when it has none, for example with an empty exposure set or an empty
+    calendar. ``attributed_slowdown`` is ``x_u``, which is 0 for an empty exposure set.
+    """
+
     tenant: str
     direct_gpu_ms: int
-    mean_bounded_slowdown: Fraction
+    mean_bounded_slowdown: Fraction | None
     attributed_slowdown: Fraction | None
 
 

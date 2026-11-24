@@ -55,3 +55,16 @@ def test_missing_metrics_are_explicit_not_fabricated_as_results(tmp_path: Path) 
     assert not (folder / "metrics.csv").exists()
     manifest = json.loads((folder / "manifest.json").read_text())
     assert manifest["metrics_status"] == "not_computed"
+
+
+def test_an_undefined_bounded_slowdown_mean_exports_as_an_empty_cell(tmp_path: Path) -> None:
+    rows = (
+        TenantMetrics("A", 0, Fraction(1), Fraction(0)),
+        TenantMetrics("C", 0, None, Fraction(0)),
+    )
+    folder = write_result(result(), tmp_path, metrics=rows)
+    assert (folder / "metrics.csv").read_text(encoding="utf-8").splitlines() == [
+        "tenant,direct_gpu_ms,mean_bounded_slowdown,attributed_slowdown",
+        "A,0,1/1,0/1",
+        "C,0,,0/1",
+    ]

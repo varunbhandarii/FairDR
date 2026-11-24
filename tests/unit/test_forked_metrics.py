@@ -14,7 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.config import FairDRConfig
+from fairdr.core.engine import create_sim, observe_jobs, records, run_until
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, TenantMetrics
 from fairdr.metrics.core import jain
 from fairdr.metrics.forked import ForkedMetrics, ForkedMetricsCalculator
 from fairdr.metrics.placebo import (
@@ -26,6 +28,7 @@ from fairdr.metrics.placebo import (
     tenant_tests,
 )
 from fairdr.model.inputs import TenantSpec
+from fairdr.policies.baselines import ThroughputGreedy
 from tests.fixtures.toys import toy1
 from tests.unit.test_metrics_core import TOY1_LOG, TOY1_OBSERVED, TOY1_REFERENCE
 
@@ -142,6 +145,30 @@ def test_an_empty_exposure_set_gives_zero_tenant_slowdown() -> None:
     assert result.run.mean_slowdown == Fraction(49, 120)
     assert result.run.tenant_bsd_mean["C"] is None
     assert result.tests[2] == TenantTest(1, "C", 0, 0, None, None, None, False, False)
+
+
+def test_summarize_reports_zero_slowdown_for_a_tenant_without_exposure_jobs() -> None:
+    tenants = (*TOY1.tenants, TenantSpec("C", 8, (2,)))
+    calculator = replace(_calculator(), tenants=tenants)
+    rows = calculator.summarize(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS)
+    assert rows == (
+        TenantMetrics("A", 0, Fraction(1), Fraction(0)),
+        TenantMetrics("B", 59_040_000, Fraction(209, 40), Fraction(49, 40)),
+        TenantMetrics("C", 0, None, Fraction(0)),
+    )
+
+
+def test_summarize_with_an_empty_calendar_reports_zero_slowdown_for_every_tenant() -> None:
+    # The zero-event run is its own reference: no windows, an empty exposure set.
+    inputs = toy1(events=False)
+    sim = run_until(create_sim(inputs, ThroughputGreedy(FairDRConfig())), inputs.horizon_ms)
+    observed = observe_jobs(sim)
+    calculator = replace(_calculator(), events=())
+    rows = calculator.summarize(observed, records(sim), observed, (), ())
+    assert rows == (
+        TenantMetrics("A", 0, None, Fraction(0)),
+        TenantMetrics("B", 0, None, Fraction(0)),
+    )
 
 
 @pytest.mark.parametrize(

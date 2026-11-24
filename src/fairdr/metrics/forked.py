@@ -100,6 +100,10 @@ class ForkedMetricsCalculator:
         attributions: tuple[AttributionRecord, ...],
         placebos: tuple[PlaceboRecord, ...],
     ) -> tuple[TenantMetrics, ...]:
-        """Per-tenant rows whose ``attributed_slowdown`` is the gated ``x_u``."""
+        """Per-tenant rows whose ``attributed_slowdown`` is the gated ``x_u``.
+
+        Every configured tenant gets a row; one without a finished exposure job has
+        ``x_u = 0`` when its exposure set is empty and no bounded-slowdown mean.
+        """
         metrics = self.evaluate(reference, curtailed, observations, attributions, placebos)
-        return tenant_metrics(metrics.run, self.jobs)
+        return tenant_metrics(metrics.run)
