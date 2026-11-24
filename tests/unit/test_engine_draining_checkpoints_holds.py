@@ -445,3 +445,51 @@ def test_defer_rejects_a_job_that_is_not_the_fifo_head() -> None:
     run_until(sim, 3)
     assert TransitionReason.NOT_QUEUE_HEAD in {record.reason for record in records(sim).transitions}
     check(sim)
+
+
+def test_job_released_early_by_a_reused_checkpoint_resumes_only_after_its_deadline() -> None:
+    # J1's periodic checkpoint runs 34-36 s and is reused for the pause due at 37 s, so J1
+    # is PAUSED at 36 s. A resume requested at 36 s must wait for the 37 s audit.
+    inputs = EngineInputs(
+        (
+            replace(_job(1, "A", service=1_000_000, interval=10_000, stall=2_000), gpus=4),
+            replace(_job(2, "A", service=1_000_000), gpus=4),
+        ),
+        (TenantSpec("A", 8, (0,)),),
+        (NodeSpec(0, "A", 8),),
+        PowerModelSpec(300, 30, 60, 560, 800, 300_000, False),
+        (CurtailmentEvent(1, 30_000, 37_000, 100_000, 2_480),),
+        0,
+        200_000,
+    )
+    policy = ScheduledActions(
+        signal_actions=(Pause(1),), headroom_actions=((36_000, (Resume(1),)),)
+    )
+    sim = create_sim(inputs, policy)
+    run_until(sim, 36_001)
+    assert observe_jobs(sim)[0].state is JobState.PAUSED
+    assert [plan.job_id for plan in _view(sim).pause_plans] == [1]
+    run_until(sim, 40_000)
+    check(sim)
+    j1 = [
+        (record.time_ms, record.reason)
+        for record in records(sim).transitions
+        if record.job_id == 1 and record.time_ms >= 36_000
+    ]
+    assert j1 == [
+        (36_000, TransitionReason.PAUSED_AFTER_CHECKPOINT),
+        (37_000, TransitionReason.PLAN_DEADLINE_AUDITED),
+        (37_000, TransitionReason.RESUMED),
+        (37_000, TransitionReason.RESTORE_COMPLETED),
+    ]
+
+
+def test_view_elapsed_is_cumulative_executed_time_including_rolled_back_work() -> None:
+    # Ten units run, the uncommitted checkpoint is aborted at 14 and the work rolled back:
+    # elapsed counts all ten executed units, not the time spent in the PAUSED state.
+    event = CurtailmentEvent(1, 13, 14, 20, 500)
+    sim = create_sim(_one_job(_job(1, "A", interval=10, stall=5), events=(event,)), PauseJob())
+    run_until(sim, 17)
+    job = observe_jobs(sim)[0]
+    assert (job.state, job.executed_ms, job.rollback_ms) == (JobState.PAUSED, 10, 10)
+    assert _view(sim).jobs[0].elapsed_ms == 10

@@ -83,6 +83,7 @@ class JobDraft:
     state_enter_ms: int = 0
     predicted_service_ms: int = 3_600_000
     progress_ms: int = 0
+    rollback_ms: int = 0
     saved_progress_ms: int = 0
     ckpt_stall_ms: int = 3_600
     restore_ms: int = 40_000
@@ -188,7 +189,7 @@ def cluster_view(
                     if draft.state in ALLOCATED
                     else 0
                 ),
-                elapsed_ms=now_ms - draft.state_enter_ms,
+                elapsed_ms=draft.progress_ms + draft.rollback_ms,
                 est_remaining_ms=max(0, draft.predicted_service_ms - draft.progress_ms),
                 since_ckpt_ms=draft.progress_ms - draft.saved_progress_ms,
                 ckpt_stall_ms=draft.ckpt_stall_ms,
@@ -328,7 +329,8 @@ def check_view(view: ClusterView) -> None:
         _require(job.freeable_w == freeable, f"Job {job.job_id} freeable_w")
         _require(0 <= job.state_enter_ms <= view.now_ms, f"Job {job.job_id} entered in future")
         _require(job.submit_ms <= job.state_enter_ms, f"Job {job.job_id} entered before submit")
-        _require(job.elapsed_ms == view.now_ms - job.state_enter_ms, f"Job {job.job_id} elapsed")
+        # Cumulative executed time: retained progress plus every rolled-back interval.
+        _require(job.elapsed_ms >= job.progress_ms, f"Job {job.job_id} elapsed")
         _require(job.predicted_service_ms >= 1, f"Job {job.job_id} needs a positive prediction")
         _require(
             job.est_remaining_ms == max(0, job.predicted_service_ms - job.progress_ms),
@@ -409,8 +411,15 @@ def check_view(view: ClusterView) -> None:
     _require(len(planned) == len(set(planned)), "One plan per job")
     for plan in view.pause_plans:
         job = jobs.get(plan.job_id)
+        # A job released early by a reused periodic checkpoint keeps its plan until the
+        # deadline is audited.
         _require(
-            job is not None and job.state in ALLOCATED, f"Plan for {plan.job_id} needs a live gang"
+            job is not None
+            and (
+                job.state in ALLOCATED
+                or (job.state is JobState.PAUSED and job.state_enter_ms < plan.deadline_ms)
+            ),
+            f"Plan for {plan.job_id} needs a live gang or an early pause",
         )
         assert job is not None and event is not None
         _require(plan.cause_event_id == event.event_id, f"Plan for {plan.job_id} cause")
@@ -423,7 +432,7 @@ def check_view(view: ClusterView) -> None:
             # A job still restoring at its planned begin cannot start the checkpoint; it
             # runs on from the end of its restore and pauses at the deadline.
             _require(
-                begin is None or begin > view.now_ms or job.state_enter_ms >= begin,
+                begin is None or begin > view.now_ms or job.state_enter_ms > begin,
                 f"Running job {plan.job_id} would already be checkpointing",
             )
 
@@ -551,6 +560,7 @@ def cluster_views(
                 state_enter_ms=entered,
                 predicted_service_ms=predicted,
                 progress_ms=progress,
+                rollback_ms=draw(st.integers(0, 10**8)),
                 saved_progress_ms=saved,
                 ckpt_stall_ms=stall,
                 restore_ms=draw(st.integers(0, 120_000)),

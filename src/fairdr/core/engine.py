@@ -114,6 +114,7 @@ class Sim:
         self._pause_time = _array(n, -1)
         self._hold_start = _array(n, -1)
         self._hold_until = _array(n, -1)
+        self._hold_active = _array(n)
         self._hold_generation = _array(n)
         width = max((node.gpu_count for node in self._nodes), default=0)
         self._node_slots = np.full((len(self._nodes), width), -2, dtype="<i8")
@@ -137,7 +138,6 @@ class Sim:
         self._node_reserved_w.flags.writeable = False
         self._actual_w = sum(empty_draws)
         self._reserved_w = self._actual_w
-        self._power_history: list[tuple[int, int]] = [(0, self._actual_w)]
         self._heap: list[HeapEntry] = []
         self._next_seq = self._arrival_cursor = 0
         self._arrivals: tuple[tuple[int, int, int, int, int], ...] = ()
@@ -335,6 +335,8 @@ def create_sim(inputs: EngineInputs, policy: CurtailmentPolicy[Any]) -> Sim:
 def _push(
     sim: Sim, time_ms: int, kind: EventKind, entity: int, *, generation: int = 0, cause: int = -1
 ) -> None:
+    if type(time_ms) is not int:
+        raise TypeError("Event times must be Python integers")
     if time_ms < sim.now_ms:
         raise RuntimeError("Cannot schedule an event in the past")
     heapq.heappush(sim._heap, (time_ms, int(kind), entity, sim._next_seq, generation, cause))
@@ -450,8 +452,7 @@ def _advance(sim: Sim, target: int) -> None:
     running = [
         i
         for i in range(len(sim._jobs))
-        if _state(sim, i) is JobState.RUNNING
-        and not sim._hold_start[i] <= sim.now_ms < sim._hold_until[i]
+        if _state(sim, i) is JobState.RUNNING and not sim._hold_active[i]
     ]
     allocated = [i for i in range(len(sim._jobs)) if _state(sim, i) in _ALLOCATED]
     with _write(
@@ -527,8 +528,10 @@ def _schedule_predictions(sim: Sim, index: int) -> None:
     interval = sim._jobs[index].ckpt_interval_ms
     if interval is None:
         return
-    until_checkpoint = interval - int(sim._progress[index] - sim._saved[index])
-    if 0 < until_checkpoint < remaining:
+    # A checkpoint already due (a hold froze the job at or past its interval) begins now;
+    # dropping it would leave the job without periodic checkpoints for the rest of its run.
+    until_checkpoint = max(0, interval - int(sim._progress[index] - sim._saved[index]))
+    if until_checkpoint < remaining:
         _push(
             sim,
             sim.now_ms + until_checkpoint,
@@ -589,8 +592,11 @@ def _cap_start(sim: Sim, event_id: int) -> None:
     sim._announced, sim._active = None, event_id
     _invalidate(sim)
     _nonjob(sim, TransitionReason.CAP_STARTED, cause=event_id)
-    _cancel_wakes_for_cap(sim)
+    # Drain first, as the notice-time admission guard projected; then cancel pending wakes
+    # only while reserved draw still exceeds the target, and drain what they released.
     _drain_empty(sim)
+    if _cancel_wakes_for_cap(sim):
+        _drain_empty(sim)
     _request_dispatch(sim)
 
 
@@ -672,11 +678,12 @@ def _checkpoint_begin(sim: Sim, job_id: int, event_id: int) -> None:
 
 def _periodic_checkpoint_begin(sim: Sim, job_id: int) -> None:
     index = sim._job_index[job_id]
-    if _state(sim, index) is not JobState.RUNNING or sim._hold_until[index] >= 0:
+    # A hold that has not started yet does not stop the checkpoint; during an active hold
+    # this event is already stale, and the hold's end pushes a due checkpoint again.
+    if _state(sim, index) is not JobState.RUNNING or sim._hold_active[index]:
         return
     if int(sim._progress[index]) >= sim._jobs[index].service_ms:
         return
-    _cancel_hold(sim, index)
     stall = sim._jobs[index].ckpt_stall_ms
     _change(
         sim,
@@ -767,7 +774,10 @@ def _pause_saved(sim: Sim, index: int, event_id: int) -> None:
     )
     _drain_empty(sim)
     _open_charge(sim, index, "pause", event_id)
-    if sim._jobs[index].job_id in sim._plans:
+    plan = sim._plans.get(sim._jobs[index].job_id)
+    # A job released early by a reused checkpoint keeps its plan, and so cannot resume,
+    # until its pause deadline is audited.
+    if plan is not None and plan.deadline_ms <= sim.now_ms:
         _drop_plan(sim, index, TransitionReason.PLAN_DEADLINE_AUDITED)
     _request_dispatch(sim)
 
@@ -778,6 +788,7 @@ def _pause_deadline(sim: Sim, job_id: int, event_id: int) -> None:
     if state is JobState.PAUSED:
         if job_id in sim._plans:
             _drop_plan(sim, index, TransitionReason.PLAN_DEADLINE_AUDITED)
+            _request_dispatch(sim)
         return
     if state not in _ALLOCATED:
         if job_id in sim._plans:
@@ -858,55 +869,60 @@ def _hold_event(sim: Sim, job_id: int, boundary: int) -> None:
 
 
 def _start_hold(sim: Sim, index: int) -> None:
-    if (
-        _state(sim, index) is not JobState.RUNNING
-        or sim._hold_until[index] < 0
-        or sim._hold_start[index] != sim.now_ms
-    ):
-        raise InvalidForkError("A diagnostic hold can start only on a RUNNING job")
-    duration = int(sim._hold_until[index] - sim._hold_start[index])
-    if duration <= 0:
-        raise InvalidForkError("A diagnostic hold must have positive duration")
-    with _write(sim._generation):
+    """Start a pending hold, or log a deterministic no-op when the job is not RUNNING with
+    work left at its start instant (the Perturbation contract checks it here, not at the
+    fork)."""
+    if sim._hold_until[index] < 0 or sim._hold_start[index] != sim.now_ms:
+        raise RuntimeError("A hold start must match its pending hold")
+    job = sim._jobs[index]
+    if _state(sim, index) is not JobState.RUNNING or int(sim._progress[index]) >= job.service_ms:
+        _clear_hold(sim, index)
+        _rejection(sim, index, TransitionReason.INVALID_STATE)
+        return
+    with _write(sim._hold_active, sim._generation):
+        sim._hold_active[index] = 1
         sim._generation[index] += 1
     _invalidate(sim)
     _nonjob(sim, TransitionReason.HOLD_STARTED, index=index)
     _push(
         sim,
-        sim._hold_until[index],
+        int(sim._hold_until[index]),
         EventKind.HOLD_END,
-        sim._jobs[index].job_id,
+        job.job_id,
         generation=int(sim._hold_generation[index]),
         cause=1,
     )
 
 
-def _end_hold(sim: Sim, index: int) -> None:
-    if sim._hold_until[index] < 0:
-        return
-    with _write(sim._hold_start, sim._hold_until, sim._hold_generation, sim._generation):
+def _clear_hold(sim: Sim, index: int) -> None:
+    with _write(sim._hold_start, sim._hold_until, sim._hold_active, sim._hold_generation):
         sim._hold_start[index] = -1
         sim._hold_until[index] = -1
+        sim._hold_active[index] = 0
         sim._hold_generation[index] += 1
-        sim._generation[index] += 1
     _invalidate(sim)
+
+
+def _end_hold(sim: Sim, index: int) -> None:
+    if not sim._hold_active[index]:
+        return
+    _clear_hold(sim, index)
+    with _write(sim._generation):
+        sim._generation[index] += 1
     _nonjob(sim, TransitionReason.HOLD_ENDED, index=index)
     if _state(sim, index) is JobState.RUNNING:
         _schedule_predictions(sim, index)
 
 
 def _cancel_hold(sim: Sim, index: int) -> None:
-    if sim._hold_until[index] < 0:
+    """End an active hold early. A hold that has not started stays pending, so its own
+    start instant decides whether it applies."""
+    if not sim._hold_active[index]:
         return
-    started = sim._hold_start[index] <= sim.now_ms
-    with _write(sim._hold_start, sim._hold_until, sim._hold_generation, sim._generation):
-        sim._hold_start[index] = -1
-        sim._hold_until[index] = -1
-        sim._hold_generation[index] += 1
+    _clear_hold(sim, index)
+    with _write(sim._generation):
         sim._generation[index] += 1
-    _invalidate(sim)
-    if started:
-        _nonjob(sim, TransitionReason.HOLD_ENDED, index=index)
+    _nonjob(sim, TransitionReason.HOLD_ENDED, index=index)
 
 
 def _dispatch(sim: Sim) -> None:
@@ -928,17 +944,25 @@ def _dispatch(sim: Sim) -> None:
             index = sim._job_index[job_id]
             if _state(sim, index) is not JobState.PAUSED:
                 continue
-            allocation = _placement(sim, index)
-            if allocation is None:
-                if not _request_wake(sim, index):
-                    reason = (
-                        TransitionReason.OVER_POWER
-                        if _wake_reservation(sim, index) is not None and _cause(sim) is not None
-                        else TransitionReason.NO_RESOURCES
-                    )
-                    _rejection(sim, index, reason)
+            if job_id in sim._plans:  # released early; its deadline is not yet audited
                 sim._resume_requests.append(job_id)
-            elif not _fits_power(sim, index):
+                continue
+            allocation = _placement(sim, index)
+            if allocation is None and _request_wake(sim, index):
+                # A zero-length wake has already completed; otherwise wait for the wake.
+                allocation = _placement(sim, index)
+                if allocation is None:
+                    sim._resume_requests.append(job_id)
+                    continue
+            if allocation is None:
+                reason = (
+                    TransitionReason.OVER_POWER
+                    if _wake_reservation(sim, index) is not None and _cause(sim) is not None
+                    else TransitionReason.NO_RESOURCES
+                )
+                _rejection(sim, index, reason)
+                sim._resume_requests.append(job_id)
+            elif not _fits_power(sim, index, allocation):
                 _rejection(sim, index, TransitionReason.OVER_POWER)
                 sim._resume_requests.append(job_id)
             else:
@@ -955,6 +979,9 @@ def _dispatch(sim: Sim) -> None:
                         _rejection(sim, index, TransitionReason.HELD_BY_POLICY)
                         break
                     if allocation is None:
+                        reservation = _wake_reservation(sim, index)
+                        if reservation is not None and not _wake_fits(sim, index, reservation):
+                            break  # the wake it needs still fails the guard: stay deferred
                         _close_charge(sim, index)
                         sim._policy_deferred.pop(job.job_id, None)
                         _change(
@@ -964,7 +991,7 @@ def _dispatch(sim: Sim) -> None:
                             TransitionReason.DEFERRAL_RECONSIDERED,
                             cause=_cause(sim),
                         )
-                    elif not _fits_power(sim, index):
+                    elif not _fits_power(sim, index, allocation):
                         break
                     else:
                         _close_charge(sim, index)
@@ -978,7 +1005,9 @@ def _dispatch(sim: Sim) -> None:
                         )
                 if allocation is None:
                     if _request_wake(sim, index):
-                        break
+                        if _placement(sim, index) is None:
+                            break
+                        continue  # a zero-length wake completed: place the head now
                     if _wake_reservation(sim, index) is not None and _cause(sim) is not None:
                         cause = cast(int, _cause(sim))
                         _change(
@@ -993,7 +1022,7 @@ def _dispatch(sim: Sim) -> None:
                     else:
                         _rejection(sim, index, TransitionReason.NO_RESOURCES)
                     break
-                if not _fits_power(sim, index):
+                if not _fits_power(sim, index, allocation):
                     cause = _cause(sim)
                     if cause is not None:
                         _change(
@@ -1157,6 +1186,8 @@ def _admit(sim: Sim, index: int, allocation: Allocation) -> None:
         allocation_before=(),
         power_before=power_before,
     )
+    # The admitted gang need not be the reserved one: release whatever it left reserved.
+    _cancel_wake_job(sim, sim._jobs[index].job_id)
     queue = sim._tenant_waiting[sim._jobs[index].tenant]
     if index in queue:
         queue.remove(index)
@@ -1180,6 +1211,7 @@ def _resume(sim: Sim, index: int, allocation: Allocation) -> None:
         allocation_before=(),
         power_before=power_before,
     )
+    _cancel_wake_job(sim, sim._jobs[index].job_id)
     _open_charge(sim, index, "restore", event_id)
     delay = sim._jobs[index].restore_ms
     if delay == 0:
@@ -1308,55 +1340,24 @@ def _request_wake(sim: Sim, index: int) -> bool:
         },
         key=lambda node_index: sim._nodes[node_index].node_id,
     )
-    if not waking:
+    if not waking or not _wake_fits(sim, index, reservation):
         return False
     touched = {sim._node_index[node_id] for node_id, _ in reservation}
-    before_states = {node_index: int(sim._node_state[node_index]) for node_index in waking}
-    with _write(
-        sim._slot_reserved,
-        sim._wake_reserved_for,
-        sim._node_state,
-        sim._node_generation,
-    ):
+    with _write(sim._slot_reserved, sim._wake_reserved_for):
         for node_id, slot in reservation:
             node_index = sim._node_index[node_id]
             sim._slot_reserved[node_index, slot] = job.job_id
             sim._wake_reserved_for[node_index] = job.job_id
-        for node_index in waking:
-            sim._node_state[node_index] = _nc(NodeState.WAKING)
-            sim._node_generation[node_index] += 1
     sim._wake_jobs[job.job_id] = reservation
     _refresh_nodes(sim, touched)
-    event_id = _cause(sim)
-    target = None if event_id is None else sim._events[event_id].target_w
-    deadline = (
-        sim.now_ms
-        if sim._active is not None or event_id is None
-        else sim._events[event_id].start_ms
-    )
-    if target is not None and (
-        (sim._active is not None and _power(sim) > target)
-        or _projected_reserved(sim, deadline) > target
-    ):
-        with _write(
-            sim._slot_reserved,
-            sim._wake_reserved_for,
-            sim._node_state,
-            sim._node_generation,
-        ):
-            for node_id, slot in reservation:
-                node_index = sim._node_index[node_id]
-                sim._slot_reserved[node_index, slot] = -1
-                sim._wake_reserved_for[node_index] = -1
-            for node_index, state_code in before_states.items():
-                sim._node_state[node_index] = state_code
-                sim._node_generation[node_index] += 1
-        sim._wake_jobs.pop(job.job_id, None)
-        _refresh_nodes(sim, touched)
-        return False
     for node_index in waking:
-        node = sim._nodes[node_index]
-        _nonjob(sim, TransitionReason.WAKE_STARTED, node_id=node.node_id)
+        # One node at a time, so each record carries the draw before and after its wake.
+        node, power_before = sim._nodes[node_index], _power(sim)
+        with _write(sim._node_state, sim._node_generation):
+            sim._node_state[node_index] = _nc(NodeState.WAKING)
+            sim._node_generation[node_index] += 1
+        _refresh_nodes(sim, {node_index})
+        _nonjob(sim, TransitionReason.WAKE_STARTED, node_id=node.node_id, power_before=power_before)
         if sim.inputs.power.wake_ms == 0:
             _wake_end(sim, node.node_id)
         else:
@@ -1374,11 +1375,12 @@ def _wake_end(sim: Sim, node_id: int) -> None:
     node_index = sim._node_index[node_id]
     if _nstate(sim, node_index) is not NodeState.WAKING:
         return
+    power_before = _power(sim)
     with _write(sim._node_state, sim._node_generation):
         sim._node_state[node_index] = _nc(NodeState.ON)
         sim._node_generation[node_index] += 1
     _refresh_nodes(sim, {node_index})
-    _nonjob(sim, TransitionReason.WAKE_COMPLETED, node_id=node_id)
+    _nonjob(sim, TransitionReason.WAKE_COMPLETED, node_id=node_id, power_before=power_before)
     _request_dispatch(sim)
 
 
@@ -1387,31 +1389,40 @@ def _cancel_wake_job(sim: Sim, job_id: int) -> None:
     if reservation is None:
         return
     touched = {sim._node_index[node_id] for node_id, _ in reservation}
-    cancelled: list[int] = []
-    with _write(
-        sim._slot_reserved,
-        sim._wake_reserved_for,
-        sim._node_state,
-        sim._node_generation,
-    ):
+    with _write(sim._slot_reserved, sim._wake_reserved_for):
         for node_id, slot in reservation:
             node_index = sim._node_index[node_id]
             sim._slot_reserved[node_index, slot] = -1
         for node_index in touched:
-            sim._wake_reserved_for[node_index] = -1
-            if _nstate(sim, node_index) is NodeState.WAKING:
-                sim._node_state[node_index] = _nc(NodeState.OFF)
-                sim._node_generation[node_index] += 1
-                cancelled.append(sim._nodes[node_index].node_id)
+            remaining = sorted(int(owner) for owner in sim._slot_reserved[node_index] if owner >= 0)
+            sim._wake_reserved_for[node_index] = remaining[0] if remaining else -1
     _refresh_nodes(sim, touched)
-    for node_id in sorted(cancelled, reverse=True):
-        _nonjob(sim, TransitionReason.WAKE_CANCELLED, node_id=node_id)
+    cancelled = sorted(
+        (node_index for node_index in touched if _nstate(sim, node_index) is NodeState.WAKING),
+        key=lambda node_index: sim._nodes[node_index].node_id,
+        reverse=True,
+    )
+    for node_index in cancelled:
+        power_before = _power(sim)
+        with _write(sim._node_state, sim._node_generation):
+            sim._node_state[node_index] = _nc(NodeState.OFF)
+            sim._node_generation[node_index] += 1
+        _refresh_nodes(sim, {node_index})
+        _nonjob(
+            sim,
+            TransitionReason.WAKE_CANCELLED,
+            node_id=sim._nodes[node_index].node_id,
+            power_before=power_before,
+        )
 
 
-def _cancel_wakes_for_cap(sim: Sim) -> None:
+def _cancel_wakes_for_cap(sim: Sim) -> bool:
+    """Cancel unallocated pending wakes, highest node first, while reserved draw exceeds
+    the active target; return whether any wake was cancelled."""
     if sim._active is None:
-        return
+        return False
     target = sim._events[sim._active].target_w
+    cancelled = False
     while _power(sim, True) > target:
         waking = sorted(
             (
@@ -1424,6 +1435,8 @@ def _cancel_wakes_for_cap(sim: Sim) -> None:
         if not waking:
             break
         _cancel_wake_job(sim, waking[0][1])
+        cancelled = True
+    return cancelled
 
 
 def _drain_empty(sim: Sim) -> None:
@@ -1470,7 +1483,6 @@ def _allocate(sim: Sim, index: int, allocation: Allocation) -> None:
             if not np.any(sim._slot_reserved[node_index] >= 0):
                 sim._wake_reserved_for[node_index] = -1
     sim._allocations[index] = tuple(sorted(allocation))
-    sim._wake_jobs.pop(sim._jobs[index].job_id, None)
     _refresh_nodes(sim, touched)
 
 
@@ -1529,7 +1541,6 @@ def _refresh_nodes(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
     if not indices:
         _invalidate(sim)
         return
-    facility_before = sim._actual_w
     with _write(sim._node_actual_w, sim._node_reserved_w):
         for index in indices:
             old_actual = int(sim._node_actual_w[index])
@@ -1540,11 +1551,6 @@ def _refresh_nodes(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
             sim._node_reserved_w[index] = reserved
             sim._actual_w += actual - old_actual
             sim._reserved_w += reserved - old_reserved
-    if sim._actual_w != facility_before:
-        if sim._power_history and sim._power_history[-1][0] == sim.now_ms:
-            sim._power_history[-1] = (sim.now_ms, sim._actual_w)
-        else:
-            sim._power_history.append((sim.now_ms, sim._actual_w))
     _invalidate(sim)
 
 
@@ -1561,47 +1567,93 @@ def _cause(sim: Sim) -> int | None:
     return sim._active if sim._active is not None else sim._announced
 
 
-def _projected_reserved(sim: Sim, deadline_ms: int) -> int:
-    projected = _power(sim, True)
-    selected = {plan.job_id for plan in sim._plans.values() if plan.deadline_ms <= deadline_ms}
-    for job_id in selected:
-        index = sim._job_index[job_id]
-        per_gpu = max(_gpu_w(sim, index), sim.inputs.power.allocated_idle_w)
-        projected -= len(sim._allocations[index]) * (per_gpu - sim.inputs.power.bare_idle_w)
-    if not sim.inputs.power.drain_empty_nodes:
-        return projected
+def _admission_guard(sim: Sim) -> tuple[int, int] | None:
+    """(deadline, target) of the announced or active event, or None outside events."""
     event_id = _cause(sim)
     if event_id is None:
+        return None
+    event = sim._events[event_id]
+    return (sim.now_ms if sim._active is not None else event.start_ms), event.target_w
+
+
+def _projected_admission(sim: Sim, index: int, placement: Allocation, deadline_ms: int) -> int:
+    """Reserved draw at ``deadline_ms`` if job ``index`` were admitted on ``placement``.
+
+    Mirrors ``fairdr.policies.common.projected_admission_w`` on the engine's running totals:
+    reserved draw less the release of plans due by the deadline, plus the job's increment
+    on every placed slot not already reserved for it and the promised draw of every OFF
+    node it must wake. Drains are credited only while the event is announced and not yet
+    active, in descending node ID while the projection exceeds the target, and never for a
+    node of ``placement``; an active cap drains only after releases.
+    """
+    model, job = sim.inputs.power, sim._jobs[index]
+    projected = _power(sim, True)
+    due = {plan.job_id for plan in sim._plans.values() if plan.deadline_ms <= deadline_ms}
+    for job_id in due:
+        held = sim._job_index[job_id]
+        per_gpu = max(_gpu_w(sim, held), model.allocated_idle_w)
+        projected -= len(sim._allocations[held]) * (per_gpu - model.bare_idle_w)
+    increment = max(_gpu_w(sim, index), model.allocated_idle_w) - model.bare_idle_w
+    by_node: dict[int, list[int]] = {}
+    for node_id, slot in placement:
+        by_node.setdefault(sim._node_index[node_id], []).append(slot)
+    for node_index, slots in by_node.items():
+        if _nstate(sim, node_index) is NodeState.OFF:
+            node = sim._nodes[node_index]
+            promised = model.host_w + node.gpu_count * model.bare_idle_w + len(slots) * increment
+            projected += max(model.waking_node_w, promised)
+        else:
+            projected += increment * sum(
+                int(sim._slot_reserved[node_index, slot]) != job.job_id for slot in slots
+            )
+    event_id = _cause(sim)
+    if sim._active is not None or event_id is None or not model.drain_empty_nodes:
         return projected
     target = sim._events[event_id].target_w
     for node_index in sorted(
-        range(len(sim._nodes)),
-        key=lambda value: sim._nodes[value].node_id,
-        reverse=True,
+        range(len(sim._nodes)), key=lambda value: sim._nodes[value].node_id, reverse=True
     ):
-        if projected <= target or _nstate(sim, node_index) is not NodeState.ON:
+        if projected <= target:
+            break
+        if node_index in by_node or _nstate(sim, node_index) is not NodeState.ON:
             continue
         node = sim._nodes[node_index]
         owners = {
             int(owner) for owner in sim._node_slots[node_index, : node.gpu_count] if owner >= 0
         }
-        if owners.issubset(selected) and not np.any(
+        if owners.issubset(due) and not np.any(
             sim._slot_reserved[node_index, : node.gpu_count] >= 0
         ):
-            projected -= sim.inputs.power.host_w + node.gpu_count * sim.inputs.power.bare_idle_w
+            projected -= model.host_w + node.gpu_count * model.bare_idle_w
     return projected
 
 
-def _fits_power(sim: Sim, index: int) -> bool:
-    event_id = _cause(sim)
-    if event_id is None:
+def _fits_power(sim: Sim, index: int, placement: Allocation) -> bool:
+    """Admission guard for job ``index`` on ``placement`` against the current/announced cap."""
+    guard = _admission_guard(sim)
+    if guard is None:
         return True
-    deadline = sim.now_ms if sim._active is not None else sim._events[event_id].start_ms
-    projected = _projected_reserved(sim, deadline)
-    if sim._jobs[index].job_id not in sim._wake_jobs:
-        per_gpu = max(_gpu_w(sim, index), sim.inputs.power.allocated_idle_w)
-        projected += sim._jobs[index].gpus * (per_gpu - sim.inputs.power.bare_idle_w)
-    return projected <= sim._events[event_id].target_w
+    deadline, target = guard
+    return _projected_admission(sim, index, placement, deadline) <= target
+
+
+def _wake_fits(sim: Sim, index: int, reservation: Allocation) -> bool:
+    """A wake must fit both its actual waking draw (under an active cap) and its reservation."""
+    guard = _admission_guard(sim)
+    if guard is None:
+        return True
+    _, target = guard
+    waking = {
+        node_id
+        for node_id, _ in reservation
+        if _nstate(sim, sim._node_index[node_id]) is NodeState.OFF
+    }
+    if (
+        sim._active is not None
+        and _power(sim) + len(waking) * sim.inputs.power.waking_node_w > target
+    ):
+        return False
+    return _fits_power(sim, index, reservation)
 
 
 def _view(sim: Sim) -> ClusterView:
@@ -1631,7 +1683,7 @@ def _view(sim: Sim) -> ClusterView:
                 state,
                 job.gpus * active,
                 freeable,
-                max(0, sim.now_ms - int(sim._state_enter[index])),
+                int(sim._executed[index]),
                 max(0, job.predicted_service_ms - int(sim._progress[index])),
                 max(0, int(sim._progress[index] - sim._saved[index])),
                 job.ckpt_stall_ms,
@@ -1992,7 +2044,6 @@ def _clone(source: Sim) -> Sim:
         "_transitions",
         "_charges",
         "_violations",
-        "_power_history",
     ):
         setattr(clone, name, list(getattr(source, name)))
     for name in ("_dispatch_times", "_dropped", "_noticed"):
@@ -2070,16 +2121,14 @@ def _apply_perturbation(sim: Sim, perturb: Perturbation) -> None:
         raise InvalidForkError("Each held job needs one nonnegative start offset")
     indices: list[int] = []
     tenants: set[str] = set()
-    for job_id, offset in zip(perturb.job_ids, offsets, strict=True):
-        index = sim._job_index.get(job_id)
-        if index is None or _state(sim, index) is not JobState.RUNNING:
-            raise InvalidForkError("Every held job must be RUNNING at the fork")
+    for job_id in perturb.job_ids:
+        index = sim._job_index.get(job_id) if type(job_id) is int else None
+        if index is None:
+            raise InvalidForkError("Every held job must name a job of the run")
         job = sim._jobs[index]
         if job.tenant in tenants:
             raise InvalidForkError("At most one held job per tenant is allowed")
         tenants.add(job.tenant)
-        if int(sim._progress[index]) + offset >= job.service_ms:
-            raise InvalidForkError("A held job must have work left at its hold offset")
         indices.append(index)
     window_end = sim.now_ms + max(offsets) + perturb.duration_ms
     for event in sim._events.values():
@@ -2096,17 +2145,16 @@ def _apply_perturbation(sim: Sim, perturb: Perturbation) -> None:
             sim._hold_until[index] = start + perturb.duration_ms
             sim._hold_generation[index] += 1
         _invalidate(sim)
-        if offset == 0:
-            _start_hold(sim, index)
-        else:
-            _push(
-                sim,
-                start,
-                EventKind.HOLD_END,
-                sim._jobs[index].job_id,
-                generation=int(sim._hold_generation[index]),
-                cause=0,
-            )
+        # Every hold, including one at the fork instant, starts as an event at priority 13,
+        # after same-instant completions, so RUNNING-with-work-left is judged at its start.
+        _push(
+            sim,
+            start,
+            EventKind.HOLD_END,
+            sim._jobs[index].job_id,
+            generation=int(sim._hold_generation[index]),
+            cause=0,
+        )
 
 
 def _encode(value: object) -> bytes:
