@@ -1160,6 +1160,8 @@ def _admit(sim: Sim, index: int, allocation: Allocation) -> None:
         allocation_before=(),
         power_before=power_before,
     )
+    # The admitted gang need not be the reserved one: release whatever it left reserved.
+    _cancel_wake_job(sim, sim._jobs[index].job_id)
     queue = sim._tenant_waiting[sim._jobs[index].tenant]
     if index in queue:
         queue.remove(index)
@@ -1183,6 +1185,7 @@ def _resume(sim: Sim, index: int, allocation: Allocation) -> None:
         allocation_before=(),
         power_before=power_before,
     )
+    _cancel_wake_job(sim, sim._jobs[index].job_id)
     _open_charge(sim, index, "restore", event_id)
     delay = sim._jobs[index].restore_ms
     if delay == 0:
@@ -1373,7 +1376,8 @@ def _cancel_wake_job(sim: Sim, job_id: int) -> None:
             node_index = sim._node_index[node_id]
             sim._slot_reserved[node_index, slot] = -1
         for node_index in touched:
-            sim._wake_reserved_for[node_index] = -1
+            remaining = sorted(int(owner) for owner in sim._slot_reserved[node_index] if owner >= 0)
+            sim._wake_reserved_for[node_index] = remaining[0] if remaining else -1
             if _nstate(sim, node_index) is NodeState.WAKING:
                 sim._node_state[node_index] = _nc(NodeState.OFF)
                 sim._node_generation[node_index] += 1
@@ -1450,7 +1454,6 @@ def _allocate(sim: Sim, index: int, allocation: Allocation) -> None:
             if not np.any(sim._slot_reserved[node_index] >= 0):
                 sim._wake_reserved_for[node_index] = -1
     sim._allocations[index] = tuple(sorted(allocation))
-    sim._wake_jobs.pop(sim._jobs[index].job_id, None)
     _refresh_nodes(sim, touched)
 
 

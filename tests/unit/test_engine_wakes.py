@@ -47,3 +47,36 @@ def test_cap_start_drains_before_it_cancels_a_wake_admitted_at_notice() -> None:
     ]
     assert observe_jobs(sim)[0].first_start_ms == 304_000
     assert records(sim).violations == ()
+
+
+def test_a_job_admitted_off_its_wake_releases_the_reservation() -> None:
+    # J (4 GPUs) wakes node 1 at 40 s; K frees node 0 at 100 s, before the wake ends, and J
+    # starts there. Node 1's wake and its four reserved slots must be released, so the
+    # 8-GPU L arriving at 400 s can wake node 1 instead of waiting for J to finish.
+    sim = create_sim(
+        inputs(
+            (
+                job(1, "A", service_ms=100_000, gpus=8),
+                job(2, "A", submit_ms=40_000, service_ms=1_000_000, gpus=4),
+                job(3, "A", submit_ms=400_000, service_ms=50_000, gpus=8),
+            ),
+            {"A": (0, 1)},
+            events=(CurtailmentEvent(1, 10_000, 20_000, 30_000, 3_000),),
+        ),
+        Scripted(),
+    )
+    run_until(sim, 100_001)
+    check(sim)
+    assert not sim._wake_jobs
+    assert int(sim._slot_reserved.max()) == -1
+    run_until(sim, 1_200_000)
+    check(sim)
+    assert _node_records(sim) == [
+        (20_000, TransitionReason.NODE_DRAINED, 1),
+        (40_000, TransitionReason.WAKE_STARTED, 1),
+        (100_000, TransitionReason.WAKE_CANCELLED, 1),
+        (400_000, TransitionReason.WAKE_STARTED, 1),
+        (700_000, TransitionReason.WAKE_COMPLETED, 1),
+    ]
+    assert [job.first_start_ms for job in observe_jobs(sim)] == [0, 100_000, 700_000]
+    assert sim._reserved_w == sim._actual_w
