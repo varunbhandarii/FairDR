@@ -589,8 +589,11 @@ def _cap_start(sim: Sim, event_id: int) -> None:
     sim._announced, sim._active = None, event_id
     _invalidate(sim)
     _nonjob(sim, TransitionReason.CAP_STARTED, cause=event_id)
-    _cancel_wakes_for_cap(sim)
+    # Drain first, as the notice-time admission guard projected; then cancel pending wakes
+    # only while reserved draw still exceeds the target, and drain what they released.
     _drain_empty(sim)
+    if _cancel_wakes_for_cap(sim):
+        _drain_empty(sim)
     _request_dispatch(sim)
 
 
@@ -1380,10 +1383,13 @@ def _cancel_wake_job(sim: Sim, job_id: int) -> None:
         _nonjob(sim, TransitionReason.WAKE_CANCELLED, node_id=node_id)
 
 
-def _cancel_wakes_for_cap(sim: Sim) -> None:
+def _cancel_wakes_for_cap(sim: Sim) -> bool:
+    """Cancel unallocated pending wakes, highest node first, while reserved draw exceeds
+    the active target; return whether any wake was cancelled."""
     if sim._active is None:
-        return
+        return False
     target = sim._events[sim._active].target_w
+    cancelled = False
     while _power(sim, True) > target:
         waking = sorted(
             (
@@ -1396,6 +1402,8 @@ def _cancel_wakes_for_cap(sim: Sim) -> None:
         if not waking:
             break
         _cancel_wake_job(sim, waking[0][1])
+        cancelled = True
+    return cancelled
 
 
 def _drain_empty(sim: Sim) -> None:
