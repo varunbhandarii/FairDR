@@ -1,8 +1,10 @@
 """Workload prediction scenarios are materialized from the run configuration's workload."""
 
 import csv
+import math
 import sys
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,11 @@ from pydantic import ValidationError
 
 from fairdr.config import PREDICTION_ERROR_LEVELS, RunConfig, WorkloadConfig
 from fairdr.workload.adapter import HeliosSliceAdapter
-from fairdr.workload.attributes import scenario_predicted_service_ms, within_100_percent_share
+from fairdr.workload.attributes import (
+    early_termination_fraction,
+    prediction_accuracy,
+    scenario_predicted_service_ms,
+)
 
 COLUMNS = [
     "job_id",
@@ -105,12 +111,63 @@ def test_single_run_command_materializes_configured_predictions(
     ]
 
 
-def test_accuracy_metric_rejects_invalid_inputs() -> None:
-    with pytest.raises(ValueError):
-        within_100_percent_share([])
-    with pytest.raises(ValueError):
-        within_100_percent_share([(0, 100)])
+S = 3_600_000
+EARLY = WorkloadConfig(early_termination=True)
 
 
-def test_accuracy_metric() -> None:
-    assert within_100_percent_share([(100, 100), (100, 300)]) == 0.5
+@pytest.mark.parametrize(
+    ("error", "predicted"),
+    [("0.1", 4_038_997), ("0.25", 4_696_963), ("0.5", 5_684_886), ("1", 6_932_579)],
+)
+def test_levels_reproduce_the_pinned_vectors(error: str, predicted: int) -> None:
+    workload = WorkloadConfig(prediction_error=Decimal(error))
+    assert scenario_predicted_service_ms(1, S, 0, workload) == predicted
+
+
+@pytest.mark.parametrize("state", ["CANCELLED", "FAILED"])
+def test_early_termination_divides_true_service_by_the_pinned_fraction(state: str) -> None:
+    assert early_termination_fraction(1, 0) == 0.728046223243014
+    assert scenario_predicted_service_ms(1, S, 0, EARLY, state) == 4_944_741
+
+
+@pytest.mark.parametrize("state", ["COMPLETED", "TIMEOUT", "NODE_FAIL"])
+def test_early_termination_leaves_other_states_on_the_configured_level(state: str) -> None:
+    quarter = WorkloadConfig(prediction_error=Decimal("0.25"), early_termination=True)
+    assert scenario_predicted_service_ms(1, S, 0, EARLY, state) == S
+    assert scenario_predicted_service_ms(1, S, 0, quarter, state) == 4_696_963
+
+
+def test_early_termination_only_overestimates_within_its_range() -> None:
+    for job_id in range(1, 400):
+        fraction = early_termination_fraction(job_id, 3)
+        assert 0.05 <= fraction < 1
+        predicted = scenario_predicted_service_ms(job_id, S, 3, EARLY, "CANCELLED")
+        assert S <= predicted <= 20 * S
+
+
+def test_heavy_tail_uses_the_pinned_mixture_draws() -> None:
+    heavy = WorkloadConfig(heavy_tail=True)
+    # venus:61 draws 286 from pred.mix (relative error 1.50); venus:1 draws 3808 (0.25).
+    assert scenario_predicted_service_ms(61, S, 0, heavy) == 40_063_036
+    assert scenario_predicted_service_ms(1, S, 0, heavy) == 4_696_963
+    both = WorkloadConfig(heavy_tail=True, early_termination=True)
+    assert scenario_predicted_service_ms(61, S, 0, both, "CANCELLED") == 21_801_573
+    shares = [
+        scenario_predicted_service_ms(job_id, S, 0, heavy)
+        != scenario_predicted_service_ms(
+            job_id, S, 0, WorkloadConfig(prediction_error=Decimal("0.25"))
+        )
+        for job_id in range(1, 2001)
+    ]
+    assert 0.03 < sum(shares) / len(shares) < 0.07
+
+
+def test_prediction_accuracy_is_exact_where_it_can_be() -> None:
+    accuracy = prediction_accuracy([(100, 100), (100, 300)])
+    assert accuracy.jobs == 2
+    assert accuracy.within_100_percent == Fraction(1, 2)
+    assert accuracy.relative_rmse == math.sqrt(2)
+    with pytest.raises(ValueError):
+        prediction_accuracy([])
+    with pytest.raises(ValueError):
+        prediction_accuracy([(0, 100)])

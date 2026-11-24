@@ -2,7 +2,9 @@
 
 import math
 from collections.abc import Iterable
+from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 
 from fairdr.config import WorkloadConfig
 from fairdr.policies.baselines import TenantTier
@@ -92,9 +94,30 @@ def scenario_predicted_service_ms(
     return predicted_service_ms(job_id, service_ms, root_seed, relative_error, source_cluster)
 
 
-def within_100_percent_share(actual_and_predicted: Iterable[tuple[int, int]]) -> float:
-    """Fraction with absolute relative error <= 100%, excluding no observations."""
-    pairs = list(actual_and_predicted)
-    if not pairs or any(actual <= 0 for actual, _ in pairs):
-        raise ValueError("Require nonempty pairs with positive actual durations")
-    return sum(abs(predicted - actual) <= actual for actual, predicted in pairs) / len(pairs)
+@dataclass(frozen=True, slots=True)
+class PredictionAccuracy:
+    """How far predictions are from true service, as relative error (predicted - true) / true.
+
+    ``relative_rmse`` is a correctly rounded float, identical on every platform;
+    ``within_100_percent`` is the exact share of jobs whose relative error is at most 1.
+    """
+
+    jobs: int
+    relative_rmse: float
+    within_100_percent: Fraction
+
+
+def prediction_accuracy(true_and_predicted: Iterable[tuple[int, int]]) -> PredictionAccuracy:
+    """Accuracy over (true service, prediction) pairs in integer milliseconds."""
+    pairs = list(true_and_predicted)
+    if not pairs or any(
+        type(true) is not int or type(predicted) is not int or true <= 0
+        for true, predicted in pairs
+    ):
+        raise ValueError("Require integer pairs with positive true service")
+    errors = [(predicted - true) / true for true, predicted in pairs]
+    return PredictionAccuracy(
+        len(pairs),
+        math.sqrt(math.fsum(error * error for error in errors) / len(pairs)),
+        Fraction(sum(abs(predicted - true) <= true for true, predicted in pairs), len(pairs)),
+    )
