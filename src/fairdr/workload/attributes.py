@@ -4,6 +4,7 @@ import math
 from collections.abc import Iterable
 from decimal import Decimal
 
+from fairdr.config import WorkloadConfig
 from fairdr.policies.baselines import TenantTier
 from fairdr.rng import DrawKey, generator, job_entity_id, uniform_int
 
@@ -12,7 +13,9 @@ TENANT_TIER_STREAM = "baseline.tenant_tier"
 PREDICTION_STREAM = "pred.z"
 EARLY_TERMINATION_STREAM = "pred.early"
 MIXTURE_STREAM = "pred.mix"
-PREDICTION_LEVELS = (0, 10, 25, 50, 100)
+HEAVY_TAIL_ERROR = Decimal("1.50")
+LIGHT_TAIL_ERROR = Decimal("0.25")
+EARLY_TERMINATION_STATES = frozenset({"CANCELLED", "FAILED"})
 
 
 def job_power_permille(job_id: int, root_seed: int, source_cluster: str = "venus") -> int:
@@ -54,36 +57,38 @@ def predicted_service_ms(
     return max(1, round(service_ms * math.exp(-(sigma**2) / 2 + sigma * z)))
 
 
+def early_termination_fraction(job_id: int, root_seed: int, source_cluster: str = "venus") -> float:
+    """Share of its true work an early-ended job would have needed, uniform on [0.05, 1)."""
+    key = DrawKey(root_seed, EARLY_TERMINATION_STREAM, job_entity_id(source_cluster, job_id))
+    return float(generator(key).uniform(0.05, 1.0))
+
+
 def scenario_predicted_service_ms(
     job_id: int,
     service_ms: int,
     root_seed: int,
-    error_percent: int,
+    workload: WorkloadConfig,
     state: str = "COMPLETED",
     source_cluster: str = "venus",
-    *,
-    heavy_tail: bool = False,
-    early_termination: bool = False,
 ) -> int:
-    """Materialize one job's prediction for a scenario from independent keyed streams.
+    """Materialize one job's prediction for a workload scenario from keyed streams.
 
-    The early-termination scenario models CANCELLED/FAILED jobs with true
-    service divided by a uniform fraction; it does not compound lognormal error.
+    With early termination, a CANCELLED or FAILED job's prediction is its true service
+    divided by its ``pred.early`` fraction, with no log-normal error on top. Otherwise the
+    heavy-tail mixture picks 1.50 or 0.25 relative error per job from ``pred.mix``, or the
+    configured level applies; every level reuses the job's single ``pred.z`` normal.
     """
-    if error_percent not in PREDICTION_LEVELS:
-        raise ValueError("error_percent must be one of 0, 10, 25, 50, 100")
     if service_ms <= 0:
         raise ValueError("service_ms must be positive")
-    entity = job_entity_id(source_cluster, job_id)
-    if early_termination and state.upper() in {"CANCELLED", "FAILED"}:
-        key = DrawKey(root_seed, EARLY_TERMINATION_STREAM, entity)
-        fraction = float(generator(key).uniform(0.05, 1.0))
+    if workload.early_termination and state.upper() in EARLY_TERMINATION_STATES:
+        fraction = early_termination_fraction(job_id, root_seed, source_cluster)
         return max(1, round(service_ms / fraction))
-    if heavy_tail:
-        draw = uniform_int(DrawKey(root_seed, MIXTURE_STREAM, entity), 0, 9999)
-        relative_error = Decimal("1.50") if draw < 500 else Decimal("0.25")
+    if workload.heavy_tail:
+        key = DrawKey(root_seed, MIXTURE_STREAM, job_entity_id(source_cluster, job_id))
+        heavy = uniform_int(key, 0, 9999) < 500
+        relative_error = HEAVY_TAIL_ERROR if heavy else LIGHT_TAIL_ERROR
     else:
-        relative_error = Decimal(error_percent) / 100
+        relative_error = workload.prediction_error
     return predicted_service_ms(job_id, service_ms, root_seed, relative_error, source_cluster)
 
 

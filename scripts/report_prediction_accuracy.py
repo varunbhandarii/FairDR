@@ -4,11 +4,8 @@ import argparse
 import csv
 from pathlib import Path
 
-from fairdr.workload.attributes import (
-    PREDICTION_LEVELS,
-    scenario_predicted_service_ms,
-    within_100_percent_share,
-)
+from fairdr.config import PREDICTION_ERROR_LEVELS, WorkloadConfig
+from fairdr.workload.attributes import scenario_predicted_service_ms, within_100_percent_share
 
 
 def report(workload: Path, seed: int) -> list[dict[str, int | float]]:
@@ -21,15 +18,16 @@ def report(workload: Path, seed: int) -> list[dict[str, int | float]]:
     if not jobs or any(service <= 0 for _, service, _ in jobs):
         raise ValueError("Expected nonempty workload with positive service durations")
     results = []
-    for level in PREDICTION_LEVELS:
+    for level in PREDICTION_ERROR_LEVELS:
+        scenario = WorkloadConfig(prediction_error=level)
         pairs = [
-            (service, scenario_predicted_service_ms(job_id, service, seed, level, state))
+            (service, scenario_predicted_service_ms(job_id, service, seed, scenario, state))
             for job_id, service, state in jobs
         ]
         results.append(
             {
                 "seed": seed,
-                "error_percent": level,
+                "error_percent": int(level * 100),
                 "jobs": len(pairs),
                 "within_100_percent_share": within_100_percent_share(pairs),
             }

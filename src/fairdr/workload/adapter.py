@@ -1,10 +1,9 @@
 """Convert materialized Helios slices into immutable simulator JobSpec records."""
 
 import csv
-from decimal import Decimal
 from pathlib import Path
 
-from fairdr.config import CheckpointConfig, WorkloadConfig
+from fairdr.config import CheckpointConfig, RunConfig, WorkloadConfig
 from fairdr.model.inputs import JobSpec
 from fairdr.workload.attributes import (
     job_power_permille,
@@ -20,30 +19,30 @@ class HeliosSliceAdapter:
 
     Quotas are supplied by the caller because the sample's topology is not encoded in the
     CSV. Checkpoint interval, stall and restore come from the run configuration; without
-    one, periodic checkpoints are off and the configuration defaults apply.
+    one, periodic checkpoints are off and the configuration defaults apply. Predictions
+    follow ``workload``; build a run's adapter with ``for_config`` so that they match the
+    run's configuration.
     """
 
     def __init__(
         self,
         quotas: dict[str, int] | None = None,
         checkpoint: CheckpointConfig | None = None,
-        prediction_error_percent: int = 0,
         workload: WorkloadConfig | None = None,
     ) -> None:
         if quotas is not None and any(v <= 0 for v in quotas.values()):
             raise ValueError("Tenant GPU quotas must be positive")
-        if prediction_error_percent not in (0, 10, 25, 50, 100):
-            raise ValueError("Unsupported prediction error level")
-        self.workload = (
-            workload
-            if workload is not None
-            else WorkloadConfig(prediction_error=Decimal(prediction_error_percent) / 100)
-        )
-        self.prediction_error_percent = int(self.workload.prediction_error * 100)
+        self.workload = workload if workload is not None else WorkloadConfig()
         self.quotas = dict(quotas) if quotas is not None else None
         self.checkpoint = (
             checkpoint if checkpoint is not None else CheckpointConfig(interval_ms=None)
         )
+
+    @classmethod
+    def for_config(cls, config: RunConfig) -> "HeliosSliceAdapter":
+        """The adapter for one run: its quotas, checkpoint defaults and prediction scenario."""
+        quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
+        return cls(quotas, config.checkpoint, config.workload)
 
     def load(self, path: Path, *, root_seed: int) -> tuple[JobSpec, ...]:
         if isinstance(root_seed, bool) or not isinstance(root_seed, int) or root_seed < 0:
@@ -105,10 +104,8 @@ class HeliosSliceAdapter:
                                 job_id,
                                 service_ms,
                                 root_seed,
-                                self.prediction_error_percent,
+                                self.workload,
                                 row["state"],
-                                heavy_tail=self.workload.heavy_tail,
-                                early_termination=self.workload.early_termination,
                             ),
                             gpus=gpus,
                             nodes=recorded_nodes,

@@ -149,8 +149,16 @@ class EngineConfig(FrozenModel):
     resume_ramp_ms: NonnegativeInt = 0
 
 
+PREDICTION_ERROR_LEVELS = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))
+
+
 class WorkloadConfig(FrozenModel):
-    """Seeded prediction settings. The adapter materializes these before simulation."""
+    """Seeded prediction settings. The adapter materializes these before simulation.
+
+    ``prediction_error`` is the relative RMSE of the log-normal predictions. The heavy-tail
+    mixture sets its own two error levels, so it requires ``prediction_error`` 0. Early
+    termination replaces the predictions of CANCELLED and FAILED jobs.
+    """
 
     prediction_error: NonnegativeDecimal = Decimal(0)
     heavy_tail: StrictBool = False
@@ -164,10 +172,15 @@ class WorkloadConfig(FrozenModel):
     @field_validator("prediction_error")
     @classmethod
     def validate_level(cls, value: Decimal) -> Decimal:
-        levels = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))
-        if value not in levels:
+        if value not in PREDICTION_ERROR_LEVELS:
             raise ValueError("Prediction error must be 0, 0.10, 0.25, 0.50 or 1.00")
-        return levels[levels.index(value)]
+        return PREDICTION_ERROR_LEVELS[PREDICTION_ERROR_LEVELS.index(value)]
+
+    @model_validator(mode="after")
+    def validate_scenario(self) -> Self:
+        if self.heavy_tail and self.prediction_error:
+            raise ValueError("The heavy-tail mixture sets its own error levels; use 0")
+        return self
 
 
 class EventConfig(FrozenModel):
@@ -187,7 +200,6 @@ class EventConfig(FrozenModel):
 class RunConfig(FrozenModel):
     schema_version: Literal[1] = 1
     root_seed: NonnegativeInt = 0
-    prediction_error_percent: Literal[0, 10, 25, 50, 100] = 0
     workload_path: str = "data/interim/jobs.csv"
     topology: TopologyConfig
     power: PowerConfig = Field(default_factory=PowerConfig)
