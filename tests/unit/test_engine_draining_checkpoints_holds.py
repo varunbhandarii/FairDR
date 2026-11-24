@@ -482,3 +482,14 @@ def test_job_released_early_by_a_reused_checkpoint_resumes_only_after_its_deadli
         (37_000, TransitionReason.RESUMED),
         (37_000, TransitionReason.RESTORE_COMPLETED),
     ]
+
+
+def test_view_elapsed_is_cumulative_executed_time_including_rolled_back_work() -> None:
+    # Ten units run, the uncommitted checkpoint is aborted at 14 and the work rolled back:
+    # elapsed counts all ten executed units, not the time spent in the PAUSED state.
+    event = CurtailmentEvent(1, 13, 14, 20, 500)
+    sim = create_sim(_one_job(_job(1, "A", interval=10, stall=5), events=(event,)), PauseJob())
+    run_until(sim, 17)
+    job = observe_jobs(sim)[0]
+    assert (job.state, job.executed_ms, job.rollback_ms) == (JobState.PAUSED, 10, 10)
+    assert _view(sim).jobs[0].elapsed_ms == 10

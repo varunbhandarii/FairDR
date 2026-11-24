@@ -107,13 +107,14 @@ def test_over_served_tenant_with_small_jobs_sheds_first_despite_less_relief() ->
 
 def test_most_attained_job_first_within_the_tenant_then_lowest_id() -> None:
     drafts = (
-        JobDraft(1, "A", 1, state_enter_ms=30 * MINUTE),
-        JobDraft(2, "A", 2, state_enter_ms=25 * MINUTE),
-        JobDraft(3, "A", 1, state_enter_ms=10 * MINUTE),
-        JobDraft(4, "A", 3, state_enter_ms=30 * MINUTE),
+        JobDraft(1, "A", 1, progress_ms=10 * MINUTE),
+        JobDraft(2, "A", 2, progress_ms=10 * MINUTE, rollback_ms=5 * MINUTE),
+        JobDraft(3, "A", 1, progress_ms=30 * MINUTE, state_enter_ms=35 * MINUTE),
+        JobDraft(4, "A", 3, progress_ms=10 * MINUTE),
     )
     one = tenants(("A", 1))
-    # gpus x elapsed: J1 10, J2 30, J3 30, J4 30 GPU-min; J2 has the lowest ID of the tie.
+    # gpus x executed: J1 10, J2 30 (rolled-back work counts), J3 30, J4 30 GPU-min; time in
+    # the current state does not count. J2 has the lowest ID of the tie.
     assert shed(one, drafts, 100, usage(A=0)) == [Pause(2)]
 
 

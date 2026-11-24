@@ -1690,7 +1690,7 @@ def _view(sim: Sim) -> ClusterView:
                 state,
                 job.gpus * active,
                 freeable,
-                max(0, sim.now_ms - int(sim._state_enter[index])),
+                int(sim._executed[index]),
                 max(0, job.predicted_service_ms - int(sim._progress[index])),
                 max(0, int(sim._progress[index] - sim._saved[index])),
                 job.ckpt_stall_ms,
