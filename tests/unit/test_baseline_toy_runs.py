@@ -15,6 +15,7 @@ from fairdr.model.records import CapViolation, JobState, NodeSpec, PowerModelSpe
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.baselines import (
     FixedPriority,
+    HyPPCumulativeWatts,
     PerEventProportional,
     TenantTier,
     ThroughputGreedy,
@@ -173,11 +174,31 @@ def test_toy2_per_event_proportional_pauses_a_every_event() -> None:
     assert records(sim).violations == ()
 
 
+def test_toy1_hypp_follows_the_alternative_plan() -> None:
+    # Baseline specification section 9.2: the oracle's alternative plan {J1, J2}.
+    sim = _run(toy1(), HyPPCumulativeWatts(CONFIG))
+    assert _finishes(sim) == {1: 183, 2: 123, 3: 180, 4: 210}
+    assert records(sim).violations == ()
+    assert {episode[0] for episode in _episodes(sim) if episode[1] == "pause"} == {1, 2}
+
+
+def test_toy2_hypp_alternates_a_b_a() -> None:
+    sim = _run(toy2(), HyPPCumulativeWatts(CONFIG))
+    assert _finishes(sim) == {1: 720, 2: 1_060}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 60, 120),
+        (1, "pause", 3, 300, 360),
+        (2, "pause", 2, 180, 240),
+    ]
+    assert records(sim).violations == ()
+
+
 def test_infeasible_cap_pauses_every_running_job_and_logs_one_violation() -> None:
     for policy in (
         ThroughputGreedy(CONFIG),
         FixedPriority(SEED_0_TIERS),
         PerEventProportional(CONFIG),
+        HyPPCumulativeWatts(CONFIG),
     ):
         sim = create_sim(toy1(target_w=0), policy)
         run_until(sim, 51 * MINUTE)

@@ -477,7 +477,11 @@ class PerEventProportional:
 
 @dataclass(frozen=True, slots=True)
 class HyPPCumulativeWatts:
-    """Tenant-first min-max on committed watt-milliseconds per quota GPU."""
+    """Tenant-first min-max on committed watt-milliseconds per quota GPU. Each step takes
+    every tenant's greedy-rank maximum and picks the one whose tenant has the smallest
+    ratio after the pick, ties to the earlier tenant. Prune survivors commit their marginal
+    relief, replayed in selection order, times the event time it covers; the commitment
+    is never reconciled with what was delivered."""
 
     config: FairDRConfig
 
@@ -486,18 +490,105 @@ class HyPPCumulativeWatts:
         return "hypp-cumulative-watts"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> HyPPState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        rows = tuple(
+            TenantWattTime(row.tenant, row.quota_gpus, 0) for row in _tenant_table(tenants)
+        )
+        return HyPPState(rows, None, (), False)
+
+    def _select(
+        self, view: ClusterView, state: HyPPState, target_w: int, deadline_ms: int
+    ) -> tuple[tuple[int, ...], HyPPState]:
+        event = view.active_event
+        if event is None:
+            raise ValueError("Selection requires an announced or active event")
+        hold_ms = max(0, event.end_ms - deadline_ms)
+        pool = _candidates(view)
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        tentative = {row.tenant: row.committed_w_ms for row in state.watt_time}
+        selected: list[int] = []
+        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+            best: tuple[Fraction, int, int] | None = None
+            for row in state.watt_time:
+                own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
+                pick = _greedy_pick(
+                    view,
+                    selected,
+                    own,
+                    deadline_ms,
+                    config=self.config,
+                    fallback=state.prediction_fallback,
+                )
+                if pick is None:
+                    continue
+                relief = common.marginal_relief_w(view, selected, pick, deadline_ms=deadline_ms)
+                key = Fraction(tentative[row.tenant] + relief * hold_ms, row.quota_gpus)
+                if best is None or key < best[0]:
+                    best = (key, pick, relief)
+            if best is None:
+                break
+            _, pick, relief = best
+            selected.append(pick)
+            tentative[tenant_of[pick]] += relief * hold_ms
+        survivors = common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        committed = {row.tenant: row.committed_w_ms for row in state.watt_time}
+        done: list[int] = []
+        for job_id in survivors:
+            relief = common.marginal_relief_w(view, done, job_id, deadline_ms=deadline_ms)
+            committed[tenant_of[job_id]] += relief * hold_ms
+            done.append(job_id)
+        rows = tuple(replace(row, committed_w_ms=committed[row.tenant]) for row in state.watt_time)
+        return survivors, replace(state, watt_time=rows)
+
+    @staticmethod
+    def _resume_order(view: ClusterView, state: HyPPState) -> tuple[int, ...]:
+        """Most committed watt-time per quota GPU first, then (state_enter_ms, tenant
+        bytes, job_id)."""
+        ratio = {
+            row.tenant: Fraction(row.committed_w_ms, row.quota_gpus) for row in state.watt_time
+        }
+        planned = {plan.job_id for plan in view.pause_plans}
+        eligible = [
+            job for job in view.jobs if job.state is JobState.PAUSED and job.job_id not in planned
+        ]
+        eligible.sort(
+            key=lambda job: (
+                -ratio[job.tenant],
+                job.state_enter_ms,
+                job.tenant.encode("utf-8"),
+                job.job_id,
+            )
+        )
+        return tuple(job.job_id for job in eligible)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: HyPPState
     ) -> tuple[list[Action], HyPPState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        state = _observe(view, state, self.config)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected, state = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(self, view: ClusterView, state: HyPPState) -> tuple[list[Action], HyPPState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        state = _observe(view, state, self.config)
+        after = state
+
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            nonlocal after
+            selected, after = self._select(current, state, target_w, deadline_ms)
+            return selected
+
+        actions = _headroom_actions(
+            view, select, lambda current: self._resume_order(current, state)
+        )
+        return actions, after
 
     def on_charge(self, charge: DirectCharge, state: HyPPState) -> HyPPState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.watt_time)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
