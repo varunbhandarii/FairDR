@@ -244,15 +244,21 @@ class PausePlanView:
 
 @dataclass(frozen=True, slots=True)
 class Perturbation:
-    """Diagnostic execution hold applied at a fork; at most one held job per tenant.
+    """Diagnostic execution holds applied at a fork; at most one held job per tenant.
 
-    A single-job placebo is a one-element tuple. Holding one job in each tenant at once is
+    Held job ``job_ids[i]`` makes no progress over ``[f + start_offsets_ms[i], f +
+    start_offsets_ms[i] + duration_ms)``, where ``f`` is the fork instant, and keeps its
+    GPUs throughout. An empty ``start_offsets_ms`` starts every hold at the fork. A hold
+    applies to a job that is RUNNING with work left at its own start instant, which need
+    not be RUNNING at the fork; the engine checks this when the hold starts. A
+    single-job placebo is a one-element tuple. Holding one job in each tenant at once is
     valid only inside a cap-free window, where tenants cannot affect each other.
     """
 
     job_ids: tuple[int, ...]
     duration_ms: TimeMs
     kind: Literal["execution_hold"]
+    start_offsets_ms: tuple[TimeMs, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

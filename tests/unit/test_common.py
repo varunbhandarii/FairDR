@@ -72,8 +72,10 @@ def test_preview_uses_reservations_counts_plans_once_and_ignores_future_plans() 
     assert projected_reserved_w(value, (3,), deadline_ms=50 * MINUTE) == 2160
     assert projected_reserved_w(value, (), deadline_ms=48 * MINUTE) == 3840
     assert marginal_relief_w(value, (), 3, deadline_ms=50 * MINUTE) == 0
-    with pytest.raises(NotImplementedError, match="draining"):
+    assert (
         projected_reserved_w(replace(value, drain_empty_nodes=True), (), deadline_ms=50 * MINUTE)
+        == 2160
+    )
 
 
 def test_checkpoint_actual_draw_does_not_replace_running_reservations() -> None:
@@ -200,7 +202,7 @@ def test_preview_exclusion_with_explicit_selection_precedence() -> None:
         (JobState.CHECKPOINTING, 49, 63, 2),
         (JobState.CHECKPOINTING, 50, 62, 2),
         (JobState.CHECKPOINTING, 51, 67, 7),
-        (JobState.RESTORING, None, 62, 2),
+        (JobState.RESTORING, None, 63, 3),
     ],
 )
 def test_checkpoint_reuse_boundaries_and_restoring_victim_estimate(

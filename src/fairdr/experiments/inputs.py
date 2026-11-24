@@ -18,17 +18,7 @@ from fairdr.workload.attributes import tenant_tiers
 def build_engine_inputs(
     config: RunConfig, jobs: Sequence[JobSpec], events: Sequence[CurtailmentEvent]
 ) -> EngineInputs:
-    """Build inputs from configured partitions; use the supplied calendar unchanged."""
-    if config.power.drain_empty_nodes:
-        raise NotImplementedError("Node draining is not implemented")
-    if config.engine.resume_ramp_ms:
-        raise NotImplementedError("Resume ramps are not implemented")
-    if config.checkpoint.interval_ms is not None or any(
-        job.ckpt_interval_ms is not None for job in jobs
-    ):
-        raise NotImplementedError(
-            "Periodic checkpoints are not implemented; disable their interval"
-        )
+    """Preserve configured inputs; the engine validates its supported model capabilities."""
     effective = config.model_dump()
     effective["events"] = [asdict(event) for event in events]
     RunConfig.model_validate(effective)
@@ -49,6 +39,8 @@ def build_engine_inputs(
             _require_int(name, getattr(job, name), minimum=1)
         for name in ("submit_ms", "ckpt_stall_ms", "restore_ms", "priority_tier"):
             _require_int(name, getattr(job, name))
+        if job.ckpt_interval_ms is not None:
+            _require_int("ckpt_interval_ms", job.ckpt_interval_ms, minimum=1)
         _require_int("active_power_frac_permille", job.active_power_frac_permille, minimum=1)
         if job.gpus > quotas[job.tenant] or job.active_power_frac_permille > 1000:
             raise ValueError("Job GPU demand or active power exceeds its model limit")

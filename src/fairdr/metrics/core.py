@@ -7,7 +7,7 @@ only. Definitions follow the metrics specification sections 2, 3 and 6.
 """
 
 import math
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
@@ -314,9 +314,9 @@ def gini(values: Sequence[Fraction]) -> Fraction:
 
 
 def jain(values: Sequence[Fraction], *, min_total: Fraction = JAIN_MIN_TOTAL) -> Fraction | None:
-    """``(sum y)^2 / (n * sum y^2)``; undefined (None) when ``sum y < min_total``."""
+    """``(sum y)^2 / (n * sum y^2)``; undefined (None) when ``sum y < min_total`` or is 0."""
     total = sum(values, Fraction(0))
-    if not values or total < min_total:
+    if not values or total < min_total or total == 0:
         return None
     return total * total / (len(values) * sum((value * value for value in values), Fraction(0)))
 
@@ -388,6 +388,9 @@ class RunMetrics:
     useful_ratio: Fraction | None
     wasted_gpu_hours: Fraction
     energy_mj: int
+    tenant_bsd_mean: dict[str, Fraction | None]
+    tenant_bsd_p95: dict[str, Fraction | None]
+    gq_jain: Fraction | None
 
 
 def run_metrics(
@@ -401,11 +404,19 @@ def run_metrics(
     *,
     tau_ms: int = TAU_MS,
     exclude: Collection[int] = (),
+    window_ms: int = WINDOW_MS,
+    attributed_delay_ms: Mapping[int, int] | None = None,
 ) -> RunMetrics:
-    """M1 to M6 and the secondary measures with the global reference difference.
+    """M1 to M6 and the secondary measures.
 
     ``events`` is the curtailed run's calendar, which fixes the exposure set. ``exclude``
     removes jobs from the exposure set for sensitivity analyses; they stay in the replay.
+    By default a job's attributed delay is the global reference difference. Passing
+    ``attributed_delay_ms`` replaces it with the per-event forked sum, such as the gated
+    ``sum over e of A*(j,e)``; a job without an entry has delay 0.
+
+    The secondary ``Gq_u`` Jain index uses the same clipping at zero as the slowdown
+    indices and is undefined only when the clipped total is 0, since ``Gq_u`` is in ms.
     """
     ordered = tuple(sorted(tenants, key=lambda tenant: tenant.tenant.encode("utf-8")))
     quotas = _quotas(ordered)
@@ -416,7 +427,17 @@ def run_metrics(
     delay = global_delay(reference, observations, horizon_ms)
     if delay.keys() != specs.keys():
         raise ValueError("Observations must cover exactly the input jobs")
-    exposed = tuple(sorted(exposure_set(jobs, reference, events, horizon_ms) - frozenset(exclude)))
+    if attributed_delay_ms is not None:
+        unknown = set(attributed_delay_ms) - specs.keys()
+        if unknown:
+            raise ValueError(f"Attributed delays name unknown jobs: {sorted(unknown)}")
+        delay = {job_id: attributed_delay_ms.get(job_id, 0) for job_id in sorted(specs)}
+    exposed = tuple(
+        sorted(
+            exposure_set(jobs, reference, events, horizon_ms, window_ms=window_ms)
+            - frozenset(exclude)
+        )
+    )
 
     slowdown = {
         job_id: Fraction(delay[job_id], max(isolated_runtime_ms(specs[job_id]), tau_ms))
@@ -431,7 +452,12 @@ def run_metrics(
 
     tenant_slowdown: dict[str, Fraction] = {}
     attributed_gpu: dict[str, Fraction] = {}
+    bsd_mean: dict[str, Fraction | None] = {}
+    bsd_p95: dict[str, Fraction | None] = {}
     for tenant in quotas:
+        finished = [value for job_id, value in bsd.items() if specs[job_id].tenant == tenant]
+        bsd_mean[tenant] = sum(finished, Fraction(0)) / len(finished) if finished else None
+        bsd_p95[tenant] = nearest_rank(finished, 95) if finished else None
         members = [job_id for job_id in exposed if specs[job_id].tenant == tenant]
         tenant_slowdown[tenant] = (
             sum((slowdown[job_id] for job_id in members), Fraction(0)) / len(members)
@@ -487,6 +513,11 @@ def run_metrics(
         useful_ratio=Fraction(useful, reference_useful) if reference_useful else None,
         wasted_gpu_hours=wasted_gpu_hours(charges),
         energy_mj=energy_mj(records, horizon_ms),
+        tenant_bsd_mean=bsd_mean,
+        tenant_bsd_p95=bsd_p95,
+        gq_jain=jain(
+            [max(value, Fraction(0)) for value in attributed_gpu.values()], min_total=Fraction(0)
+        ),
     )
 
 
