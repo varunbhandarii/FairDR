@@ -109,3 +109,19 @@ def test_materializer_carry_order_and_hash(tmp_path: Path) -> None:
 def test_invalid_tenant_selection(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="exactly one"):
         materialize_slice(tmp_path, "2020-09-21", "2020-09-23", tmp_path / "out.csv")
+
+
+def test_last_recorded_end_reads_the_trace_and_rejects_unknown_jobs(tmp_path: Path) -> None:
+    from datetime import datetime
+
+    from fairdr.workload.helios import last_recorded_end
+
+    venus = tmp_path / "data" / "Venus"
+    venus.mkdir(parents=True)
+    (venus / "cluster_log.csv").write_text(
+        "job_id,end_time\n1,2020-09-22 01:00:00\n2,2020-09-29 01:21:48\n3,2020-10-30 00:00:00\n",
+        encoding="utf-8",
+    )
+    assert last_recorded_end(tmp_path, [1, 2]) == datetime(2020, 9, 29, 1, 21, 48)
+    with pytest.raises(ValueError, match="missing"):
+        last_recorded_end(tmp_path, [1, 4])
