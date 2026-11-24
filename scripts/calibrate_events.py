@@ -19,9 +19,10 @@ from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
-import yaml
+from pydantic import ValidationError
 
-from fairdr.config import load_config
+from fairdr.config import RunConfig, load_config
+from fairdr.experiments.identity import canonical_config
 from fairdr.workload.events import (
     DEPTH_PERCENT,
     DURATION_HOURS,
@@ -35,17 +36,35 @@ from fairdr.workload.events import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
+REFERENCE_FIELDS = ("workload_path", "topology", "policy", "power", "checkpoint", "engine")
+
+
+def reference_fields(configuration: dict) -> dict | None:
+    """The settings that shape a zero-event reference, validated and canonically dumped.
+
+    Returns None for a configuration this code cannot validate, which therefore cannot match.
+    """
+    try:
+        document = json.loads(canonical_config(RunConfig.model_validate(configuration)))
+    except ValidationError:
+        return None
+    return {field: document[field] for field in REFERENCE_FIELDS}
 
 
 def load_reference(
     seed: int,
     root: Path,
     expected_horizon_ms: int,
-    expected_configuration: dict | None = None,
+    expected: RunConfig | None = None,
     expected_inputs_sha256: str | None = None,
 ):
-    """Load one compatible zero-event reference run for a seed."""
+    """Load the one zero-event reference for a seed made with the expected settings.
+
+    Both sides are compared after validation, so defaults left out of a YAML file and
+    equivalent spellings match the complete configuration a run manifest records.
+    """
     matches = []
+    wanted = None if expected is None else reference_fields(expected.model_dump(mode="json"))
 
     if not root.is_dir():
         raise FileNotFoundError(f"Reference directory does not exist: {root}")
@@ -63,27 +82,12 @@ def load_reference(
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
         configuration = manifest["configuration"]
 
-        if configuration["root_seed"] != seed:
+        if configuration.get("root_seed") != seed or configuration.get("events"):
             continue
-        if configuration["events"]:
+        if configuration.get("horizon_ms") != expected_horizon_ms:
             continue
-        if int(configuration["horizon_ms"]) != expected_horizon_ms:
+        if wanted is not None and reference_fields(configuration) != wanted:
             continue
-
-        if expected_configuration is not None:
-            fields = (
-                "workload_path",
-                "topology",
-                "policy",
-                "power",
-                "checkpoint",
-                "engine",
-            )
-
-            if any(
-                configuration.get(field) != expected_configuration.get(field) for field in fields
-            ):
-                continue
 
         if expected_inputs_sha256 is not None:
             if manifest.get("identity", {}).get("inputs_sha256") != expected_inputs_sha256:
@@ -134,7 +138,6 @@ def calibrate(
     if seeds <= 0:
         raise ValueError("seeds must be positive")
     config = load_config(config_path)
-    expected_configuration = yaml.safe_load(config_path.read_text(encoding="utf-8"))
     workload = root / config.workload_path
     if not workload.is_file():
         raise ValueError(f"Workload file does not exist: {workload}")
@@ -142,9 +145,7 @@ def calibrate(
     calendar = cluster_calendar(spec, window_start, config.horizon_ms)
 
     def reference_runner(seed: int):
-        return load_reference(
-            seed, references, config.horizon_ms, expected_configuration, inputs_sha256
-        )
+        return load_reference(seed, references, config.horizon_ms, config, inputs_sha256)
 
     calibrated = calibrate_targets(
         calendar=calendar,

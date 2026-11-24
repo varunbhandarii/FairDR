@@ -81,3 +81,59 @@ def test_events_past_the_run_horizon_are_rejected(tmp_path: Path) -> None:
     path = setup(tmp_path, short)
     with pytest.raises(ValueError, match="horizon"):
         run(tmp_path, path, replace(SAMPLE, duration_hours=10))
+
+
+def test_a_minimal_configuration_matches_the_reference_it_produced(tmp_path: Path) -> None:
+    path = setup(tmp_path, DOCUMENT)
+    assert len(run(tmp_path, path)) == 4
+    spelled = {**DOCUMENT, "policy": {"name": "throughput-greedy", "scoring": {"eta": 1.0}}}
+    path.write_text(yaml.safe_dump(spelled), encoding="utf-8")
+    assert len(run(tmp_path, path)) == 4
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"topology": {"tenants": [{"tenant": "B", "quota_gpus": 16, "node_ids": [0, 1]}]}},
+        {"policy": {"name": "fairdr"}},
+        {"power": {"drain_empty_nodes": False, "host_w": 900}},
+        {"horizon_ms": 782_508_001},
+    ],
+)
+def test_references_with_other_settings_do_not_match(
+    tmp_path: Path, change: dict[str, Any]
+) -> None:
+    path = setup(tmp_path, DOCUMENT)
+    path.write_text(yaml.safe_dump({**DOCUMENT, **change}), encoding="utf-8")
+    with pytest.raises(ValueError, match="found 0"):
+        run(tmp_path, path)
+
+
+def test_references_of_another_workload_file_do_not_match(tmp_path: Path) -> None:
+    path = setup(tmp_path, DOCUMENT)
+    (tmp_path / "data" / "jobs.csv").write_bytes(b"job_id\n2\n")
+    with pytest.raises(ValueError, match="found 0"):
+        run(tmp_path, path)
+
+
+def test_curtailed_unreadable_and_duplicate_references_are_handled(tmp_path: Path) -> None:
+    path = setup(tmp_path, DOCUMENT)
+    references = tmp_path / "references"
+    manifest = json.loads((references / "reference-0" / "manifest.json").read_text("utf-8"))
+    for name, configuration in {
+        "curtailed": {**manifest["configuration"], "events": [{"event_id": 1}]},
+        "unreadable": {**manifest["configuration"], "unknown_setting": 1},
+    }.items():
+        folder = references / name
+        folder.mkdir()
+        (folder / "manifest.json").write_text(
+            json.dumps({**manifest, "configuration": configuration}), encoding="utf-8"
+        )
+        (folder / "transitions.csv").write_text("record_id\n", encoding="utf-8")
+    assert len(run(tmp_path, path)) == 4
+    duplicate = references / "duplicate"
+    duplicate.mkdir()
+    for name in ("manifest.json", "transitions.csv"):
+        (duplicate / name).write_bytes((references / "reference-0" / name).read_bytes())
+    with pytest.raises(ValueError, match="found 2"):
+        run(tmp_path, path)
