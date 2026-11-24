@@ -1,6 +1,8 @@
 """Frozen, portable run configuration with strict physical units."""
 
+from collections.abc import Iterator
 from decimal import Decimal
+from itertools import product
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal, Self
 
@@ -11,6 +13,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictInt,
+    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -146,6 +149,27 @@ class EngineConfig(FrozenModel):
     resume_ramp_ms: NonnegativeInt = 0
 
 
+class WorkloadConfig(FrozenModel):
+    """Seeded prediction settings. The adapter materializes these before simulation."""
+
+    prediction_error: NonnegativeDecimal = Decimal(0)
+    heavy_tail: StrictBool = False
+    early_termination: StrictBool = False
+
+    @field_validator("prediction_error", mode="before")
+    @classmethod
+    def parse_error(cls, value: object) -> object:
+        return FairDRConfig.exact_decimal(value)
+
+    @field_validator("prediction_error")
+    @classmethod
+    def validate_level(cls, value: Decimal) -> Decimal:
+        levels = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))
+        if value not in levels:
+            raise ValueError("Prediction error must be 0, 0.10, 0.25, 0.50 or 1.00")
+        return levels[levels.index(value)]
+
+
 class EventConfig(FrozenModel):
     event_id: NonnegativeInt
     notice_ms: NonnegativeInt
@@ -169,6 +193,8 @@ class RunConfig(FrozenModel):
     checkpoint: CheckpointConfig = Field(default_factory=CheckpointConfig)
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
+    workload: WorkloadConfig = Field(default_factory=WorkloadConfig)
+    sweep_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     events: tuple[EventConfig, ...] = ()
     horizon_ms: PositiveInt = 2_246_400_000
 
@@ -196,6 +222,100 @@ class RunConfig(FrozenModel):
         return self
 
 
+type SweepValue = StrictInt | StrictBool | Decimal | str | None
+
+
+class SweepAxis(FrozenModel):
+    """A scalar field and the values to put into it, after validating against the base."""
+
+    path: str
+    values: Annotated[tuple[SweepValue, ...], Field(min_length=1)]
+
+
+def _sweep_field(document: dict[str, Any], path: str) -> tuple[dict[str, Any], str]:
+    parts = path.split(".")
+    if parts[0] in ("schema_version", "root_seed", "sweep_sha256"):
+        raise ValueError(f"Sweep cannot override {path}")
+    current = document
+    for name in parts[:-1]:
+        child = current.get(name)
+        if not isinstance(child, dict):
+            raise ValueError(f"Unknown scalar sweep path: {path}")
+        current = child
+    name = parts[-1]
+    if name not in current or isinstance(current[name], (dict, list, tuple)):
+        raise ValueError(f"Unknown scalar sweep path: {path}")
+    return current, name
+
+
+class SweepConfig(FrozenModel):
+    """A validated base, explicit seeds and immutable axes; YAML grid accepts a mapping."""
+
+    base: RunConfig
+    seeds: Annotated[tuple[NonnegativeInt, ...], Field(min_length=1)]
+    grid: tuple[SweepAxis, ...] = ()
+
+    @field_validator("base")
+    @classmethod
+    def validate_base(cls, base: RunConfig) -> RunConfig:
+        if base.sweep_sha256 is not None:
+            raise ValueError("A sweep base cannot be an already expanded run")
+        return base
+
+    @field_validator("seeds")
+    @classmethod
+    def validate_seeds(cls, seeds: tuple[int, ...]) -> tuple[int, ...]:
+        if len(set(seeds)) != len(seeds):
+            raise ValueError("Sweep seeds must be unique")
+        return tuple(sorted(seeds))
+
+    @field_validator("grid", mode="before")
+    @classmethod
+    def parse_grid(cls, value: object) -> object:
+        if isinstance(value, dict):
+            return tuple({"path": path, "values": values} for path, values in value.items())
+        return value
+
+    @field_validator("grid")
+    @classmethod
+    def validate_grid(
+        cls, axes: tuple[SweepAxis, ...], info: ValidationInfo
+    ) -> tuple[SweepAxis, ...]:
+        base: RunConfig | None = info.data.get("base")
+        if base is None:
+            return axes
+        if len({axis.path for axis in axes}) != len(axes):
+            raise ValueError("Sweep axis paths must be unique")
+        validated = []
+        for axis in sorted(axes, key=lambda value: value.path):
+            values = []
+            for value in axis.values:
+                document = base.model_dump()
+                parent, field = _sweep_field(document, axis.path)
+                parent[field] = value
+                normalized = RunConfig.model_validate(document).model_dump()
+                parent, field = _sweep_field(normalized, axis.path)
+                values.append(parent[field])
+            if len(set(values)) != len(values):
+                raise ValueError(f"Sweep values must be unique for {axis.path}")
+            validated.append(SweepAxis(path=axis.path, values=tuple(values)))
+        return tuple(validated)
+
+    def expand(self) -> Iterator[RunConfig]:
+        """Expand the Cartesian product without a mutable grid or shared RNG state."""
+        from fairdr.experiments.identity import sweep_digest
+
+        origin = sweep_digest(self)
+        for seed in self.seeds:
+            for combination in product(*(axis.values for axis in self.grid)):
+                document = self.base.model_dump()
+                document.update(root_seed=seed, sweep_sha256=origin)
+                for axis, value in zip(self.grid, combination, strict=True):
+                    parent, field = _sweep_field(document, axis.path)
+                    parent[field] = value
+                yield RunConfig.model_validate(document)
+
+
 class _UniqueKeyLoader(yaml.SafeLoader):
     """Reject ambiguous mappings instead of silently retaining their last key."""
 
@@ -218,3 +338,9 @@ def load_config(path: Path) -> RunConfig:
     """Load one complete YAML configuration; no implicit merging or environment reads."""
     document = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
     return RunConfig.model_validate(document)
+
+
+def load_sweep(path: Path) -> SweepConfig:
+    """Load a sweep using the same safe, duplicate-rejecting YAML parser as runs."""
+    document = yaml.load(path.read_text(encoding="utf-8"), Loader=_UniqueKeyLoader)
+    return SweepConfig.model_validate(document)
