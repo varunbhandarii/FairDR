@@ -1,19 +1,40 @@
-"""Calibrate weekday-cluster event targets from zero-event reference runs."""
+"""Calibrate weekday-cluster event targets from zero-event reference runs.
+
+The calendar is two clusters of consecutive weekdays, placed by date from the window start;
+every event must end before the run configuration's horizon. Example for the full window:
+
+    uv run python scripts/calibrate_events.py --references data/results
+        --config configs/scenarios/venus_full_all15.yaml
+        --output data/interim/events_venus_full.csv
+
+For the two-day sample, pass --window-start 2020-09-21 --cluster-starts 2020-09-21
+2020-09-22 --first-day 2020-09-21 --frequency 2 with its own configuration.
+"""
 
 import argparse
 import csv
 import hashlib
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
+import yaml
+
+from fairdr.config import load_config
 from fairdr.workload.events import (
+    DEPTH_PERCENT,
+    DURATION_HOURS,
+    FREQUENCIES,
+    NOTICE_MINUTES,
+    CalendarSpec,
+    CalibratedEvent,
     calibrate_targets,
-    weekday_cluster_calendar,
+    cluster_calendar,
     write_calibrated_events_csv,
 )
 
-DAY_MS = 86_400_000
+ROOT = Path(__file__).resolve().parents[1]
 
 
 def load_reference(
@@ -99,17 +120,47 @@ def load_reference(
     return transitions, initial_power_w, manifest["identity"]["run_id"]
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--references",
-        type=Path,
-        default=Path("data/results"),
+def calibrate(
+    config_path: Path,
+    references: Path,
+    spec: CalendarSpec,
+    window_start: date,
+    seeds: int,
+    depth_percent: int,
+    *,
+    root: Path = ROOT,
+) -> tuple[CalibratedEvent, ...]:
+    """Targets for seeds 0 to ``seeds - 1`` from references made with ``config_path``."""
+    if seeds <= 0:
+        raise ValueError("seeds must be positive")
+    config = load_config(config_path)
+    expected_configuration = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    workload = root / config.workload_path
+    if not workload.is_file():
+        raise ValueError(f"Workload file does not exist: {workload}")
+    inputs_sha256 = hashlib.sha256(workload.read_bytes()).hexdigest()
+    calendar = cluster_calendar(spec, window_start, config.horizon_ms)
+
+    def reference_runner(seed: int):
+        return load_reference(
+            seed, references, config.horizon_ms, expected_configuration, inputs_sha256
+        )
+
+    calibrated = calibrate_targets(
+        calendar=calendar,
+        seeds=range(seeds),
+        reference_runner=reference_runner,
+        depth_permille=depth_percent * 10,
     )
-    parser.add_argument(
-        "--output",
-        type=Path,
-        default=Path("data/interim/events_calibrated.csv"),
+    if len(calibrated) != seeds * len(calendar):
+        raise ValueError(f"Expected {seeds * len(calendar)} calibrated events")
+    return calibrated
+
+
+def main(argv: list[str] | None = None) -> None:
+    anchor = CalendarSpec()
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     parser.add_argument(
         "--config",
@@ -117,80 +168,57 @@ def main() -> None:
         required=True,
         help="Run configuration the zero-event references were made with",
     )
-    parser.add_argument("--seeds", type=int, default=30)
-    parser.add_argument("--days", type=int, default=26)
-    parser.add_argument("--first-weekday", type=int, default=1)
-    parser.add_argument("--frequency", type=int, choices=(2, 4, 6, 10), default=6)
-    parser.add_argument("--depth-percent", type=int, choices=(5, 10, 15, 25, 40), default=25)
-    parser.add_argument("--duration-hours", type=int, choices=(1, 2, 4, 6, 10), default=4)
-    parser.add_argument("--notice-minutes", type=int, choices=(0, 10, 30, 120), default=30)
-    parser.add_argument("--start-hour", type=int, default=15)
-    args = parser.parse_args()
-    import yaml
-
-    expected_configuration = yaml.safe_load(args.config.read_text(encoding="utf-8"))
-
-    if not isinstance(expected_configuration, dict):
-        parser.error("--config must contain a YAML configuration mapping")
-
-    if not expected_configuration.get("workload_path"):
-        parser.error("--config must specify workload_path")
-
-    repo_root = Path(__file__).resolve().parents[1]
-    workload_path = Path(expected_configuration["workload_path"])
-
-    if not workload_path.is_absolute():
-        workload_path = repo_root / workload_path
-
-    if not workload_path.is_file():
-        parser.error(f"Workload file does not exist: {workload_path}")
-
-    expected_inputs_sha256 = hashlib.sha256(workload_path.read_bytes()).hexdigest()
-
-    if int(expected_configuration.get("horizon_ms", -1)) != args.days * DAY_MS:
-        parser.error("--config horizon_ms must match --days")
-
-    if args.seeds <= 0:
-        parser.error("--seeds must be positive")
-
-    calendar = weekday_cluster_calendar(
-        first_weekday=args.first_weekday,
-        days_in_window=args.days,
+    parser.add_argument("--references", type=Path, default=Path("data/results"))
+    parser.add_argument("--output", type=Path, default=Path("data/interim/events_calibrated.csv"))
+    parser.add_argument("--seeds", type=int, default=30, help="Seeds 0 to SEEDS - 1")
+    parser.add_argument(
+        "--window-start",
+        type=date.fromisoformat,
+        default=date(2020, 9, 1),
+        help="Date of the workload window's time zero, trace-local midnight",
+    )
+    parser.add_argument("--frequency", type=int, choices=FREQUENCIES, default=anchor.frequency)
+    parser.add_argument("--depth-percent", type=int, choices=DEPTH_PERCENT, default=25)
+    parser.add_argument(
+        "--duration-hours", type=int, choices=DURATION_HOURS, default=anchor.duration_hours
+    )
+    parser.add_argument(
+        "--notice-minutes", type=int, choices=NOTICE_MINUTES, default=anchor.notice_minutes
+    )
+    parser.add_argument("--start-hour", type=int, default=anchor.start_hour)
+    parser.add_argument(
+        "--cluster-starts",
+        type=date.fromisoformat,
+        nargs=2,
+        default=list(anchor.cluster_starts),
+        metavar="DATE",
+    )
+    parser.add_argument("--first-day", type=date.fromisoformat, default=anchor.first_day)
+    parser.add_argument("--end-before", type=date.fromisoformat, default=anchor.end_before)
+    args = parser.parse_args(argv)
+    spec = CalendarSpec(
         frequency=args.frequency,
-        start_hour=args.start_hour,
         duration_hours=args.duration_hours,
         notice_minutes=args.notice_minutes,
+        start_hour=args.start_hour,
+        cluster_starts=(args.cluster_starts[0], args.cluster_starts[1]),
+        first_day=args.first_day,
+        end_before=args.end_before,
     )
-
-    expected_horizon_ms = args.days * DAY_MS
-
-    def reference_runner(seed: int):
-        return load_reference(
-            seed,
+    try:
+        calibrated = calibrate(
+            args.config,
             args.references,
-            expected_horizon_ms,
-            expected_configuration,
-            expected_inputs_sha256,
+            spec,
+            args.window_start,
+            args.seeds,
+            args.depth_percent,
         )
-
-    calibrated = calibrate_targets(
-        calendar=calendar,
-        seeds=range(args.seeds),
-        reference_runner=reference_runner,
-        depth_permille=args.depth_percent * 10,
-    )
-
-    expected_count = args.seeds * len(calendar)
-    if len(calibrated) != expected_count:
-        raise ValueError(f"Expected {expected_count} calibrated events, got {len(calibrated)}")
-
+    except (ValueError, OSError) as error:
+        parser.exit(2, f"Calibration unavailable: {error}\n")
     write_calibrated_events_csv(calibrated, args.output)
-
-    print(f"Generated {len(calibrated)} calibrated events")
-    print(f"Seeds: {args.seeds}")
-    print(f"Events per seed: {len(calendar)}")
-    print(f"Curtailment depth: {args.depth_percent}%")
-    print(f"Output: {args.output}")
+    print(f"Generated {len(calibrated)} calibrated events for {args.seeds} seeds")
+    print(f"Depth {args.depth_percent}%, output {args.output}")
 
 
 if __name__ == "__main__":

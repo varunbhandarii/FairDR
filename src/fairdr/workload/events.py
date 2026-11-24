@@ -3,6 +3,7 @@
 import csv
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import date, timedelta
 from itertools import product
 from pathlib import Path
 from typing import Protocol
@@ -72,8 +73,10 @@ NOTICE_MINUTES = (0, 10, 30, 120)
 FREQUENCIES = (2, 4, 6, 10)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CalendarSweep:
+    """One cell of the calendar grid; depth sets the target, the rest set the times."""
+
     depth_percent: int
     duration_hours: int
     notice_minutes: int
@@ -81,69 +84,89 @@ class CalendarSweep:
 
 
 def sweep_grid() -> tuple[CalendarSweep, ...]:
+    """Every depth, duration, notice and frequency combination (400 cells)."""
     return tuple(
         CalendarSweep(*values)
         for values in product(DEPTH_PERCENT, DURATION_HOURS, NOTICE_MINUTES, FREQUENCIES)
     )
 
 
-def weekday_cluster_calendar(
-    *,
-    first_weekday: int,
-    days_in_window: int,
-    frequency: int = 6,
-    start_hour: int = 15,
-    duration_hours: int = 4,
-    notice_minutes: int = 30,
-) -> tuple[EventTime, ...]:
-    """Schedule clusters of consecutive weekdays; weekday 0 is Monday, 6 is Sunday.
+@dataclass(frozen=True, slots=True)
+class CalendarSpec:
+    """Two clusters of consecutive weekdays holding half of the events each.
 
-    For six events, uses two clusters of three consecutive weekdays. The
-    second cluster begins at least one week after the first when possible.
+    Defaults are the full-window anchor: six events on 8 to 10 and 15 to 17 September 2020,
+    15:00 to 19:00 trace-local with 30 minutes' notice. Event days must fall in
+    ``[first_day, end_before)``; before 8 September the recorded concurrency differs.
     """
-    if first_weekday not in range(7) or days_in_window <= 0 or frequency <= 0:
-        raise ValueError("Invalid weekday, window or frequency")
-    if not 0 <= start_hour < 24 or duration_hours <= 0 or notice_minutes < 0:
+
+    frequency: int = 6
+    duration_hours: int = 4
+    notice_minutes: int = 30
+    start_hour: int = 15
+    cluster_starts: tuple[date, date] = (date(2020, 9, 8), date(2020, 9, 15))
+    first_day: date = date(2020, 9, 8)
+    end_before: date = date(2020, 9, 23)
+
+
+def event_days(spec: CalendarSpec) -> tuple[date, ...]:
+    """Each cluster takes ``frequency / 2`` weekdays in a row from its start, skipping weekends.
+
+    Frequencies nest: every event day of frequency k is also an event day of any larger one.
+    """
+    if (
+        type(spec.frequency) is not int
+        or spec.frequency <= 0
+        or spec.frequency % 2
+        or len(spec.cluster_starts) != 2
+    ):
+        raise ValueError("Use a positive even frequency split over two clusters")
+    days: list[date] = []
+    for start in spec.cluster_starts:
+        if start.weekday() >= 5:
+            raise ValueError(f"Cluster start {start} is not a weekday")
+        cluster: list[date] = []
+        day = start
+        while len(cluster) < spec.frequency // 2:
+            if day.weekday() < 5:
+                cluster.append(day)
+            day += timedelta(days=1)
+        days.extend(cluster)
+    if len(set(days)) != len(days):
+        raise ValueError("Calendar clusters overlap")
+    if any(not spec.first_day <= day < spec.end_before for day in days):
+        raise ValueError(f"Event days must fall from {spec.first_day} to before {spec.end_before}")
+    return tuple(sorted(days))
+
+
+def cluster_calendar(
+    spec: CalendarSpec, window_start: date, horizon_ms: int
+) -> tuple[EventTime, ...]:
+    """Event times in integer milliseconds from the window start, trace-local midnight.
+
+    Weekdays come from the dates themselves. Every event must end before ``horizon_ms``,
+    the run horizon, and notice-to-end intervals must not overlap.
+    """
+    for name in ("duration_hours", "notice_minutes", "start_hour"):
+        if type(getattr(spec, name)) is not int:
+            raise ValueError(f"{name} must be an integer")
+    if not 0 <= spec.start_hour < 24 or spec.duration_hours <= 0 or spec.notice_minutes < 0:
         raise ValueError("Invalid event timing")
-    if frequency == 6:
-        cluster_sizes = (3, 3)
-    elif frequency == 10:
-        cluster_sizes = (5, 5)
-    else:
-        cluster_sizes = (frequency,)
-    weekdays = [d for d in range(days_in_window) if (first_weekday + d) % 7 < 5]
-    if len(weekdays) < frequency:
-        raise ValueError("Not enough weekdays")
-
-    def runs(length: int, minimum_day: int) -> list[tuple[int, ...]]:
-        return [
-            tuple(range(day, day + length))
-            for day in weekdays
-            if day >= minimum_day and all((day + i) in weekdays for i in range(length))
-        ]
-
-    first_options = runs(cluster_sizes[0], 0)
-    if not first_options:
-        raise ValueError("No valid first cluster")
-    selected = list(first_options[0])
-    if len(cluster_sizes) == 2:
-        second_options = runs(cluster_sizes[1], selected[-1] + 7)
-        if not second_options:
-            raise ValueError("No valid second cluster")
-        selected.extend(second_options[0])
-    elif frequency != len(selected):
-        raise ValueError("Frequency requires more than one cluster")
-    result = []
-    for index, day in enumerate(selected, 1):
-        start = day * DAY_MS + start_hour * HOUR_MS
-        notice = start - notice_minutes * MINUTE_MS
-        end = start + duration_hours * HOUR_MS
-        if notice < 0 or end >= days_in_window * DAY_MS:
-            raise ValueError("Event outside horizon")
-        if result and notice < result[-1].end_ms:
-            raise ValueError("Notice-to-end intervals overlap")
-        result.append(EventTime(index, notice, start, end))
-    return tuple(result)
+    if type(horizon_ms) is not int or horizon_ms <= 0:
+        raise ValueError("horizon_ms must be a positive integer")
+    events: list[EventTime] = []
+    for event_id, day in enumerate(event_days(spec), start=1):
+        start_ms = (day - window_start).days * DAY_MS + spec.start_hour * HOUR_MS
+        notice_ms = start_ms - spec.notice_minutes * MINUTE_MS
+        end_ms = start_ms + spec.duration_hours * HOUR_MS
+        if notice_ms < 0:
+            raise ValueError(f"Event on {day} gives notice before the window starts")
+        if end_ms >= horizon_ms:
+            raise ValueError(f"Event on {day} does not end before the run horizon")
+        if events and notice_ms < events[-1].end_ms:
+            raise ValueError("Event notice-to-end intervals must not overlap")
+        events.append(EventTime(event_id, notice_ms, start_ms, end_ms))
+    return tuple(events)
 
 
 def target_from_reference(
