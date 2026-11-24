@@ -1,6 +1,6 @@
-"""Baseline curtailment policies. Each satisfies CurtailmentPolicy[State]; a baseline whose
-behavior is not implemented raises NotImplementedError. Greedy-rank baselines call
-fairdr.policies.common, never a copy of it."""
+"""Baseline curtailment policies. Each satisfies CurtailmentPolicy[State], and each state
+carries the run's tenant table so that charges are validated as FairDR validates them.
+Greedy-rank baselines call fairdr.policies.common, never a copy of it."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -20,7 +20,6 @@ from fairdr.policies.api import (
     Resume,
 )
 
-_NOT_IMPLEMENTED = "Baseline behavior is not implemented"
 _CHARGE_KINDS = ("pause", "defer", "signal_checkpoint", "restore", "rollback")
 _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
 
@@ -807,17 +806,69 @@ class RoundRobinBurden:
         return "round-robin-burden"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> RoundRobinState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return RoundRobinState(0, _tenant_table(tenants), None)
+
+    @staticmethod
+    def _select(
+        view: ClusterView, state: RoundRobinState, target_w: int, deadline_ms: int
+    ) -> tuple[tuple[int, ...], RoundRobinState]:
+        """Each turn the pointed tenant gives up its largest-relief candidate (then lowest
+        job_id) if it has one with positive relief; stop once compliant or after a full
+        round without a pick. FairDR's prune follows, and the pointer moves past the tenant
+        of the last survivor, so a tenant whose pick was pruned keeps its turn."""
+        names = [row.tenant for row in state.tenants]
+        count = len(names)
+        if not 0 <= state.pointer < count:
+            raise ValueError("Round-robin pointer is outside the tenant table")
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        pool = _candidates(view)
+        selected: list[int] = []
+        pointer, idle = state.pointer, 0
+        while (
+            idle < count
+            and common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w
+        ):
+            ranked = []
+            for job_id in pool:
+                if tenant_of[job_id] != names[pointer] or job_id in selected:
+                    continue
+                relief = common.marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms)
+                if relief > 0:
+                    ranked.append((-relief, job_id))
+            if ranked:
+                selected.append(min(ranked)[1])
+                idle = 0
+            else:
+                idle += 1
+            pointer = (pointer + 1) % count
+        survivors = common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        if survivors:
+            state = replace(state, pointer=(names.index(tenant_of[survivors[-1]]) + 1) % count)
+        return survivors, state
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: RoundRobinState
     ) -> tuple[list[Action], RoundRobinState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected, state = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
         self, view: ClusterView, state: RoundRobinState
     ) -> tuple[list[Action], RoundRobinState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        after = state
+
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            nonlocal after
+            selected, after = self._select(current, state, target_w, deadline_ms)
+            return selected
+
+        return _headroom_actions(view, select, _default_resume_order), after
 
     def on_charge(self, charge: DirectCharge, state: RoundRobinState) -> RoundRobinState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )

@@ -18,6 +18,7 @@ from fairdr.policies.baselines import (
     FixedPriority,
     HyPPCumulativeWatts,
     PerEventProportional,
+    RoundRobinBurden,
     TenantTier,
     ThroughputGreedy,
 )
@@ -211,6 +212,23 @@ def test_toy2_astraea_style_alternates_a_b_a() -> None:
     assert records(sim).violations == ()
 
 
+def test_toy1_round_robin_follows_the_throughput_timeline() -> None:
+    sim = _run(toy1(), RoundRobinBurden())
+    assert _finishes(sim) == {1: 120, 2: 60, 3: 243, 4: 273}
+    assert _trajectory(sim) == _trajectory(_run(toy1(), ThroughputGreedy(CONFIG)))
+
+
+def test_toy2_round_robin_alternates_a_b_a() -> None:
+    sim = _run(toy2(), RoundRobinBurden())
+    assert _finishes(sim) == {1: 720, 2: 1_060}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 60, 120),
+        (1, "pause", 3, 300, 360),
+        (2, "pause", 2, 180, 240),
+    ]
+    assert records(sim).violations == ()
+
+
 def test_infeasible_cap_pauses_every_running_job_and_logs_one_violation() -> None:
     for policy in (
         ThroughputGreedy(CONFIG),
@@ -218,6 +236,7 @@ def test_infeasible_cap_pauses_every_running_job_and_logs_one_violation() -> Non
         PerEventProportional(CONFIG),
         HyPPCumulativeWatts(CONFIG),
         AstraeaStyle(),
+        RoundRobinBurden(),
     ):
         sim = create_sim(toy1(target_w=0), policy)
         run_until(sim, 51 * MINUTE)
