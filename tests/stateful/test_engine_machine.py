@@ -21,7 +21,12 @@ from fairdr.config import FairDRConfig
 from fairdr.core.engine import (
     EngineInputs,
     Sim,
+    _cause,
+    _fits_power,
+    _gpu_w,
     _power,
+    _projected_reserved,
+    _view,
     create_sim,
     digest,
     fork,
@@ -33,9 +38,10 @@ from fairdr.core.engine import (
 )
 from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
-from fairdr.model.records import DirectCharge, NodeSpec, PowerModelSpec
+from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
 from fairdr.policies import baselines
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
+from fairdr.policies.common import projected_reserved_w
 from fairdr.policies.fairdr import FairDR
 from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
 
@@ -257,6 +263,23 @@ class EngineMachine(RuleBasedStateMachine):
         target = self.sim._events[self.sim._active].target_w
         # The audit has run for every processed instant; an excess must be on an open interval.
         assert _power(self.sim) <= target or self.sim._violation is not None
+
+    @invariant()
+    def incremental_admission_guard_matches_the_shared_preview(self) -> None:
+        if self.sim is None or (event_id := _cause(self.sim)) is None:
+            return
+        deadline = (
+            self.sim.now_ms if self.sim._active is not None else self.sim._events[event_id].start_ms
+        )
+        shared = projected_reserved_w(_view(self.sim), (), deadline_ms=deadline)
+        assert _projected_reserved(self.sim, deadline) == shared
+        target = self.sim._events[event_id].target_w
+        for index, job in enumerate(self.sim._jobs):
+            if observe_jobs(self.sim)[index].state not in (JobState.QUEUED, JobState.DEFERRED):
+                continue
+            per_gpu = max(_gpu_w(self.sim, index), self.sim.inputs.power.allocated_idle_w)
+            expected = shared + job.gpus * (per_gpu - self.sim.inputs.power.bare_idle_w) <= target
+            assert _fits_power(self.sim, index) is expected
 
     @invariant()
     def the_twin_follows_the_same_trajectory(self) -> None:
