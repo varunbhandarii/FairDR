@@ -1,6 +1,5 @@
 """Frozen, portable run configuration with strict physical units."""
 
-from collections.abc import Iterator
 from decimal import Decimal
 from itertools import product
 from pathlib import Path, PurePosixPath
@@ -13,6 +12,7 @@ from pydantic import (
     Field,
     StrictBool,
     StrictInt,
+    ValidationError,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -123,11 +123,12 @@ class FairDRConfig(FrozenModel):
             return Decimal(repr(value))
         return value
 
-    @field_validator("eta", "lambda_per_gpu_ms", mode="after")
+    @field_validator("eta", "lambda_per_gpu_ms", "residual_threshold", mode="after")
     @classmethod
-    def unsigned_zero(cls, value: Decimal) -> Decimal:
-        # Signed zeros behave identically, so they must hash identically in the run identity.
-        return Decimal(0) if value.is_zero() else value
+    def canonical_decimal(cls, value: Decimal) -> Decimal:
+        # Equal values behave identically, so they must hash identically in the run identity:
+        # signed zeros and spellings such as 1.0 or 0.250 map to one canonical value.
+        return Decimal(0) if value.is_zero() else Decimal(format(value.normalize(), "f"))
 
     @model_validator(mode="after")
     def validate_window(self) -> Self:
@@ -262,7 +263,11 @@ def _sweep_field(document: dict[str, Any], path: str) -> tuple[dict[str, Any], s
 
 
 class SweepConfig(FrozenModel):
-    """A validated base, explicit seeds and immutable axes; YAML grid accepts a mapping."""
+    """A validated base, explicit seeds and immutable axes; YAML grid accepts a mapping.
+
+    Loading validates every combination of axis values, so a sweep that loads expands into
+    valid runs only. Run seeds come from ``seeds``; the base keeps ``root_seed`` 0.
+    """
 
     base: RunConfig
     seeds: Annotated[tuple[NonnegativeInt, ...], Field(min_length=1)]
@@ -273,6 +278,8 @@ class SweepConfig(FrozenModel):
     def validate_base(cls, base: RunConfig) -> RunConfig:
         if base.sweep_sha256 is not None:
             raise ValueError("A sweep base cannot be an already expanded run")
+        if base.root_seed != 0:
+            raise ValueError("List run seeds under seeds; a sweep base keeps root_seed 0")
         return base
 
     @field_validator("seeds")
@@ -314,19 +321,41 @@ class SweepConfig(FrozenModel):
             validated.append(SweepAxis(path=axis.path, values=tuple(values)))
         return tuple(validated)
 
-    def expand(self) -> Iterator[RunConfig]:
-        """Expand the Cartesian product without a mutable grid or shared RNG state."""
+    @model_validator(mode="after")
+    def validate_combinations(self) -> Self:
+        # Seeds only set root_seed, so one seed checks every combination of axis values.
+        for combination in product(*(axis.values for axis in self.grid)):
+            try:
+                RunConfig.model_validate(self._document(self.seeds[0], combination, None))
+            except ValidationError as error:
+                setting = ", ".join(
+                    f"{axis.path}={value}"
+                    for axis, value in zip(self.grid, combination, strict=True)
+                )
+                reason = error.errors()[0]["msg"]
+                raise ValueError(f"Invalid sweep combination {setting}: {reason}") from error
+        return self
+
+    def _document(
+        self, seed: int, combination: tuple[SweepValue, ...], origin: str | None
+    ) -> dict[str, Any]:
+        document = self.base.model_dump()
+        document.update(root_seed=seed, sweep_sha256=origin)
+        for axis, value in zip(self.grid, combination, strict=True):
+            parent, field = _sweep_field(document, axis.path)
+            parent[field] = value
+        return document
+
+    def expand(self) -> tuple[RunConfig, ...]:
+        """Every run of the sweep, validated, by seed and then by axis values in path order."""
         from fairdr.experiments.identity import sweep_digest
 
         origin = sweep_digest(self)
-        for seed in self.seeds:
-            for combination in product(*(axis.values for axis in self.grid)):
-                document = self.base.model_dump()
-                document.update(root_seed=seed, sweep_sha256=origin)
-                for axis, value in zip(self.grid, combination, strict=True):
-                    parent, field = _sweep_field(document, axis.path)
-                    parent[field] = value
-                yield RunConfig.model_validate(document)
+        return tuple(
+            RunConfig.model_validate(self._document(seed, combination, origin))
+            for seed in self.seeds
+            for combination in product(*(axis.values for axis in self.grid))
+        )
 
 
 class _UniqueKeyLoader(yaml.SafeLoader):
