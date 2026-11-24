@@ -2,7 +2,7 @@
 carries the run's tenant table so that charges are validated as FairDR validates them.
 Greedy-rank baselines call fairdr.policies.common, never a copy of it."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -13,11 +13,9 @@ from fairdr.model.records import DirectCharge, JobState
 from fairdr.policies import common
 from fairdr.policies.api import (
     Action,
-    CancelPause,
     ClusterView,
     CompletionObservation,
     Pause,
-    Resume,
 )
 
 _CHARGE_KINDS = ("pause", "defer", "signal_checkpoint", "restore", "rollback")
@@ -168,60 +166,6 @@ def _unit_weights(view: ClusterView) -> dict[str, Decimal]:
     return {tenant.tenant: Decimal(1) for tenant in view.tenants}
 
 
-def _fairdr_reprune(
-    view: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
-) -> tuple[int, ...]:
-    return common.prune(view, plans, target_w=target_w, deadline_ms=deadline_ms)
-
-
-def _headroom_actions(
-    view: ClusterView,
-    select: Callable[[ClusterView, int, int], tuple[int, ...]],
-    resume_order: Callable[[ClusterView], tuple[int, ...]],
-    reprune: Callable[[ClusterView, tuple[int, ...], int, int], tuple[int, ...]] = (
-        _fairdr_reprune
-    ),
-) -> list[Action]:
-    """The shared headroom skeleton for a baseline with its own
-    victim order and resume order. It follows common.headroom_actions step for step:
-    during notice, re-prune this event's withdrawable plans (with FairDR's prune unless the
-    baseline has its own) and cancel the dropped ones; if the projection still exceeds the
-    target, return only those cancellations and Pause actions for new victims; otherwise
-    also request every eligible resume. Outside an event it only requests resumes.
-    """
-    event = view.active_event
-    if event is None or view.now_ms >= event.end_ms:
-        return [Resume(job_id) for job_id in resume_order(view)]
-    actions: list[Action] = []
-    deadline = max(view.now_ms, event.start_ms)
-    if view.now_ms < event.start_ms:
-        cancellable = tuple(
-            plan.job_id
-            for plan in view.pause_plans
-            if plan.cause_event_id == event.event_id
-            and view.now_ms
-            < (
-                plan.checkpoint_begin_ms
-                if plan.checkpoint_begin_ms is not None
-                else plan.deadline_ms
-            )
-        )
-        base = replace(
-            view,
-            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
-        )
-        kept = reprune(base, cancellable, event.target_w, deadline)
-        cancelled = set(cancellable).difference(kept)
-        actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
-        view = replace(
-            view,
-            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancelled),
-        )
-    if common.projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
-        return [*actions, *(Pause(job_id) for job_id in select(view, event.target_w, deadline))]
-    return [*actions, *(Resume(job_id) for job_id in resume_order(view))]
-
-
 def _candidates(view: ClusterView) -> tuple[int, ...]:
     """Allocated jobs without a pending pause plan, in view order."""
     planned = {plan.job_id for plan in view.pause_plans}
@@ -309,7 +253,7 @@ class ThroughputGreedy:
         self, view: ClusterView, state: GreedyState
     ) -> tuple[list[Action], GreedyState]:
         state = _observe(view, state, self.config)
-        return common.headroom_actions(
+        return common.greedy_headroom_actions(
             view,
             weights=_unit_weights(view),
             config=self.config,
@@ -467,7 +411,9 @@ class PerEventProportional:
             )
             return _default_resume_order(current, held)
 
-        return _headroom_actions(view, select, resume_order, reprune), state
+        return common.headroom_actions(
+            view, select=select, resume=resume_order, reprune=reprune
+        ), state
 
     def on_charge(self, charge: DirectCharge, state: ProportionalState) -> ProportionalState:
         return replace(
@@ -587,8 +533,8 @@ class HyPPCumulativeWatts:
             selected, after = self._select(current, state, target_w, deadline_ms)
             return selected
 
-        actions = _headroom_actions(
-            view, select, lambda current: self._resume_order(current, state)
+        actions = common.headroom_actions(
+            view, select=select, resume=lambda current: self._resume_order(current, state)
         )
         return actions, after
 
@@ -696,12 +642,12 @@ class AstraeaStyle:
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        return _headroom_actions(
+        return common.headroom_actions(
             view,
-            lambda current, target_w, deadline_ms: self._select(
+            select=lambda current, target_w, deadline_ms: self._select(
                 current, state, target_w, deadline_ms
             ),
-            lambda current: self._resume_order(current, state),
+            resume=lambda current: self._resume_order(current, state),
         ), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
@@ -797,7 +743,7 @@ class FixedPriority:
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        return _headroom_actions(view, self._select, self._resume_order), state
+        return common.headroom_actions(view, select=self._select, resume=self._resume_order), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
         return replace(
@@ -874,7 +820,7 @@ class RoundRobinBurden:
             selected, after = self._select(current, state, target_w, deadline_ms)
             return selected
 
-        return _headroom_actions(view, select, _default_resume_order), after
+        return common.headroom_actions(view, select=select, resume=_default_resume_order), after
 
     def on_charge(self, charge: DirectCharge, state: RoundRobinState) -> RoundRobinState:
         return replace(

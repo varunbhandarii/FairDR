@@ -4,7 +4,7 @@ Throughput-greedy must return exactly FairDR's actions at eta = 0, so the previe
 rank, prune, resume order and fallback window exist once, here, and are never copied.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from decimal import ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
@@ -763,17 +763,42 @@ def signal_actions(
     ]
 
 
+type VictimSelection = Callable[[ClusterView, int, int], Sequence[int]]
+"""``(view, target_w, deadline_ms)`` to the new victims, in selection order, after pruning."""
+
+type ResumeOrder = Callable[[ClusterView], Sequence[int]]
+"""``view`` to the eligible PAUSED jobs in the order their Resume actions are returned."""
+
+type PlanReprune = Callable[[ClusterView, tuple[int, ...], int, int], Sequence[int]]
+"""``(view without the withdrawable plans, those plans in selection order, target_w,
+deadline_ms)`` to the plans to keep."""
+
+
+def reprune_plans(
+    view: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
+) -> tuple[int, ...]:
+    """FairDR's prune over the withdrawable plans, the default re-prune."""
+    return prune(view, plans, target_w=target_w, deadline_ms=deadline_ms)
+
+
 def headroom_actions(
     view: ClusterView,
     *,
-    weights: Mapping[str, Decimal],
-    config: FairDRConfig,
-    fallback: bool,
+    select: VictimSelection,
+    resume: ResumeOrder,
+    reprune: PlanReprune = reprune_plans,
 ) -> list[Action]:
-    """Re-prune cancellable notice plans, shed deficits, otherwise request resumes."""
+    """The one headroom skeleton, for FairDR and every baseline.
+
+    Outside an event, or once it has ended, request every resume in ``resume`` order.
+    During notice, re-prune this event's withdrawable plans with ``reprune`` and cancel the
+    dropped ones. If the projection still exceeds the target, return only those
+    cancellations and Pause actions for the victims ``select`` returns; otherwise also
+    request every eligible resume.
+    """
     event = view.active_event
     if event is None or view.now_ms >= event.end_ms:
-        return [Resume(job_id) for job_id in resume_order(view, weights=weights)]
+        return [Resume(job_id) for job_id in resume(view)]
     actions: list[Action] = []
     deadline = max(view.now_ms, event.start_ms)
     if view.now_ms < event.start_ms:
@@ -792,7 +817,7 @@ def headroom_actions(
             view,
             pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
         )
-        kept = prune(base, cancellable, target_w=event.target_w, deadline_ms=deadline)
+        kept = reprune(base, cancellable, event.target_w, deadline)
         cancelled = set(cancellable).difference(kept)
         actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
         view = replace(
@@ -800,13 +825,30 @@ def headroom_actions(
             pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancelled),
         )
     if projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
-        selected = _greedy_victims(
-            view,
-            target_w=event.target_w,
-            deadline_ms=deadline,
+        return [*actions, *(Pause(job_id) for job_id in select(view, event.target_w, deadline))]
+    return [*actions, *(Resume(job_id) for job_id in resume(view))]
+
+
+def greedy_headroom_actions(
+    view: ClusterView,
+    *,
+    weights: Mapping[str, Decimal],
+    config: FairDRConfig,
+    fallback: bool,
+) -> list[Action]:
+    """FairDR's headroom callback (throughput-greedy's at unit weights): greedy extra
+    victims, FairDR's prune and re-prune, and the shared resume order."""
+
+    def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+        return _greedy_victims(
+            current,
+            target_w=target_w,
+            deadline_ms=deadline_ms,
             weights=weights,
             config=config,
             fallback=fallback,
         )
-        return [*actions, *(Pause(job_id) for job_id in selected)]
-    return [*actions, *(Resume(job_id) for job_id in resume_order(view, weights=weights))]
+
+    return headroom_actions(
+        view, select=select, resume=lambda current: resume_order(current, weights=weights)
+    )
