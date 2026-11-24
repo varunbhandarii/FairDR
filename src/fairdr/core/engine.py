@@ -849,9 +849,9 @@ def _restore_end(sim: Sim, job_id: int) -> None:
     _request_dispatch(sim)
 
 
-def _hold_event(sim: Sim, job_id: int, phase: int) -> None:
+def _hold_event(sim: Sim, job_id: int, boundary: int) -> None:
     index = sim._job_index[job_id]
-    if phase == 0:
+    if boundary == 0:
         _start_hold(sim, index)
     else:
         _end_hold(sim, index)
@@ -2175,7 +2175,7 @@ def _encode(value: object) -> bytes:
 
 def digest(sim: Sim) -> bytes:
     """Return a 32-byte BLAKE2b digest of complete canonical continuation state."""
-    phase3_reasons = {
+    extended_reasons = {
         TransitionReason.PERIODIC_CHECKPOINT_STARTED,
         TransitionReason.NODE_DRAINED,
         TransitionReason.WAKE_STARTED,
@@ -2189,7 +2189,7 @@ def digest(sim: Sim) -> bytes:
         or any(job.ckpt_interval_ms is not None for job in sim._jobs)
         or bool(sim._wake_jobs)
         or bool(np.any(sim._hold_until >= 0))
-        or any(record.reason in phase3_reasons for record in sim._transitions)
+        or any(record.reason in extended_reasons for record in sim._transitions)
     )
     legacy_array_names = {
         "_state",

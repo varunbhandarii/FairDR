@@ -1,4 +1,4 @@
-"""Phase 3 engine coverage for checkpoints, draining, wake and diagnostic holds."""
+"""Engine coverage for periodic checkpoints, draining, wake and diagnostic holds."""
 
 from dataclasses import dataclass, replace
 
@@ -34,7 +34,7 @@ from fairdr.policies.api import Action, CancelPause, ClusterView, Defer, Pause, 
 class Passive:
     @property
     def name(self) -> str:
-        return "phase3-passive"
+        return "passive"
 
     def init_state(self, tenants: object) -> tuple[()]:
         return ()
@@ -57,7 +57,7 @@ class PauseJob(Passive):
 
     @property
     def name(self) -> str:
-        return "phase3-pause"
+        return "pause-at-notice"
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: tuple[()]
@@ -77,7 +77,7 @@ class ScheduledActions:
 
     @property
     def name(self) -> str:
-        return "phase3-scheduled-actions"
+        return "scheduled-actions"
 
     def init_state(self, tenants: object) -> frozenset[str]:
         return frozenset()
