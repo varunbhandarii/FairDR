@@ -14,7 +14,7 @@ and each hold ends by the window end. With ``m`` distinct placebos and
 - the pair is testable only with at least ``K`` placebos, and its indirect harm is gated
   in only if it is testable and ``|I| > F``, which is then a one-sided ``1/(K+1)`` level.
 
-Direct harm is never gated: ``A*(j,e) = Ddir(j,e) + G(u,e) * I(j,e)``.
+Direct harm and the residual are never gated: ``A*(j,e) = Ddir + R + G(u,e) * I``.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -77,6 +77,8 @@ def _attributions(
             raise ValueError(f"Attribution row names an unknown job {record.job_id}")
         if record.indirect_ms != record.attributed_ms - record.direct_ms:
             raise ValueError(f"Attribution row for job {record.job_id} does not add up")
+        if record.residual_ms < 0:
+            raise ValueError(f"Attribution row for job {record.job_id} has a negative residual")
         key = (record.event_id, record.job_id)
         if key in rows:
             raise ValueError(f"Repeated attribution row for event {key[0]}, job {key[1]}")
@@ -180,7 +182,7 @@ def gated_delay_ms(
     attributions: Iterable[AttributionRecord],
     tests: Iterable[TenantTest],
 ) -> dict[int, int]:
-    """Per job, ``sum over e of A*(j,e) = Ddir(j,e) + G(u,e) * I(j,e)``; 0 without rows."""
+    """Per job, ``sum over e of A*(j,e) = Ddir + R + G(u,e) * I``; 0 without rows."""
     specs = _jobs(jobs)
     gates = {(test.event_id, test.tenant): test.gated_in for test in tests}
     totals = dict.fromkeys(sorted(specs), 0)
@@ -188,7 +190,9 @@ def gated_delay_ms(
         gate = gates.get((event_id, record.tenant))
         if gate is None:
             raise ValueError(f"No placebo test for event {event_id}, tenant {record.tenant}")
-        totals[job_id] += record.direct_ms + (record.indirect_ms if gate else 0)
+        totals[job_id] += (
+            record.direct_ms + record.residual_ms + (record.indirect_ms if gate else 0)
+        )
     return totals
 
 

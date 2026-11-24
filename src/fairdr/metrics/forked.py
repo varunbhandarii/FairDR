@@ -2,7 +2,8 @@
 
 ``ForkedMetricsCalculator`` implements ``MetricsCalculator``: it tests each tenant's
 indirect harm at each event against its placebos, gates it, and computes M1 to M6 and
-the secondary measures with ``AS_j = sum over e of A*(j,e) / max(R_j, tau)``.
+the secondary measures with ``AS_j = sum over e of A*(j,e) / max(R_j, tau)``, where
+``A*(j,e) = Ddir + R + G * I`` includes the never-gated residual.
 """
 
 from collections.abc import Sequence

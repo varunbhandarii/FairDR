@@ -41,7 +41,7 @@ TENANT = {1: "A", 2: "A", 3: "B", 4: "B"}
 
 # Toy 1 attribution at T = 830 (minutes): A, Ddir, I per job.
 ROWS = tuple(
-    AttributionRecord(1, job_id, TENANT[job_id], T1, a * M, d * M, (a - d) * M)
+    AttributionRecord(1, job_id, TENANT[job_id], T1, a * M, d * M, (a - d) * M, 0)
     for job_id, a, d in ((1, 0, 0), (2, 0, 0), (3, 63, 63), (4, 63, 60))
 )
 OFFSETS = tuple(range(0, 91, 5))
