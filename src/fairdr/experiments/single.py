@@ -16,6 +16,7 @@ from fairdr.experiments.identity import RunIdentity, make_run_identity
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobObservation, SimRecords
+from fairdr.workload.attributes import scenario_predicted_service_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,8 +52,8 @@ def _provenance(config: RunConfig) -> tuple[str, bytes, bytes]:
     return commit, (root / "uv.lock").read_bytes(), (root / config.workload_path).read_bytes()
 
 
-def _validate_slice(raw: bytes, jobs: Sequence[JobSpec]) -> None:
-    """Check that the supplied materialized jobs replay exactly the hashed source rows."""
+def _slice_rows(raw: bytes) -> dict[int, dict[str, str]]:
+    """The hashed slice's rows by job ID, after checking its exact column set."""
     reader = csv.DictReader(io.StringIO(raw.decode("utf-8"), newline=""))
     required = {
         "job_id",
@@ -71,11 +72,24 @@ def _validate_slice(raw: bytes, jobs: Sequence[JobSpec]) -> None:
         or len(reader.fieldnames) != len(required)
     ):
         raise ValueError("Workload must be the agreed seed-free slice CSV")
-    rows: dict[int, tuple[str, str, int, int, int, int]] = {}
+    rows: dict[int, dict[str, str]] = {}
     for row in reader:
         try:
             identifier = int(row["job_id"])
-            value = (
+        except (TypeError, ValueError) as error:
+            raise ValueError("Invalid workload slice row") from error
+        if identifier in rows:
+            raise ValueError("Duplicate job ID in workload slice")
+        rows[identifier] = row
+    return rows
+
+
+def _validate_slice(raw: bytes, jobs: Sequence[JobSpec]) -> None:
+    """Check that the supplied materialized jobs replay exactly the hashed source rows."""
+    rows: dict[int, tuple[str, str, int, int, int, int]] = {}
+    for identifier, row in _slice_rows(raw).items():
+        try:
+            rows[identifier] = (
                 row["tenant"],
                 row["user"],
                 int(row["submit_ms"]),
@@ -85,15 +99,28 @@ def _validate_slice(raw: bytes, jobs: Sequence[JobSpec]) -> None:
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("Invalid workload slice row") from error
-        if identifier in rows:
-            raise ValueError("Duplicate job ID in workload slice")
-        rows[identifier] = value
     supplied = {
         job.job_id: (job.tenant, job.user, job.submit_ms, job.service_ms, job.gpus, job.nodes)
         for job in jobs
     }
     if len(supplied) != len(jobs) or rows != supplied:
         raise ValueError("Materialized jobs do not match the hashed workload slice")
+
+
+def _validate_predictions(raw: bytes, jobs: Sequence[JobSpec], config: RunConfig) -> None:
+    """Check that every prediction is the one the configured workload scenario materializes.
+
+    Run after ``_validate_slice``, which binds the jobs to the slice's rows.
+    """
+    rows = _slice_rows(raw)
+    for job in jobs:
+        expected = scenario_predicted_service_ms(
+            job.job_id, job.service_ms, config.root_seed, config.workload, rows[job.job_id]["state"]
+        )
+        if job.predicted_service_ms != expected:
+            raise ValueError(
+                f"Job {job.job_id}'s prediction does not match the configured workload scenario"
+            )
 
 
 def run(
@@ -106,6 +133,7 @@ def run(
     effective = RunConfig.model_validate(raw)
     commit, lockfile, workload = _provenance(effective)
     _validate_slice(workload, inputs.jobs)
+    _validate_predictions(workload, inputs.jobs, effective)
     identity = make_run_identity(
         effective,
         git_commit=commit,

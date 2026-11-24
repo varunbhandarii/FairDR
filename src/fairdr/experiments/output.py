@@ -16,6 +16,7 @@ from fairdr.experiments.single import RunResult
 from fairdr.metrics.api import TenantMetrics
 from fairdr.model.records import CapViolation, DirectCharge, JobObservation, TransitionRecord
 from fairdr.rng import BIT_GENERATOR, ENCODING_VERSION
+from fairdr.workload.attributes import prediction_accuracy
 
 
 def _json(value: Any) -> Any:
@@ -49,6 +50,23 @@ def _csv(path: Path, record_type: Any, records: Sequence[Any]) -> None:
             writer.writerow(row)
 
 
+def _predictions(result: RunResult) -> dict[str, Any]:
+    """The run's prediction scenario and how far its materialized predictions are off."""
+    summary: dict[str, Any] = {
+        "scenario": result.config.workload.model_dump(mode="json"),
+        "jobs": len(result.inputs.jobs),
+        "relative_rmse": None,
+        "within_100_percent": None,
+    }
+    if result.inputs.jobs:
+        accuracy = prediction_accuracy(
+            (job.service_ms, job.predicted_service_ms) for job in result.inputs.jobs
+        )
+        summary["relative_rmse"] = accuracy.relative_rmse
+        summary["within_100_percent"] = _json(accuracy.within_100_percent)
+    return summary
+
+
 def write_result(
     result: RunResult,
     output_root: Path,
@@ -73,6 +91,7 @@ def write_result(
             package: version(package) for package in ("fairdr", "numpy", "pydantic", "PyYAML")
         },
         "cap_violation_count": len(result.records.violations),
+        "predictions": _predictions(result),
         "metrics_status": "provided" if metrics is not None else "not_computed",
     }
     with TemporaryDirectory(dir=root, prefix=".export-") as temporary:
