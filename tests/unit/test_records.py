@@ -107,3 +107,31 @@ def test_holds_start_at_the_fork_unless_offsets_are_given() -> None:
     assert at_fork.start_offsets_ms == ()
     staggered = Perturbation((3, 5), 1_000, "execution_hold", start_offsets_ms=(0, 300_000))
     assert staggered.start_offsets_ms == (0, 300_000)
+
+
+@pytest.mark.parametrize(
+    ("job_ids", "duration_ms", "offsets"),
+    [
+        ((3, 5), 1_000, (0,)),  # fewer offsets than held jobs
+        ((3,), 1_000, (0, 1, 2)),  # more offsets than held jobs
+        ((3,), 1_000, (-300_000,)),  # a negative offset
+        ((3,), 1_000, (1.5,)),  # a non-integer offset
+        ((3,), 1_000, (True,)),  # a boolean is not an offset
+        ((3, 3), 1_000, (0, 300_000)),  # the same job held twice
+        ((), 1_000, ()),  # nothing held
+        (("3",), 1_000, ()),  # a non-integer job ID
+        ((3,), 0, ()),  # a zero-length hold
+        ((3,), -1_000, ()),  # a negative hold
+        ((3,), 1_000.0, ()),  # a non-integer hold length
+    ],
+)
+def test_holds_reject_malformed_shapes(
+    job_ids: tuple[object, ...], duration_ms: object, offsets: tuple[object, ...]
+) -> None:
+    with pytest.raises(ValueError):
+        Perturbation(job_ids, duration_ms, "execution_hold", offsets)  # type: ignore[arg-type]
+
+
+def test_holds_reject_an_unknown_kind() -> None:
+    with pytest.raises(ValueError):
+        Perturbation((3,), 1_000, "pause")  # type: ignore[arg-type]
