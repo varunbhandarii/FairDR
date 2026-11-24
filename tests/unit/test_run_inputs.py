@@ -51,6 +51,7 @@ def test_builder_preserves_provenance_and_canonicalizes_partitions_and_jobs() ->
         {"service_ms": 0},
         {"submit_ms": -1},
         {"predicted_service_ms": 0},
+        {"ckpt_interval_ms": 0},
         {"active_power_frac_permille": 1001},
         {"active_power_frac_permille": 1},
     ],
@@ -67,17 +68,18 @@ def test_builder_rejects_duplicates_and_invalid_calendars() -> None:
         build_engine_inputs(config(), jobs(), (CurtailmentEvent(1, 100, 50, 1000, 0),))
 
 
-@pytest.mark.parametrize(
-    "options",
-    [
-        {"power": {"drain_empty_nodes": True}},
-        {"engine": {"resume_ramp_ms": 1}},
-        {"checkpoint": {"interval_ms": 1000}},
-    ],
-)
-def test_unsupported_model_options_fail_explicitly(options: dict[str, Any]) -> None:
-    with pytest.raises(NotImplementedError):
-        build_engine_inputs(config(**options), jobs(), ())
+def test_builder_preserves_model_options_for_engine_capability_validation() -> None:
+    value = config(
+        power={"drain_empty_nodes": True},
+        checkpoint={"interval_ms": 1000},
+        engine={"resume_ramp_ms": 1},
+    )
+    inputs = build_engine_inputs(
+        value, tuple(replace(job, ckpt_interval_ms=1000) for job in jobs()), ()
+    )
+    assert inputs.power.drain_empty_nodes
+    assert inputs.resume_ramp_ms == 1
+    assert {job.ckpt_interval_ms for job in inputs.jobs} == {1000}
 
 
 @pytest.mark.parametrize(

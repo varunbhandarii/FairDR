@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from fairdr.config import RunConfig
+from fairdr.config import RunConfig, SweepConfig, WorkloadConfig
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -13,6 +13,10 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 def canonical_config(config: RunConfig) -> bytes:
     """Tenants sort by name and events by ID, so listing order never changes identity."""
     document = config.model_dump(mode="json")
+    if config.workload == WorkloadConfig():
+        document.pop("workload")
+    if config.sweep_sha256 is None:
+        document.pop("sweep_sha256")
     document["topology"]["tenants"].sort(key=lambda tenant: tenant["tenant"])
     document["events"].sort(key=lambda event: event["event_id"])
     return json.dumps(
@@ -22,6 +26,26 @@ def canonical_config(config: RunConfig) -> bytes:
         ensure_ascii=False,
         allow_nan=False,
     ).encode("utf-8")
+
+
+def sweep_digest(sweep: SweepConfig) -> str:
+    """Identify the normalized plan, independent of seed, axis and value listing order."""
+    payload = {
+        "schema_version": 1,
+        "base": json.loads(canonical_config(sweep.base)),
+        "seeds": sweep.seeds,
+        "grid": [
+            {
+                "path": axis.path,
+                "values": sorted(axis.model_dump(mode="json")["values"], key=json.dumps),
+            }
+            for axis in sweep.grid
+        ],
+    }
+    encoded = json.dumps(
+        payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 @dataclass(frozen=True, slots=True)

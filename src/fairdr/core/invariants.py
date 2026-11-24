@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from fairdr.core.engine import _ALLOCATED, Sim, _power, _state
-from fairdr.model.records import JobState
+from fairdr.core.engine import _ALLOCATED, Sim, _node_power_raw, _power, _state
+from fairdr.model.records import JobState, NodeState
 
 
 def check(sim: Sim) -> None:
@@ -32,19 +32,42 @@ def check(sim: Sim) -> None:
         saved = int(sim._saved[index])
         executed = int(sim._executed[index])
         rollback = int(sim._rollback[index])
+        allocated = int(sim._allocated_time[index])
+        idle_allocated = int(sim._idle_allocated_time[index])
         assert 0 <= saved <= progress <= job.service_ms
         assert executed == progress + rollback
+        assert allocated == executed + idle_allocated
         assert (state is JobState.DONE) == (int(sim._finish[index]) >= 0)
         if state is JobState.DONE:
             assert progress == job.service_ms
 
     for node_index, node in enumerate(sim._nodes):
+        state = tuple(NodeState)[int(sim._node_state[node_index])]
+        if state is NodeState.OFF:
+            assert not np.any(sim._node_slots[node_index, : node.gpu_count] >= 0)
+            assert not np.any(sim._slot_reserved[node_index, : node.gpu_count] >= 0)
         for slot in range(node.gpu_count):
             owner = int(sim._node_slots[node_index, slot])
             if owner >= 0:
                 assert (node.node_id, slot) in occupied
                 assert occupied[node.node_id, slot] == owner
-    assert _power(sim) == sum(record.actual_power_w for record in _node_views(sim))
+    actual_nodes = [_node_power_raw(sim, index) for index in range(len(sim._nodes))]
+    reserved_nodes = [_node_power_raw(sim, index, True) for index in range(len(sim._nodes))]
+    assert actual_nodes == [int(value) for value in sim._node_actual_w]
+    assert reserved_nodes == [int(value) for value in sim._node_reserved_w]
+    assert (
+        _power(sim)
+        == sum(actual_nodes)
+        == sum(record.actual_power_w for record in _node_views(sim))
+    )
+    assert _power(sim, True) == sum(reserved_nodes)
+    energy = 0
+    for (start, power), (end, _) in zip(sim._power_history, sim._power_history[1:], strict=False):
+        energy += power * (end - start)
+    if sim._power_history:
+        start, power = sim._power_history[-1]
+        energy += power * (sim.now_ms - start)
+    assert energy == sim.energy_mj
     ids = [record.record_id for record in sim._transitions]
     ids += [record.record_id for record in sim._charges]
     ids += [record.record_id for record in sim._violations]
