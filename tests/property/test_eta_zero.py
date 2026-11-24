@@ -9,7 +9,7 @@ from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
 from fairdr.policies.api import ClusterView
 from fairdr.policies.baselines import ThroughputGreedy
-from fairdr.policies.common import headroom_actions, signal_actions
+from fairdr.policies.common import greedy_headroom_actions, signal_actions
 from fairdr.policies.fairdr import FairDR
 from tests.policy_cases import job, view
 from tests.unit.test_fairdr_ledger import charge
@@ -62,7 +62,7 @@ def test_eta_zero_matches_unit_weight_contract_even_with_unequal_debt(
         value, value.active_event, weights=weights, config=config, fallback=False
     )
     active = replace(value, now_ms=1000, cap_w=value.active_event.target_w)
-    assert policy.on_headroom(active, state)[0] == headroom_actions(
+    assert policy.on_headroom(active, state)[0] == greedy_headroom_actions(
         active, weights=weights, config=config, fallback=False
     )
 

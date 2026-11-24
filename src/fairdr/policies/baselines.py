@@ -2,22 +2,20 @@
 carries the run's tenant table so that charges are validated as FairDR validates them.
 Greedy-rank baselines call fairdr.policies.common, never a copy of it."""
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
 
 from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
-from fairdr.model.records import DirectCharge, JobState, PausePlanView
+from fairdr.model.records import DirectCharge, JobState
 from fairdr.policies import common
 from fairdr.policies.api import (
     Action,
-    CancelPause,
     ClusterView,
     CompletionObservation,
     Pause,
-    Resume,
 )
 
 _CHARGE_KINDS = ("pause", "defer", "signal_checkpoint", "restore", "rollback")
@@ -168,60 +166,6 @@ def _unit_weights(view: ClusterView) -> dict[str, Decimal]:
     return {tenant.tenant: Decimal(1) for tenant in view.tenants}
 
 
-def _fairdr_reprune(
-    view: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
-) -> tuple[int, ...]:
-    return common.prune(view, plans, target_w=target_w, deadline_ms=deadline_ms)
-
-
-def _headroom_actions(
-    view: ClusterView,
-    select: Callable[[ClusterView, int, int], tuple[int, ...]],
-    resume_order: Callable[[ClusterView], tuple[int, ...]],
-    reprune: Callable[[ClusterView, tuple[int, ...], int, int], tuple[int, ...]] = (
-        _fairdr_reprune
-    ),
-) -> list[Action]:
-    """The shared headroom skeleton for a baseline with its own
-    victim order and resume order. It follows common.headroom_actions step for step:
-    during notice, re-prune this event's withdrawable plans (with FairDR's prune unless the
-    baseline has its own) and cancel the dropped ones; if the projection still exceeds the
-    target, return only those cancellations and Pause actions for new victims; otherwise
-    also request every eligible resume. Outside an event it only requests resumes.
-    """
-    event = view.active_event
-    if event is None or view.now_ms >= event.end_ms:
-        return [Resume(job_id) for job_id in resume_order(view)]
-    actions: list[Action] = []
-    deadline = max(view.now_ms, event.start_ms)
-    if view.now_ms < event.start_ms:
-        cancellable = tuple(
-            plan.job_id
-            for plan in view.pause_plans
-            if plan.cause_event_id == event.event_id
-            and view.now_ms
-            < (
-                plan.checkpoint_begin_ms
-                if plan.checkpoint_begin_ms is not None
-                else plan.deadline_ms
-            )
-        )
-        base = replace(
-            view,
-            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
-        )
-        kept = reprune(base, cancellable, event.target_w, deadline)
-        cancelled = set(cancellable).difference(kept)
-        actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
-        view = replace(
-            view,
-            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancelled),
-        )
-    if common.projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
-        return [*actions, *(Pause(job_id) for job_id in select(view, event.target_w, deadline))]
-    return [*actions, *(Resume(job_id) for job_id in resume_order(view))]
-
-
 def _candidates(view: ClusterView) -> tuple[int, ...]:
     """Allocated jobs without a pending pause plan, in view order."""
     planned = {plan.job_id for plan in view.pause_plans}
@@ -232,6 +176,7 @@ def _candidates(view: ClusterView) -> tuple[int, ...]:
 
 def _greedy_pick(
     view: ClusterView,
+    projection: common.ReservedProjection,
     selection: Sequence[int],
     pool: Sequence[int],
     deadline_ms: int,
@@ -239,32 +184,30 @@ def _greedy_pick(
     config: FairDRConfig,
     fallback: bool,
 ) -> int | None:
-    """The greedy-rank maximum over ``pool`` given ``selection``, from common.select_greedy
-    itself: the selection enters as due plans, exactly as select_greedy scores its own
-    picks, and the target sits one watt below the current projection, so the first pick
-    with positive relief ends the loop. None when no job in the pool frees anything."""
-    projection = common.projected_reserved_w(view, selection, deadline_ms=deadline_ms)
-    remaining = tuple(job_id for job_id in pool if job_id not in selection)
-    if projection == 0 or not remaining:
-        return None
-    event_id = view.active_event.event_id if view.active_event is not None else 0
-    planned = replace(
+    """The greedy-rank maximum over ``pool`` given ``selection``, from the shared greedy loop
+    itself (common.greedy_pick), at unit weights. None when no job in the pool frees
+    anything. ``projection`` is ``view``'s at ``deadline_ms``, built once per callback."""
+    return common.greedy_pick(
         view,
-        pause_plans=(
-            *view.pause_plans,
-            *(PausePlanView(job_id, event_id, deadline_ms, None) for job_id in selection),
-        ),
-    )
-    picked = common.select_greedy(
-        planned,
-        target_w=projection - 1,
+        projection,
+        selection,
+        pool,
         deadline_ms=deadline_ms,
         weights=_unit_weights(view),
-        candidates=remaining,
         config=config,
         fallback=fallback,
     )
-    return picked[0] if picked else None
+
+
+def _positive(
+    projection: common.ReservedProjection, selection: Sequence[int], pool: Sequence[int]
+) -> list[tuple[int, int]]:
+    """``(job_id, marginal relief)`` for the jobs of ``pool`` that free something on top of
+    ``selection``, in pool order."""
+    if not pool:
+        return []
+    reliefs = projection.reliefs(projection.selected(selection), pool)
+    return [(job_id, relief) for job_id, relief in zip(pool, reliefs, strict=True) if relief > 0]
 
 
 def _default_resume_order(view: ClusterView, held: frozenset[int] = frozenset()) -> tuple[int, ...]:
@@ -310,7 +253,7 @@ class ThroughputGreedy:
         self, view: ClusterView, state: GreedyState
     ) -> tuple[list[Action], GreedyState]:
         state = _observe(view, state, self.config)
-        return common.headroom_actions(
+        return common.greedy_headroom_actions(
             view,
             weights=_unit_weights(view),
             config=self.config,
@@ -367,13 +310,18 @@ class PerEventProportional:
         fallback: bool,
     ) -> tuple[int, ...]:
         """Shares, carry, tenant-local prune and the unpruned tail sweep over ``pool``."""
-
-        def project(selection: Sequence[int]) -> int:
-            return common.projected_reserved_w(view, selection, deadline_ms=deadline_ms)
+        projection = common.ReservedProjection(view, deadline_ms)
+        project = projection.projected
 
         def pick(selection: Sequence[int], options: Sequence[int]) -> int | None:
             return _greedy_pick(
-                view, selection, options, deadline_ms, config=self.config, fallback=fallback
+                view,
+                projection,
+                selection,
+                options,
+                deadline_ms,
+                config=self.config,
+                fallback=fallback,
             )
 
         need_w = project(()) - target_w
@@ -463,7 +411,9 @@ class PerEventProportional:
             )
             return _default_resume_order(current, held)
 
-        return _headroom_actions(view, select, resume_order, reprune), state
+        return common.headroom_actions(
+            view, select=select, resume=resume_order, reprune=reprune
+        ), state
 
     def on_charge(self, charge: DirectCharge, state: ProportionalState) -> ProportionalState:
         return replace(
@@ -504,22 +454,27 @@ class HyPPCumulativeWatts:
         pool = _candidates(view)
         tenant_of = {job.job_id: job.tenant for job in view.jobs}
         tentative = {row.tenant: row.committed_w_ms for row in state.watt_time}
+        owned = {
+            row.tenant: tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
+            for row in state.watt_time
+        }
+        projection = common.ReservedProjection(view, deadline_ms)
         selected: list[int] = []
-        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+        while projection.projected(selected) > target_w:
             best: tuple[Fraction, int, int] | None = None
             for row in state.watt_time:
-                own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
                 pick = _greedy_pick(
                     view,
+                    projection,
                     selected,
-                    own,
+                    owned[row.tenant],
                     deadline_ms,
                     config=self.config,
                     fallback=state.prediction_fallback,
                 )
                 if pick is None:
                     continue
-                relief = common.marginal_relief_w(view, selected, pick, deadline_ms=deadline_ms)
+                relief = projection.relief(selected, pick)
                 key = Fraction(tentative[row.tenant] + relief * hold_ms, row.quota_gpus)
                 if best is None or key < best[0]:
                     best = (key, pick, relief)
@@ -528,11 +483,13 @@ class HyPPCumulativeWatts:
             _, pick, relief = best
             selected.append(pick)
             tentative[tenant_of[pick]] += relief * hold_ms
-        survivors = common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        survivors = common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
         committed = {row.tenant: row.committed_w_ms for row in state.watt_time}
         done: list[int] = []
         for job_id in survivors:
-            relief = common.marginal_relief_w(view, done, job_id, deadline_ms=deadline_ms)
+            relief = projection.relief(done, job_id)
             committed[tenant_of[job_id]] += relief * hold_ms
             done.append(job_id)
         rows = tuple(replace(row, committed_w_ms=committed[row.tenant]) for row in state.watt_time)
@@ -576,8 +533,8 @@ class HyPPCumulativeWatts:
             selected, after = self._select(current, state, target_w, deadline_ms)
             return selected
 
-        actions = _headroom_actions(
-            view, select, lambda current: self._resume_order(current, state)
+        actions = common.headroom_actions(
+            view, select=select, resume=lambda current: self._resume_order(current, state)
         )
         return actions, after
 
@@ -624,14 +581,12 @@ class AstraeaStyle:
         quotas = _quotas(state.tenants)
         jobs = {job.job_id: job for job in view.jobs}
         pool = _candidates(view)
+        projection = common.ReservedProjection(view, deadline_ms)
         selected: list[int] = []
-        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
-            remaining = [job_id for job_id in pool if job_id not in selected]
-            positive = [
-                job_id
-                for job_id in remaining
-                if common.marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms) > 0
-            ]
+        while projection.projected(selected) > target_w:
+            taken = set(selected)
+            remaining = [job_id for job_id in pool if job_id not in taken]
+            positive = [job_id for job_id, _ in _positive(projection, selected, remaining)]
             if not positive:
                 break
             unselected_gpus: dict[str, int] = {}
@@ -654,7 +609,9 @@ class AstraeaStyle:
                     key=lambda job_id: (-jobs[job_id].gpus * jobs[job_id].elapsed_ms, job_id),
                 )
             )
-        return common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        return common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
 
     def _resume_order(self, view: ClusterView, state: ChargeCursorState) -> tuple[int, ...]:
         """Least attained GPU-time per quota GPU first, then (state_enter_ms, tenant bytes,
@@ -685,12 +642,12 @@ class AstraeaStyle:
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        return _headroom_actions(
+        return common.headroom_actions(
             view,
-            lambda current, target_w, deadline_ms: self._select(
+            select=lambda current, target_w, deadline_ms: self._select(
                 current, state, target_w, deadline_ms
             ),
-            lambda current: self._resume_order(current, state),
+            resume=lambda current: self._resume_order(current, state),
         ), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
@@ -741,22 +698,23 @@ class FixedPriority:
         candidates = [
             job for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
         ]
+        jobs = {job.job_id: job for job in candidates}
+        projection = common.ReservedProjection(view, deadline_ms)
         selected: list[int] = []
-        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+        while projection.projected(selected) > target_w:
+            taken = set(selected)
             ranked = []
-            for job in candidates:
-                if job.job_id in selected:
-                    continue
-                relief = common.marginal_relief_w(
-                    view, selected, job.job_id, deadline_ms=deadline_ms
-                )
-                if relief > 0:
-                    key = (self._tier(job.tenant), -relief, job.tenant.encode("utf-8"), job.job_id)
-                    ranked.append((key, job.job_id))
+            remaining = [job.job_id for job in candidates if job.job_id not in taken]
+            for job_id, relief in _positive(projection, selected, remaining):
+                job = jobs[job_id]
+                key = (self._tier(job.tenant), -relief, job.tenant.encode("utf-8"), job.job_id)
+                ranked.append((key, job.job_id))
             if not ranked:
                 break
             selected.append(min(ranked)[1])
-        return common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        return common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
 
     def _resume_order(self, view: ClusterView) -> tuple[int, ...]:
         """Eligible PAUSED jobs (no pending plan), highest tier first, then
@@ -785,7 +743,7 @@ class FixedPriority:
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        return _headroom_actions(view, self._select, self._resume_order), state
+        return common.headroom_actions(view, select=self._select, resume=self._resume_order), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
         return replace(
@@ -822,26 +780,25 @@ class RoundRobinBurden:
             raise ValueError("Round-robin pointer is outside the tenant table")
         tenant_of = {job.job_id: job.tenant for job in view.jobs}
         pool = _candidates(view)
+        owned = {name: [job_id for job_id in pool if tenant_of[job_id] == name] for name in names}
+        projection = common.ReservedProjection(view, deadline_ms)
         selected: list[int] = []
         pointer, idle = state.pointer, 0
-        while (
-            idle < count
-            and common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w
-        ):
-            ranked = []
-            for job_id in pool:
-                if tenant_of[job_id] != names[pointer] or job_id in selected:
-                    continue
-                relief = common.marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms)
-                if relief > 0:
-                    ranked.append((-relief, job_id))
+        while idle < count and projection.projected(selected) > target_w:
+            taken = set(selected)
+            remaining = [job_id for job_id in owned[names[pointer]] if job_id not in taken]
+            ranked = [
+                (-relief, job_id) for job_id, relief in _positive(projection, selected, remaining)
+            ]
             if ranked:
                 selected.append(min(ranked)[1])
                 idle = 0
             else:
                 idle += 1
             pointer = (pointer + 1) % count
-        survivors = common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        survivors = common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
         if survivors:
             state = replace(state, pointer=(names.index(tenant_of[survivors[-1]]) + 1) % count)
         return survivors, state
@@ -863,7 +820,7 @@ class RoundRobinBurden:
             selected, after = self._select(current, state, target_w, deadline_ms)
             return selected
 
-        return _headroom_actions(view, select, _default_resume_order), after
+        return common.headroom_actions(view, select=select, resume=_default_resume_order), after
 
     def on_charge(self, charge: DirectCharge, state: RoundRobinState) -> RoundRobinState:
         return replace(

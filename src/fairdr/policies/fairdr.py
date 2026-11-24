@@ -111,7 +111,7 @@ class FairDR:
         self, view: ClusterView, state: FairDRState
     ) -> tuple[list[Action], FairDRState]:
         state = self._observe(view, state)
-        return common.headroom_actions(
+        return common.greedy_headroom_actions(
             view,
             weights=self._weights(state),
             config=self.config,
