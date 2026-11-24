@@ -62,6 +62,7 @@ BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "throughput-greedy": lambda inputs: baselines.ThroughputGreedy(CONFIG),
     "per-event-proportional": lambda inputs: baselines.PerEventProportional(CONFIG),
     "hypp-cumulative-watts": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG),
+    "astraea-style": lambda inputs: baselines.AstraeaStyle(),
     "fixed-priority": _tiers,
 }
 
