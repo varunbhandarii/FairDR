@@ -420,8 +420,10 @@ def check_view(view: ClusterView) -> None:
             begin is None or begin <= plan.deadline_ms, f"Plan for {plan.job_id} begins too late"
         )
         if job.state is JobState.RUNNING:
+            # A job still restoring at its planned begin cannot start the checkpoint; it
+            # runs on from the end of its restore and pauses at the deadline.
             _require(
-                begin is None or begin > view.now_ms,
+                begin is None or begin > view.now_ms or job.state_enter_ms >= begin,
                 f"Running job {plan.job_id} would already be checkpointing",
             )
 

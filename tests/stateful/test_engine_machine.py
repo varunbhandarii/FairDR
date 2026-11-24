@@ -1,14 +1,17 @@
-"""Stateful exploration of the engine under throughput-greedy.
+"""Stateful exploration of the engine under every baseline.
 
-Each example draws a small instance, then interleaves advancing the clock with snapshot,
-restore and fork checks. After every step the engine invariants hold, no tenant holds
-more than its quota, power stays at or below an active cap unless a violation is open,
-and a twin run under FairDR at eta = 0 has produced exactly the same records.
+Each example draws a small instance and a baseline, then interleaves advancing the clock
+with snapshot, restore and fork checks. After every step the engine invariants hold, no
+tenant holds more than its quota, power stays at or below an active cap unless a
+violation is open, and a twin run has produced exactly the same records: FairDR at
+eta = 0 for throughput-greedy, and a separately constructed instance of the same policy
+for every other baseline.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
+from typing import Any
 
 from hypothesis import settings
 from hypothesis import strategies as st
@@ -36,8 +39,8 @@ from fairdr.core.engine import (
 from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
+from fairdr.policies import baselines
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
-from fairdr.policies.baselines import ThroughputGreedy
 from fairdr.policies.common import projected_reserved_w
 from fairdr.policies.fairdr import FairDR
 from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
@@ -45,6 +48,21 @@ from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_v
 MINUTE = 60_000
 HORIZON_MS = 3_000 * MINUTE
 CONFIG = FairDRConfig(eta=Decimal(0))
+
+
+def _tiers(inputs: EngineInputs) -> baselines.FixedPriority:
+    """Tiers 0, 1, 2, 0, ... over the tenants in UTF-8 order."""
+    names = sorted((spec.tenant for spec in inputs.tenants), key=lambda name: name.encode())
+    return baselines.FixedPriority(
+        tuple(baselines.TenantTier(name, index % 3) for index, name in enumerate(names))
+    )
+
+
+BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
+    "throughput-greedy": lambda inputs: baselines.ThroughputGreedy(CONFIG),
+    "per-event-proportional": lambda inputs: baselines.PerEventProportional(CONFIG),
+    "fixed-priority": _tiers,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,11 +166,14 @@ class EngineMachine(RuleBasedStateMachine):
         self.twin: Sim | None = None
         self.last_now = 0
 
-    @initialize(inputs=engine_instances())
-    def build(self, inputs: EngineInputs) -> None:
+    @initialize(inputs=engine_instances(), name=st.sampled_from(sorted(BASELINES)))
+    def build(self, inputs: EngineInputs, name: str) -> None:
         self.inputs = inputs
-        self.sim = create_sim(inputs, ViewChecked(ThroughputGreedy(CONFIG)))
-        self.twin = create_sim(inputs, ViewChecked(FairDR(CONFIG)))
+        self.sim = create_sim(inputs, ViewChecked(BASELINES[name](inputs)))
+        if name == "throughput-greedy":
+            self.twin = create_sim(inputs, ViewChecked(FairDR(CONFIG)))
+        else:
+            self.twin = create_sim(inputs, ViewChecked(BASELINES[name](inputs)))
 
     def _later(self, minutes: int, extra_ms: int) -> int:
         assert self.inputs is not None and self.sim is not None
@@ -258,7 +279,7 @@ class EngineMachine(RuleBasedStateMachine):
             assert _fits_power(self.sim, index) is expected
 
     @invariant()
-    def fairdr_at_eta_zero_follows_the_same_trajectory(self) -> None:
+    def the_twin_follows_the_same_trajectory(self) -> None:
         if self.sim is None or self.twin is None:
             return
         assert _trajectory(self.twin) == _trajectory(self.sim)
