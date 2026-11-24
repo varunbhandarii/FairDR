@@ -5,7 +5,7 @@ import csv
 from pathlib import Path
 from typing import get_args
 
-from fairdr.config import PolicyName, RunConfig, WorkloadConfig, load_config
+from fairdr.config import PolicyName, RunConfig, load_config
 from fairdr.experiments.output import write_result
 from fairdr.experiments.single import run
 from fairdr.model.inputs import CurtailmentEvent
@@ -33,10 +33,6 @@ def main() -> None:
         if args.policy is not None:
             raw["policy"]["name"] = args.policy
         config = RunConfig.model_validate(raw)
-        if config.workload != WorkloadConfig():
-            raise NotImplementedError(
-                "Configured prediction scenarios require the workload injector"
-            )
         events = tuple(CurtailmentEvent(**event.model_dump()) for event in config.events)
         if args.reference:
             events = ()
@@ -58,10 +54,8 @@ def main() -> None:
                 )
                 if not events:
                     raise ValueError("No calibrated events found for the selected seed")
-        quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
-        jobs = HeliosSliceAdapter(quotas, config.checkpoint).load(
-            Path(config.workload_path),
-            root_seed=config.root_seed,
+        jobs = HeliosSliceAdapter.for_config(config).load(
+            Path(config.workload_path), root_seed=config.root_seed
         )
         result = run(config, jobs, events)
         print(write_result(result, args.output_root))

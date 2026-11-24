@@ -5,6 +5,7 @@ from typing import Any
 
 import pytest
 
+from fairdr.config import WorkloadConfig
 from fairdr.experiments import single
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import SimRecords
@@ -19,6 +20,7 @@ def test_driver_binds_effective_calendar_provenance_and_half_open_horizon(
     record_bundle = SimRecords((), (), ())
     monkeypatch.setattr(single, "_provenance", lambda value: ("a" * 40, b"lock", b"slice"))
     monkeypatch.setattr(single, "_validate_slice", lambda raw, materialized: None)
+    monkeypatch.setattr(single, "_validate_predictions", lambda raw, materialized, value: None)
 
     def create(inputs: Any, policy: Any) -> object:
         calls.append(("create", inputs.events))
@@ -67,3 +69,32 @@ def test_provenance_rejects_dirty_checkout_before_reading_workload(
     monkeypatch.setattr(single.subprocess, "run", git)
     with pytest.raises(ValueError, match="dirty"):
         single._provenance(config())
+
+
+SLICE = (
+    b"job_id,tenant,user,submit_ms,service_ms,gpus,recorded_nodes,carry_over,state\n"
+    b"1,A,user,0,10000,4,2,true,COMPLETED\n"
+    b"2,B,user,1,10000,8,1,true,CANCELLED\n"
+)
+
+
+def test_predictions_must_match_the_configured_workload_scenario(tmp_path: Any) -> None:
+    from fairdr.workload.adapter import HeliosSliceAdapter
+
+    path = tmp_path / "slice.csv"
+    path.write_bytes(SLICE)
+    early = config(workload={"early_termination": True})
+    materialized = HeliosSliceAdapter.for_config(early).load(path, root_seed=0)
+    single._validate_slice(SLICE, materialized)
+    single._validate_predictions(SLICE, materialized, early)
+    assert materialized[1].predicted_service_ms != materialized[1].service_ms
+    with pytest.raises(ValueError, match="workload scenario"):
+        single._validate_predictions(SLICE, materialized, config())
+    with pytest.raises(ValueError, match="workload scenario"):
+        single._validate_predictions(
+            SLICE, materialized, config(root_seed=1, workload=early.workload)
+        )
+    exact = HeliosSliceAdapter.for_config(config()).load(path, root_seed=0)
+    with pytest.raises(ValueError, match="workload scenario"):
+        single._validate_predictions(SLICE, exact, early)
+    assert early.workload == WorkloadConfig(early_termination=True)

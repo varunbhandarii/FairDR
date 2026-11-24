@@ -1,4 +1,5 @@
 import json
+import math
 from fractions import Fraction
 from pathlib import Path
 
@@ -68,3 +69,21 @@ def test_an_undefined_bounded_slowdown_mean_exports_as_an_empty_cell(tmp_path: P
         "A,0,1/1,0/1",
         "C,0,,0/1",
     ]
+
+
+def test_manifest_records_the_prediction_scenario_and_its_accuracy(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    value = result()
+    exact = json.loads((write_result(value, tmp_path / "a") / "manifest.json").read_text())
+    assert exact["predictions"] == {
+        "scenario": {"prediction_error": "0", "heavy_tail": False, "early_termination": False},
+        "jobs": 2,
+        "relative_rmse": 0.0,
+        "within_100_percent": "1/1",
+    }
+    jobs = (replace(value.inputs.jobs[0], predicted_service_ms=30000), value.inputs.jobs[1])
+    skewed = replace(value, inputs=replace(value.inputs, jobs=jobs))
+    manifest = json.loads((write_result(skewed, tmp_path / "b") / "manifest.json").read_text())
+    assert manifest["predictions"]["relative_rmse"] == math.sqrt(2)
+    assert manifest["predictions"]["within_100_percent"] == "1/2"

@@ -103,3 +103,58 @@ def test_yaml_sweep_supports_seed_only_and_rejects_duplicate_axes(tmp_path: Path
     path.write_text(raw + "grid:\n  power.host_w: [560]\n  power.host_w: [900]\n", encoding="utf-8")
     with pytest.raises(ValueError, match="Duplicate YAML key"):
         load_sweep(path)
+
+
+@pytest.mark.parametrize(
+    "grid",
+    [
+        {"power.bare_idle_w": [30, 50], "power.allocated_idle_w": [40, 60]},
+        {
+            "policy.scoring.residual_window": [8, 32],
+            "policy.scoring.residual_min_samples": [8, 16],
+        },
+    ],
+)
+def test_loading_rejects_a_grid_with_any_invalid_combination(grid: dict[str, list[int]]) -> None:
+    with pytest.raises(ValidationError, match="Invalid sweep combination"):
+        SweepConfig.model_validate({"base": BASE, "seeds": [0, 1], "grid": grid})
+
+
+def test_expansion_is_a_validated_tuple_in_seed_then_axis_order() -> None:
+    sweep = SweepConfig.model_validate(
+        {"base": BASE, "seeds": [1, 0], "grid": {"power.host_w": [900, 560]}}
+    )
+    runs = sweep.expand()
+    assert isinstance(runs, tuple)
+    assert [(run.root_seed, run.power.host_w) for run in runs] == [
+        (0, 900),
+        (0, 560),
+        (1, 900),
+        (1, 560),
+    ]
+    assert runs == sweep.expand()
+
+
+def test_sweep_base_keeps_the_default_seed() -> None:
+    with pytest.raises(ValidationError, match="root_seed"):
+        SweepConfig.model_validate({"base": {**BASE, "root_seed": 5}, "seeds": [0]})
+
+
+def test_decimal_spelling_never_changes_sweep_or_run_identity() -> None:
+    def digest(values: list[str]) -> str:
+        return sweep_digest(
+            SweepConfig.model_validate(
+                {"base": BASE, "seeds": [0], "grid": {"policy.scoring.eta": values}}
+            )
+        )
+
+    def scoring(**values: str) -> RunConfig:
+        return RunConfig.model_validate({**BASE, "policy": {"scoring": values}})
+
+    assert digest(["1", "2"]) == digest(["1.0", "2.00"])
+    spelled = scoring(eta="1.0", lambda_per_gpu_ms="0.0000010", residual_threshold="0.250")
+    assert run_id(spelled) == run_id(RunConfig.model_validate(BASE))
+    assert (
+        spelled.model_dump(mode="json")["policy"]["scoring"]
+        == RunConfig.model_validate(BASE).model_dump(mode="json")["policy"]["scoring"]
+    )

@@ -6,6 +6,7 @@ This module deliberately uses only the standard library. Input files remain loca
 import csv
 import hashlib
 import json
+from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
@@ -163,3 +164,28 @@ def materialize_slice(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
     )
     return metadata
+
+
+def recorded_end_times(raw_dir: Path, job_ids: Iterable[int]) -> dict[int, datetime]:
+    """Each given Venus job's recorded end time, in the trace's naive clock, in one pass."""
+    wanted = {str(job_id) for job_id in job_ids}
+    if not wanted:
+        raise ValueError("Name at least one job")
+    ends: dict[int, datetime] = {}
+    with _venus_csv(Path(raw_dir)).open(encoding="utf-8-sig", newline="") as stream:
+        for row in csv.DictReader(stream):
+            if row["job_id"] not in wanted:
+                continue
+            finish = _time(row["end_time"])
+            if finish is None or int(row["job_id"]) in ends:
+                raise ValueError(f"Job {row['job_id']} has no unique recorded end")
+            ends[int(row["job_id"])] = finish
+    missing = sorted(wanted - {str(job_id) for job_id in ends})
+    if missing:
+        raise ValueError(f"Jobs missing from the trace: {missing[:5]}")
+    return ends
+
+
+def last_recorded_end(raw_dir: Path, job_ids: Iterable[int]) -> datetime:
+    """The latest recorded end time, in the trace's naive clock, among the given Venus jobs."""
+    return max(recorded_end_times(raw_dir, job_ids).values())

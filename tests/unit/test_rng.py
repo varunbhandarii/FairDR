@@ -25,6 +25,7 @@ INTEGER_VECTORS = [
     ((1, "baseline.tenant_tier", "A", 0), "7ab182d0156260f7", (0, 2), 1),
     ((1, "baseline.tenant_tier", "B", 0), "2701f4bd9659de23", (0, 2), 0),
     ((0, "pred.mix", "venus:1", 0), "a30c6c1827979ca0", (0, 9999), 3808),
+    ((0, "pred.mix", "venus:61", 0), "c96d0429c7ac628e", (0, 9999), 286),
     ((0, "placebo.pick", "e3:vcKeu:k0", 0), "c713a24f235af4ca", (0, 4), 0),
 ]
 
@@ -128,3 +129,9 @@ def test_values_do_not_depend_on_the_python_hash_seed() -> None:
         )
         outputs.add(completed.stdout)
     assert len(outputs) == 1
+
+
+def test_early_termination_vector() -> None:
+    key = DrawKey(0, "pred.early", "venus:1", 0)
+    assert key_digest(key)[:8].hex() == "8ae9aea1107c7140"
+    assert generator(key).uniform(0.05, 1.0) == 0.728046223243014
