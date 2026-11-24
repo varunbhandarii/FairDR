@@ -118,9 +118,12 @@ def test_a_job_that_finished_restoring_after_its_planned_begin_keeps_its_plan() 
     late = JobDraft(1, "A", state_enter_ms=1_300)
     view = cluster_view(tenants(("A", 1)), (late,), now_ms=1_500, event=EVENT, plans=(plan,))
     assert view.pause_plans == (plan,)
-    early = replace(late, state_enter_ms=1_199)
-    with pytest.raises(ValueError, match="already be checkpointing"):
-        cluster_view(tenants(("A", 1)), (early,), now_ms=1_500, event=EVENT, plans=(plan,))
+    for entered in (1_199, 1_200):
+        # A restore that ends exactly at the begin leaves the job RUNNING before the signal
+        # checkpoint begins at that instant, so it would already be checkpointing.
+        early = replace(late, state_enter_ms=entered)
+        with pytest.raises(ValueError, match="already be checkpointing"):
+            cluster_view(tenants(("A", 1)), (early,), now_ms=1_500, event=EVENT, plans=(plan,))
 
 
 def test_an_event_without_lead_is_announced_at_its_start() -> None:

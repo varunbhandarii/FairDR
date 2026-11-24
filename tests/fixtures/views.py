@@ -432,7 +432,7 @@ def check_view(view: ClusterView) -> None:
             # A job still restoring at its planned begin cannot start the checkpoint; it
             # runs on from the end of its restore and pauses at the deadline.
             _require(
-                begin is None or begin > view.now_ms or job.state_enter_ms >= begin,
+                begin is None or begin > view.now_ms or job.state_enter_ms > begin,
                 f"Running job {plan.job_id} would already be checkpointing",
             )
 
