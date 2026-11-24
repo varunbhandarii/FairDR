@@ -75,6 +75,13 @@ def check(sim: Sim) -> None:
                 assert (node.node_id, slot) in occupied
                 assert occupied[node.node_id, slot] == owner
     _check_reservations(sim)
+    for members, states in (
+        (sim._allocated_jobs, _ALLOCATED),
+        (sim._paused_jobs, {JobState.PAUSED}),
+        (sim._deferred_jobs, {JobState.DEFERRED}),
+        (sim._live_jobs, set(JobState) - {JobState.NOT_ARRIVED, JobState.DONE}),
+    ):
+        assert members == {i for i in range(len(sim._jobs)) if _state(sim, i) in states}
     actual_nodes = [_node_power_raw(sim, index) for index in range(len(sim._nodes))]
     reserved_nodes = [_node_power_raw(sim, index, True) for index in range(len(sim._nodes))]
     assert actual_nodes == [int(value) for value in sim._node_actual_w]

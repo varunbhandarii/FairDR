@@ -56,6 +56,7 @@ HeapEntry = tuple[int, int, int, int, int, int]
 _JOB_STATES = tuple(JobState)
 _NODE_STATES = tuple(NodeState)
 _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
+_LIVE = frozenset(set(JobState) - {JobState.NOT_ARRIVED, JobState.DONE})
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +170,13 @@ class Sim:
         self._view_cache: ClusterView | None = None
         # Chained BLAKE2b over the records folded so far, in record_id order, and how many
         # transitions, charges and violations it covers; the inputs' digest is memoized.
+        # Job indices by state class, kept by _change, so per-timestamp work scales with
+        # the jobs involved rather than with every job of the run.
+        self._allocated_jobs: set[int] = set()
+        self._paused_jobs: set[int] = set()
+        self._deferred_jobs: set[int] = set()
+        self._live_jobs: set[int] = set()
+        self._heap_scanned = 0
         self._log_hash = bytes(32)
         self._log_cursor: tuple[int, int, int] = (0, 0, 0)
         self._identity: bytes | None = None
@@ -391,11 +399,14 @@ def _live(sim: Sim, entry: HeapEntry) -> bool:
 def _clean_heap(sim: Sim) -> None:
     while sim._heap and not _live(sim, sim._heap[0]):
         heapq.heappop(sim._heap)
-    if len(sim._heap) >= 1000:
+    # Scan for compaction only once the heap has doubled since the last scan, so the cost
+    # is amortized; stale entries never change the pop order, only memory.
+    if len(sim._heap) >= max(1000, 2 * sim._heap_scanned):
         live = [entry for entry in sim._heap if _live(sim, entry)]
         if len(sim._heap) - len(live) > len(live):
             sim._heap = live
             heapq.heapify(sim._heap)
+        sim._heap_scanned = len(sim._heap)
 
 
 def _next_key(sim: Sim) -> tuple[int, int, int, int] | None:
@@ -454,12 +465,10 @@ def _advance(sim: Sim, target: int) -> None:
             max(peak, actual),
             energy + max(0, actual - cap) * elapsed,
         )
+    allocated = sorted(sim._allocated_jobs)
     running = [
-        i
-        for i in range(len(sim._jobs))
-        if _state(sim, i) is JobState.RUNNING and not sim._hold_active[i]
+        i for i in allocated if _state(sim, i) is JobState.RUNNING and not sim._hold_active[i]
     ]
-    allocated = [i for i in range(len(sim._jobs)) if _state(sim, i) in _ALLOCATED]
     with _write(
         sim._progress,
         sim._executed,
@@ -613,7 +622,8 @@ def _cap_end(sim: Sim, event_id: int) -> None:
     for job_id, plan in list(sim._plans.items()):
         if plan.event_id == event_id:
             _drop_plan(sim, sim._job_index[job_id], TransitionReason.PLAN_DROPPED_AT_CAP_END)
-    for index, job in enumerate(sim._jobs):
+    for index in sorted(sim._deferred_jobs):
+        job = sim._jobs[index]
         if _state(sim, index) is JobState.DEFERRED:
             _close_charge(sim, index)
             sim._policy_deferred.pop(job.job_id, None)
@@ -624,11 +634,7 @@ def _cap_end(sim: Sim, event_id: int) -> None:
                 TransitionReason.DEFERRAL_CLEARED_AT_CAP_END,
                 cause=event_id,
             )
-    paused = sorted(
-        (int(sim._pause_time[i]), job.job_id)
-        for i, job in enumerate(sim._jobs)
-        if _state(sim, i) is JobState.PAUSED
-    )
+    paused = sorted((int(sim._pause_time[i]), sim._jobs[i].job_id) for i in sim._paused_jobs)
     for _, job_id in paused:
         if job_id not in sim._resume_requests:
             sim._resume_requests.append(job_id)
@@ -933,11 +939,7 @@ def _cancel_hold(sim: Sim, index: int) -> None:
 def _dispatch(sim: Sim) -> None:
     sim._in_dispatch = True
     try:
-        if (
-            sim._announced is not None
-            or sim._active is not None
-            or any(_state(sim, i) is JobState.PAUSED for i in range(len(sim._jobs)))
-        ):
+        if sim._announced is not None or sim._active is not None or sim._paused_jobs:
             _cut_charges(sim)
             actions, state = sim.policy.on_headroom(_view(sim), sim.policy_state)
             sim.policy_state = state
@@ -1666,10 +1668,8 @@ def _view(sim: Sim) -> ClusterView:
         return sim._view_cache
     jobs: list[JobView] = []
     allocations: list[JobAllocationView] = []
-    for index, job in enumerate(sim._jobs):
-        state = _state(sim, index)
-        if state in (JobState.NOT_ARRIVED, JobState.DONE):
-            continue
+    for index in sorted(sim._live_jobs):
+        job, state = sim._jobs[index], _state(sim, index)
         active = _gpu_w(sim, index)
         freeable = (
             (
@@ -1772,6 +1772,16 @@ def _change(
     old_power = _power(sim) if power_before is None else power_before
     with _write(sim._state, sim._state_enter):
         sim._state[index], sim._state_enter[index] = _sc(new), sim.now_ms
+    for members, states in (
+        (sim._allocated_jobs, _ALLOCATED),
+        (sim._paused_jobs, (JobState.PAUSED,)),
+        (sim._deferred_jobs, (JobState.DEFERRED,)),
+        (sim._live_jobs, _LIVE),
+    ):
+        if old in states:
+            members.discard(index)
+        if new in states:
+            members.add(index)
     _refresh_nodes(sim, {sim._node_index[node_id] for node_id, _ in sim._allocations[index]})
     _transition(
         sim,
@@ -2051,7 +2061,15 @@ def _clone(source: Sim) -> Sim:
         "_violations",
     ):
         setattr(clone, name, list(getattr(source, name)))
-    for name in ("_dispatch_times", "_dropped", "_noticed"):
+    for name in (
+        "_dispatch_times",
+        "_dropped",
+        "_noticed",
+        "_allocated_jobs",
+        "_paused_jobs",
+        "_deferred_jobs",
+        "_live_jobs",
+    ):
         setattr(clone, name, set(getattr(source, name)))
     for name in (
         "_job_index",
