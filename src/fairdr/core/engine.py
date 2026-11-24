@@ -1317,24 +1317,21 @@ def _request_wake(sim: Sim, index: int) -> bool:
     if not waking or not _wake_fits(sim, index, reservation):
         return False
     touched = {sim._node_index[node_id] for node_id, _ in reservation}
-    with _write(
-        sim._slot_reserved,
-        sim._wake_reserved_for,
-        sim._node_state,
-        sim._node_generation,
-    ):
+    with _write(sim._slot_reserved, sim._wake_reserved_for):
         for node_id, slot in reservation:
             node_index = sim._node_index[node_id]
             sim._slot_reserved[node_index, slot] = job.job_id
             sim._wake_reserved_for[node_index] = job.job_id
-        for node_index in waking:
-            sim._node_state[node_index] = _nc(NodeState.WAKING)
-            sim._node_generation[node_index] += 1
     sim._wake_jobs[job.job_id] = reservation
     _refresh_nodes(sim, touched)
     for node_index in waking:
-        node = sim._nodes[node_index]
-        _nonjob(sim, TransitionReason.WAKE_STARTED, node_id=node.node_id)
+        # One node at a time, so each record carries the draw before and after its wake.
+        node, power_before = sim._nodes[node_index], _power(sim)
+        with _write(sim._node_state, sim._node_generation):
+            sim._node_state[node_index] = _nc(NodeState.WAKING)
+            sim._node_generation[node_index] += 1
+        _refresh_nodes(sim, {node_index})
+        _nonjob(sim, TransitionReason.WAKE_STARTED, node_id=node.node_id, power_before=power_before)
         if sim.inputs.power.wake_ms == 0:
             _wake_end(sim, node.node_id)
         else:
@@ -1352,11 +1349,12 @@ def _wake_end(sim: Sim, node_id: int) -> None:
     node_index = sim._node_index[node_id]
     if _nstate(sim, node_index) is not NodeState.WAKING:
         return
+    power_before = _power(sim)
     with _write(sim._node_state, sim._node_generation):
         sim._node_state[node_index] = _nc(NodeState.ON)
         sim._node_generation[node_index] += 1
     _refresh_nodes(sim, {node_index})
-    _nonjob(sim, TransitionReason.WAKE_COMPLETED, node_id=node_id)
+    _nonjob(sim, TransitionReason.WAKE_COMPLETED, node_id=node_id, power_before=power_before)
     _request_dispatch(sim)
 
 
@@ -1365,26 +1363,31 @@ def _cancel_wake_job(sim: Sim, job_id: int) -> None:
     if reservation is None:
         return
     touched = {sim._node_index[node_id] for node_id, _ in reservation}
-    cancelled: list[int] = []
-    with _write(
-        sim._slot_reserved,
-        sim._wake_reserved_for,
-        sim._node_state,
-        sim._node_generation,
-    ):
+    with _write(sim._slot_reserved, sim._wake_reserved_for):
         for node_id, slot in reservation:
             node_index = sim._node_index[node_id]
             sim._slot_reserved[node_index, slot] = -1
         for node_index in touched:
             remaining = sorted(int(owner) for owner in sim._slot_reserved[node_index] if owner >= 0)
             sim._wake_reserved_for[node_index] = remaining[0] if remaining else -1
-            if _nstate(sim, node_index) is NodeState.WAKING:
-                sim._node_state[node_index] = _nc(NodeState.OFF)
-                sim._node_generation[node_index] += 1
-                cancelled.append(sim._nodes[node_index].node_id)
     _refresh_nodes(sim, touched)
-    for node_id in sorted(cancelled, reverse=True):
-        _nonjob(sim, TransitionReason.WAKE_CANCELLED, node_id=node_id)
+    cancelled = sorted(
+        (node_index for node_index in touched if _nstate(sim, node_index) is NodeState.WAKING),
+        key=lambda node_index: sim._nodes[node_index].node_id,
+        reverse=True,
+    )
+    for node_index in cancelled:
+        power_before = _power(sim)
+        with _write(sim._node_state, sim._node_generation):
+            sim._node_state[node_index] = _nc(NodeState.OFF)
+            sim._node_generation[node_index] += 1
+        _refresh_nodes(sim, {node_index})
+        _nonjob(
+            sim,
+            TransitionReason.WAKE_CANCELLED,
+            node_id=sim._nodes[node_index].node_id,
+            power_before=power_before,
+        )
 
 
 def _cancel_wakes_for_cap(sim: Sim) -> bool:

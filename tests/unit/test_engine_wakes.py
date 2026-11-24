@@ -1,10 +1,14 @@
 """Node wakes: cap-start order, reservations after admission, record power and deferrals."""
 
+from dataclasses import replace
+from itertools import pairwise
+
 from fairdr.core.engine import create_sim, observe_jobs, records, run_until
 from fairdr.core.invariants import check
+from fairdr.metrics.core import energy_mj
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import TransitionReason
-from tests.fixtures.engine_cases import Scripted, inputs, job
+from tests.fixtures.engine_cases import DEFAULT_POWER, Scripted, inputs, job
 
 NODE_REASONS = {
     TransitionReason.NODE_DRAINED,
@@ -80,3 +84,29 @@ def test_a_job_admitted_off_its_wake_releases_the_reservation() -> None:
     ]
     assert [job.first_start_ms for job in observe_jobs(sim)] == [0, 100_000, 700_000]
     assert sim._reserved_w == sim._actual_w
+
+
+def test_wake_records_chain_the_draw_so_the_log_reconstructs_energy() -> None:
+    # Waking draw 1,000 W differs from the empty-node 800 W, so start, completion and
+    # cancellation all change the facility draw and must log it before and after.
+    sim = create_sim(
+        inputs(
+            (
+                job(1, "A", service_ms=100_000, gpus=8),
+                job(2, "A", submit_ms=40_000, service_ms=1_000_000, gpus=4),
+                job(3, "A", submit_ms=400_000, service_ms=50_000, gpus=8),
+            ),
+            {"A": (0, 1)},
+            events=(CurtailmentEvent(1, 10_000, 20_000, 30_000, 3_000),),
+            power=replace(DEFAULT_POWER, waking_node_w=1_000),
+        ),
+        Scripted(),
+    )
+    horizon = 1_200_000
+    run_until(sim, horizon)
+    check(sim)
+    log = records(sim)
+    assert {record.reason for record in log.transitions} >= NODE_REASONS
+    for previous, record in pairwise(log.transitions):
+        assert record.power_before_w == previous.power_after_w
+    assert energy_mj(log, horizon) == sim.energy_mj
