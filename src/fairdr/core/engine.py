@@ -114,6 +114,7 @@ class Sim:
         self._pause_time = _array(n, -1)
         self._hold_start = _array(n, -1)
         self._hold_until = _array(n, -1)
+        self._hold_active = _array(n)
         self._hold_generation = _array(n)
         width = max((node.gpu_count for node in self._nodes), default=0)
         self._node_slots = np.full((len(self._nodes), width), -2, dtype="<i8")
@@ -335,6 +336,8 @@ def create_sim(inputs: EngineInputs, policy: CurtailmentPolicy[Any]) -> Sim:
 def _push(
     sim: Sim, time_ms: int, kind: EventKind, entity: int, *, generation: int = 0, cause: int = -1
 ) -> None:
+    if type(time_ms) is not int:
+        raise TypeError("Event times must be Python integers")
     if time_ms < sim.now_ms:
         raise RuntimeError("Cannot schedule an event in the past")
     heapq.heappush(sim._heap, (time_ms, int(kind), entity, sim._next_seq, generation, cause))
@@ -450,8 +453,7 @@ def _advance(sim: Sim, target: int) -> None:
     running = [
         i
         for i in range(len(sim._jobs))
-        if _state(sim, i) is JobState.RUNNING
-        and not sim._hold_start[i] <= sim.now_ms < sim._hold_until[i]
+        if _state(sim, i) is JobState.RUNNING and not sim._hold_active[i]
     ]
     allocated = [i for i in range(len(sim._jobs)) if _state(sim, i) in _ALLOCATED]
     with _write(
@@ -527,8 +529,10 @@ def _schedule_predictions(sim: Sim, index: int) -> None:
     interval = sim._jobs[index].ckpt_interval_ms
     if interval is None:
         return
-    until_checkpoint = interval - int(sim._progress[index] - sim._saved[index])
-    if 0 < until_checkpoint < remaining:
+    # A checkpoint already due (a hold froze the job at or past its interval) begins now;
+    # dropping it would leave the job without periodic checkpoints for the rest of its run.
+    until_checkpoint = max(0, interval - int(sim._progress[index] - sim._saved[index]))
+    if until_checkpoint < remaining:
         _push(
             sim,
             sim.now_ms + until_checkpoint,
@@ -675,11 +679,12 @@ def _checkpoint_begin(sim: Sim, job_id: int, event_id: int) -> None:
 
 def _periodic_checkpoint_begin(sim: Sim, job_id: int) -> None:
     index = sim._job_index[job_id]
-    if _state(sim, index) is not JobState.RUNNING or sim._hold_until[index] >= 0:
+    # A hold that has not started yet does not stop the checkpoint; during an active hold
+    # this event is already stale, and the hold's end reschedules a due checkpoint.
+    if _state(sim, index) is not JobState.RUNNING or sim._hold_active[index]:
         return
     if int(sim._progress[index]) >= sim._jobs[index].service_ms:
         return
-    _cancel_hold(sim, index)
     stall = sim._jobs[index].ckpt_stall_ms
     _change(
         sim,
@@ -865,55 +870,60 @@ def _hold_event(sim: Sim, job_id: int, boundary: int) -> None:
 
 
 def _start_hold(sim: Sim, index: int) -> None:
-    if (
-        _state(sim, index) is not JobState.RUNNING
-        or sim._hold_until[index] < 0
-        or sim._hold_start[index] != sim.now_ms
-    ):
-        raise InvalidForkError("A diagnostic hold can start only on a RUNNING job")
-    duration = int(sim._hold_until[index] - sim._hold_start[index])
-    if duration <= 0:
-        raise InvalidForkError("A diagnostic hold must have positive duration")
-    with _write(sim._generation):
+    """Start a scheduled hold, or log a deterministic no-op when the job is not RUNNING with
+    work left at its start instant (the Perturbation contract checks it here, not at the
+    fork)."""
+    if sim._hold_until[index] < 0 or sim._hold_start[index] != sim.now_ms:
+        raise RuntimeError("A hold start must match its scheduled hold")
+    job = sim._jobs[index]
+    if _state(sim, index) is not JobState.RUNNING or int(sim._progress[index]) >= job.service_ms:
+        _clear_hold(sim, index)
+        _rejection(sim, index, TransitionReason.INVALID_STATE)
+        return
+    with _write(sim._hold_active, sim._generation):
+        sim._hold_active[index] = 1
         sim._generation[index] += 1
     _invalidate(sim)
     _nonjob(sim, TransitionReason.HOLD_STARTED, index=index)
     _push(
         sim,
-        sim._hold_until[index],
+        int(sim._hold_until[index]),
         EventKind.HOLD_END,
-        sim._jobs[index].job_id,
+        job.job_id,
         generation=int(sim._hold_generation[index]),
         cause=1,
     )
 
 
-def _end_hold(sim: Sim, index: int) -> None:
-    if sim._hold_until[index] < 0:
-        return
-    with _write(sim._hold_start, sim._hold_until, sim._hold_generation, sim._generation):
+def _clear_hold(sim: Sim, index: int) -> None:
+    with _write(sim._hold_start, sim._hold_until, sim._hold_active, sim._hold_generation):
         sim._hold_start[index] = -1
         sim._hold_until[index] = -1
+        sim._hold_active[index] = 0
         sim._hold_generation[index] += 1
-        sim._generation[index] += 1
     _invalidate(sim)
+
+
+def _end_hold(sim: Sim, index: int) -> None:
+    if not sim._hold_active[index]:
+        return
+    _clear_hold(sim, index)
+    with _write(sim._generation):
+        sim._generation[index] += 1
     _nonjob(sim, TransitionReason.HOLD_ENDED, index=index)
     if _state(sim, index) is JobState.RUNNING:
         _schedule_predictions(sim, index)
 
 
 def _cancel_hold(sim: Sim, index: int) -> None:
-    if sim._hold_until[index] < 0:
+    """End an active hold early. A hold that has not started stays scheduled, so its own
+    start instant decides whether it applies."""
+    if not sim._hold_active[index]:
         return
-    started = sim._hold_start[index] <= sim.now_ms
-    with _write(sim._hold_start, sim._hold_until, sim._hold_generation, sim._generation):
-        sim._hold_start[index] = -1
-        sim._hold_until[index] = -1
-        sim._hold_generation[index] += 1
+    _clear_hold(sim, index)
+    with _write(sim._generation):
         sim._generation[index] += 1
-    _invalidate(sim)
-    if started:
-        _nonjob(sim, TransitionReason.HOLD_ENDED, index=index)
+    _nonjob(sim, TransitionReason.HOLD_ENDED, index=index)
 
 
 def _dispatch(sim: Sim) -> None:
@@ -2119,16 +2129,14 @@ def _apply_perturbation(sim: Sim, perturb: Perturbation) -> None:
         raise InvalidForkError("Each held job needs one nonnegative start offset")
     indices: list[int] = []
     tenants: set[str] = set()
-    for job_id, offset in zip(perturb.job_ids, offsets, strict=True):
-        index = sim._job_index.get(job_id)
-        if index is None or _state(sim, index) is not JobState.RUNNING:
-            raise InvalidForkError("Every held job must be RUNNING at the fork")
+    for job_id in perturb.job_ids:
+        index = sim._job_index.get(job_id) if type(job_id) is int else None
+        if index is None:
+            raise InvalidForkError("Every held job must name a job of the run")
         job = sim._jobs[index]
         if job.tenant in tenants:
             raise InvalidForkError("At most one held job per tenant is allowed")
         tenants.add(job.tenant)
-        if int(sim._progress[index]) + offset >= job.service_ms:
-            raise InvalidForkError("A held job must have work left at its hold offset")
         indices.append(index)
     window_end = sim.now_ms + max(offsets) + perturb.duration_ms
     for event in sim._events.values():
@@ -2145,17 +2153,16 @@ def _apply_perturbation(sim: Sim, perturb: Perturbation) -> None:
             sim._hold_until[index] = start + perturb.duration_ms
             sim._hold_generation[index] += 1
         _invalidate(sim)
-        if offset == 0:
-            _start_hold(sim, index)
-        else:
-            _push(
-                sim,
-                start,
-                EventKind.HOLD_END,
-                sim._jobs[index].job_id,
-                generation=int(sim._hold_generation[index]),
-                cause=0,
-            )
+        # Every hold, including one at the fork instant, starts as an event at priority 13,
+        # after same-instant completions, so RUNNING-with-work-left is judged at its start.
+        _push(
+            sim,
+            start,
+            EventKind.HOLD_END,
+            sim._jobs[index].job_id,
+            generation=int(sim._hold_generation[index]),
+            cause=0,
+        )
 
 
 def _encode(value: object) -> bytes:
