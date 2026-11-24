@@ -23,9 +23,9 @@ from fairdr.core.engine import (
     Sim,
     _cause,
     _fits_power,
-    _gpu_w,
+    _placement,
     _power,
-    _projected_reserved,
+    _projected_admission,
     _view,
     create_sim,
     digest,
@@ -41,7 +41,7 @@ from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
 from fairdr.policies import baselines
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
-from fairdr.policies.common import projected_reserved_w
+from fairdr.policies.common import projected_admission_w
 from fairdr.policies.fairdr import FairDR
 from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
 
@@ -271,15 +271,17 @@ class EngineMachine(RuleBasedStateMachine):
         deadline = (
             self.sim.now_ms if self.sim._active is not None else self.sim._events[event_id].start_ms
         )
-        shared = projected_reserved_w(_view(self.sim), (), deadline_ms=deadline)
-        assert _projected_reserved(self.sim, deadline) == shared
+        view = _view(self.sim)
         target = self.sim._events[event_id].target_w
         for index, job in enumerate(self.sim._jobs):
             if observe_jobs(self.sim)[index].state not in (JobState.QUEUED, JobState.DEFERRED):
                 continue
-            per_gpu = max(_gpu_w(self.sim, index), self.sim.inputs.power.allocated_idle_w)
-            expected = shared + job.gpus * (per_gpu - self.sim.inputs.power.bare_idle_w) <= target
-            assert _fits_power(self.sim, index) is expected
+            placement = _placement(self.sim, index)
+            if placement is None:
+                continue
+            shared = projected_admission_w(view, job.job_id, placement, deadline_ms=deadline)
+            assert _projected_admission(self.sim, index, placement, deadline) == shared
+            assert _fits_power(self.sim, index, placement) is (shared <= target)
 
     @invariant()
     def the_twin_follows_the_same_trajectory(self) -> None:

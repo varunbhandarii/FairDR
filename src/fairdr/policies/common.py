@@ -155,6 +155,72 @@ def marginal_relief_w(
     return projection.evaluate(selected)[0] - projection.evaluate(selected | {job_id})[0]
 
 
+def projected_admission_w(
+    view: ClusterView,
+    job_id: int,
+    placement: Sequence[tuple[int, int]],
+    *,
+    deadline_ms: int,
+    selection: Sequence[int] = (),
+) -> int:
+    """Reserved facility draw at ``deadline_ms`` if ``job_id`` were admitted on ``placement``.
+
+    The engine's admission guard admits exactly when this is at most the current or
+    announced target. It starts from reserved draw less the release of every plan due by
+    the deadline and of every job in ``selection`` (paused hypothetically), adds the job's
+    running reservation on every placed slot not already reserved for it, and adds the
+    promised reserved draw of every OFF node it must wake. The drain rule then runs only
+    while the event is announced and not yet active: ON nodes in descending node ID, while
+    the projection exceeds the announced target, each drained only if it is empty after the
+    due pauses, holds no reservation and is not in ``placement``. An admission under an
+    active cap gets no drain credit, because drains then happen only after releases.
+    ``projected_reserved_w`` keeps its drain credit for pause selection.
+    """
+    projection = _Projection(view, deadline_ms)
+    selected = projection.selected(selection)
+    _require_int("job_id", job_id)
+    metadata = next((entry for entry in view.allocations if entry.job_id == job_id), None)
+    if metadata is None or job_id not in projection.jobs:
+        raise ValueError("The admitted job needs its live view and active-power metadata")
+    result = view.reserved_power_w - sum(projection._release_w(job) for job in sorted(selected))
+    by_node: dict[int, list[int]] = {}
+    for node_id, slot in placement:
+        node = projection.nodes.get(node_id)
+        if (
+            node is None
+            or node.tenant != projection.jobs[job_id].tenant
+            or not 0 <= slot < len(node.slot_job_ids)
+            or slot in by_node.get(node_id, ())
+            or node.slot_job_ids[slot] not in (None, *selected)
+            or node.slot_reserved_for[slot] not in (None, job_id)
+        ):
+            raise ValueError("Placement must name distinct free slots of the job's tenant")
+        by_node.setdefault(node_id, []).append(slot)
+    for node_id, slots in by_node.items():
+        node = projection.nodes[node_id]
+        increment = max(metadata.active_gpu_w, node.allocated_idle_w) - node.bare_idle_w
+        if node.state is NodeState.OFF:
+            promised = node.host_w + len(node.slot_job_ids) * node.bare_idle_w
+            result += max(node.waking_node_w, promised + len(slots) * increment)
+        else:
+            result += increment * sum(node.slot_reserved_for[slot] != job_id for slot in slots)
+    target = _projection_target(view, deadline_ms)
+    if view.drain_empty_nodes and view.cap_w is None and target is not None:
+        for node in sorted(view.nodes, key=lambda entry: entry.node_id, reverse=True):
+            if result <= target:
+                break
+            if (
+                node.node_id in by_node
+                or node.state is not NodeState.ON
+                or node.wake_reserved_for is not None
+                or any(owner is not None for owner in node.slot_reserved_for)
+            ):
+                continue
+            if {owner for owner in node.slot_job_ids if owner is not None}.issubset(selected):
+                result -= node.host_w + len(node.slot_job_ids) * node.bare_idle_w
+    return result
+
+
 def _estimated_cost(
     job: JobView, view: ClusterView, deadline_ms: int, *, fallback: bool
 ) -> tuple[int, int, int]:
@@ -253,33 +319,33 @@ def _blocked_head(job: JobView, view: ClusterView, deadline_ms: int) -> JobView 
     if not queued:
         return None
     head = min(queued, key=lambda entry: (entry.submit_ms, entry.job_id))
-    metadata = next((a for a in view.allocations if a.job_id == head.job_id), None)
-    if metadata is None:
+    if not any(entry.job_id == head.job_id for entry in view.allocations):
         raise ValueError("Queue-aware scoring needs active-power metadata for the queue head")
     projection = _Projection(view, deadline_ms)
     selected = projection.selected((job.job_id,))
-    admitted, drained = projection.evaluate(selected)
     nodes = sorted(
         (node for node in view.nodes if node.tenant == head.tenant), key=lambda node: node.node_id
     )
-    own = sum(node.slot_reserved_for.count(head.job_id) for node in nodes)
-    if own == head.gpus:
-        return head if admitted > cap else None
-    placement = _head_placement(
-        head.gpus, head.job_id, nodes, selected, drained, view.drain_empty_nodes
+    reserved = tuple(
+        (node.node_id, slot)
+        for node in nodes
+        for slot, owner in enumerate(node.slot_reserved_for)
+        if owner == head.job_id
     )
-    if placement is None:
-        return None
-    for node, slots, wakes in placement:
-        active = max(metadata.active_gpu_w, node.allocated_idle_w)
-        if wakes:
-            promised = node.host_w + len(node.slot_job_ids) * node.bare_idle_w
-            promised += len(slots) * (active - node.bare_idle_w)
-            admitted += max(node.waking_node_w, promised)
-        else:
-            admitted += sum(node.slot_reserved_for[slot] is None for slot in slots) * (
-                active - node.bare_idle_w
-            )
+    if len(reserved) == head.gpus:
+        placement: tuple[tuple[int, int], ...] = reserved
+    else:
+        # Only an OFF node must wake: a placement keeps its node ON, so the drain rule of
+        # projected_admission_w never drains a node the head occupies.
+        chosen = _head_placement(
+            head.gpus, head.job_id, nodes, selected, set(), view.drain_empty_nodes
+        )
+        if chosen is None:
+            return None
+        placement = tuple((node.node_id, slot) for node, slots, _ in chosen for slot in slots)
+    admitted = projected_admission_w(
+        view, head.job_id, placement, deadline_ms=deadline_ms, selection=(job.job_id,)
+    )
     return head if admitted > cap else None
 
 

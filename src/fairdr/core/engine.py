@@ -938,7 +938,7 @@ def _dispatch(sim: Sim) -> None:
                     )
                     _rejection(sim, index, reason)
                 sim._resume_requests.append(job_id)
-            elif not _fits_power(sim, index):
+            elif not _fits_power(sim, index, allocation):
                 _rejection(sim, index, TransitionReason.OVER_POWER)
                 sim._resume_requests.append(job_id)
             else:
@@ -964,7 +964,7 @@ def _dispatch(sim: Sim) -> None:
                             TransitionReason.DEFERRAL_RECONSIDERED,
                             cause=_cause(sim),
                         )
-                    elif not _fits_power(sim, index):
+                    elif not _fits_power(sim, index, allocation):
                         break
                     else:
                         _close_charge(sim, index)
@@ -993,7 +993,7 @@ def _dispatch(sim: Sim) -> None:
                     else:
                         _rejection(sim, index, TransitionReason.NO_RESOURCES)
                     break
-                if not _fits_power(sim, index):
+                if not _fits_power(sim, index, allocation):
                     cause = _cause(sim)
                     if cause is not None:
                         _change(
@@ -1308,10 +1308,9 @@ def _request_wake(sim: Sim, index: int) -> bool:
         },
         key=lambda node_index: sim._nodes[node_index].node_id,
     )
-    if not waking:
+    if not waking or not _wake_fits(sim, index, reservation):
         return False
     touched = {sim._node_index[node_id] for node_id, _ in reservation}
-    before_states = {node_index: int(sim._node_state[node_index]) for node_index in waking}
     with _write(
         sim._slot_reserved,
         sim._wake_reserved_for,
@@ -1327,33 +1326,6 @@ def _request_wake(sim: Sim, index: int) -> bool:
             sim._node_generation[node_index] += 1
     sim._wake_jobs[job.job_id] = reservation
     _refresh_nodes(sim, touched)
-    event_id = _cause(sim)
-    target = None if event_id is None else sim._events[event_id].target_w
-    deadline = (
-        sim.now_ms
-        if sim._active is not None or event_id is None
-        else sim._events[event_id].start_ms
-    )
-    if target is not None and (
-        (sim._active is not None and _power(sim) > target)
-        or _projected_reserved(sim, deadline) > target
-    ):
-        with _write(
-            sim._slot_reserved,
-            sim._wake_reserved_for,
-            sim._node_state,
-            sim._node_generation,
-        ):
-            for node_id, slot in reservation:
-                node_index = sim._node_index[node_id]
-                sim._slot_reserved[node_index, slot] = -1
-                sim._wake_reserved_for[node_index] = -1
-            for node_index, state_code in before_states.items():
-                sim._node_state[node_index] = state_code
-                sim._node_generation[node_index] += 1
-        sim._wake_jobs.pop(job.job_id, None)
-        _refresh_nodes(sim, touched)
-        return False
     for node_index in waking:
         node = sim._nodes[node_index]
         _nonjob(sim, TransitionReason.WAKE_STARTED, node_id=node.node_id)
@@ -1561,47 +1533,93 @@ def _cause(sim: Sim) -> int | None:
     return sim._active if sim._active is not None else sim._announced
 
 
-def _projected_reserved(sim: Sim, deadline_ms: int) -> int:
-    projected = _power(sim, True)
-    selected = {plan.job_id for plan in sim._plans.values() if plan.deadline_ms <= deadline_ms}
-    for job_id in selected:
-        index = sim._job_index[job_id]
-        per_gpu = max(_gpu_w(sim, index), sim.inputs.power.allocated_idle_w)
-        projected -= len(sim._allocations[index]) * (per_gpu - sim.inputs.power.bare_idle_w)
-    if not sim.inputs.power.drain_empty_nodes:
-        return projected
+def _admission_guard(sim: Sim) -> tuple[int, int] | None:
+    """(deadline, target) of the announced or active event, or None outside events."""
     event_id = _cause(sim)
     if event_id is None:
+        return None
+    event = sim._events[event_id]
+    return (sim.now_ms if sim._active is not None else event.start_ms), event.target_w
+
+
+def _projected_admission(sim: Sim, index: int, placement: Allocation, deadline_ms: int) -> int:
+    """Reserved draw at ``deadline_ms`` if job ``index`` were admitted on ``placement``.
+
+    Mirrors ``fairdr.policies.common.projected_admission_w`` on the engine's running totals:
+    reserved draw less the release of plans due by the deadline, plus the job's increment
+    on every placed slot not already reserved for it and the promised draw of every OFF
+    node it must wake. Drains are credited only while the event is announced and not yet
+    active, in descending node ID while the projection exceeds the target, and never for a
+    node of ``placement``; an active cap drains only after releases.
+    """
+    model, job = sim.inputs.power, sim._jobs[index]
+    projected = _power(sim, True)
+    due = {plan.job_id for plan in sim._plans.values() if plan.deadline_ms <= deadline_ms}
+    for job_id in due:
+        held = sim._job_index[job_id]
+        per_gpu = max(_gpu_w(sim, held), model.allocated_idle_w)
+        projected -= len(sim._allocations[held]) * (per_gpu - model.bare_idle_w)
+    increment = max(_gpu_w(sim, index), model.allocated_idle_w) - model.bare_idle_w
+    by_node: dict[int, list[int]] = {}
+    for node_id, slot in placement:
+        by_node.setdefault(sim._node_index[node_id], []).append(slot)
+    for node_index, slots in by_node.items():
+        if _nstate(sim, node_index) is NodeState.OFF:
+            node = sim._nodes[node_index]
+            promised = model.host_w + node.gpu_count * model.bare_idle_w + len(slots) * increment
+            projected += max(model.waking_node_w, promised)
+        else:
+            projected += increment * sum(
+                int(sim._slot_reserved[node_index, slot]) != job.job_id for slot in slots
+            )
+    event_id = _cause(sim)
+    if sim._active is not None or event_id is None or not model.drain_empty_nodes:
         return projected
     target = sim._events[event_id].target_w
     for node_index in sorted(
-        range(len(sim._nodes)),
-        key=lambda value: sim._nodes[value].node_id,
-        reverse=True,
+        range(len(sim._nodes)), key=lambda value: sim._nodes[value].node_id, reverse=True
     ):
-        if projected <= target or _nstate(sim, node_index) is not NodeState.ON:
+        if projected <= target:
+            break
+        if node_index in by_node or _nstate(sim, node_index) is not NodeState.ON:
             continue
         node = sim._nodes[node_index]
         owners = {
             int(owner) for owner in sim._node_slots[node_index, : node.gpu_count] if owner >= 0
         }
-        if owners.issubset(selected) and not np.any(
+        if owners.issubset(due) and not np.any(
             sim._slot_reserved[node_index, : node.gpu_count] >= 0
         ):
-            projected -= sim.inputs.power.host_w + node.gpu_count * sim.inputs.power.bare_idle_w
+            projected -= model.host_w + node.gpu_count * model.bare_idle_w
     return projected
 
 
-def _fits_power(sim: Sim, index: int) -> bool:
-    event_id = _cause(sim)
-    if event_id is None:
+def _fits_power(sim: Sim, index: int, placement: Allocation) -> bool:
+    """Admission guard for job ``index`` on ``placement`` against the current/announced cap."""
+    guard = _admission_guard(sim)
+    if guard is None:
         return True
-    deadline = sim.now_ms if sim._active is not None else sim._events[event_id].start_ms
-    projected = _projected_reserved(sim, deadline)
-    if sim._jobs[index].job_id not in sim._wake_jobs:
-        per_gpu = max(_gpu_w(sim, index), sim.inputs.power.allocated_idle_w)
-        projected += sim._jobs[index].gpus * (per_gpu - sim.inputs.power.bare_idle_w)
-    return projected <= sim._events[event_id].target_w
+    deadline, target = guard
+    return _projected_admission(sim, index, placement, deadline) <= target
+
+
+def _wake_fits(sim: Sim, index: int, reservation: Allocation) -> bool:
+    """A wake must fit both its actual waking draw (under an active cap) and its reservation."""
+    guard = _admission_guard(sim)
+    if guard is None:
+        return True
+    _, target = guard
+    waking = {
+        node_id
+        for node_id, _ in reservation
+        if _nstate(sim, sim._node_index[node_id]) is NodeState.OFF
+    }
+    if (
+        sim._active is not None
+        and _power(sim) + len(waking) * sim.inputs.power.waking_node_w > target
+    ):
+        return False
+    return _fits_power(sim, index, reservation)
 
 
 def _view(sim: Sim) -> ClusterView:
