@@ -1,7 +1,7 @@
 import pytest
 
 from fairdr.workload.attributes import (
-    phase3_predicted_service_ms,
+    scenario_predicted_service_ms,
     within_100_percent_share,
 )
 
@@ -10,7 +10,7 @@ from fairdr.workload.attributes import (
 def test_supported_prediction_error_levels(error_percent):
     actual = 10000
 
-    predicted = phase3_predicted_service_ms(
+    predicted = scenario_predicted_service_ms(
         job_id=42,
         service_ms=actual,
         root_seed=1,
@@ -27,7 +27,7 @@ def test_supported_prediction_error_levels(error_percent):
 @pytest.mark.parametrize("error_percent", [-1, 5, 20, 75, 101])
 def test_unsupported_prediction_error_levels(error_percent):
     with pytest.raises(ValueError, match="error_percent"):
-        phase3_predicted_service_ms(
+        scenario_predicted_service_ms(
             job_id=42,
             service_ms=10000,
             root_seed=1,
@@ -38,17 +38,17 @@ def test_unsupported_prediction_error_levels(error_percent):
 def test_prediction_is_independent_of_call_order():
     jobs = [11, 22, 33, 44]
 
-    forward = {job: phase3_predicted_service_ms(job, 10000, 7, 50) for job in jobs}
+    forward = {job: scenario_predicted_service_ms(job, 10000, 7, 50) for job in jobs}
 
-    reverse = {job: phase3_predicted_service_ms(job, 10000, 7, 50) for job in reversed(jobs)}
+    reverse = {job: scenario_predicted_service_ms(job, 10000, 7, 50) for job in reversed(jobs)}
 
     assert forward == reverse
 
 
 @pytest.mark.parametrize("state", ["CANCELLED", "FAILED"])
 def test_early_termination_is_deterministic(state):
-    first = phase3_predicted_service_ms(42, 10000, 1, 50, state)
-    second = phase3_predicted_service_ms(42, 10000, 1, 50, state)
+    first = scenario_predicted_service_ms(42, 10000, 1, 50, state)
+    second = scenario_predicted_service_ms(42, 10000, 1, 50, state)
 
     assert first == second
     assert first > 0
@@ -63,15 +63,15 @@ def test_accuracy_metric_rejects_invalid_inputs():
 
 
 def test_oracle_and_determinism():
-    assert phase3_predicted_service_ms(42, 10000, 1, 0, "FAILED") == 10000
-    assert phase3_predicted_service_ms(42, 10000, 1, 50) == phase3_predicted_service_ms(
+    assert scenario_predicted_service_ms(42, 10000, 1, 0, "FAILED") == 10000
+    assert scenario_predicted_service_ms(42, 10000, 1, 50) == scenario_predicted_service_ms(
         42, 10000, 1, 50
     )
 
 
 def test_early_termination_increases_estimate():
-    normal = phase3_predicted_service_ms(42, 10000, 1, 50)
-    cancelled = phase3_predicted_service_ms(42, 10000, 1, 50, "CANCELLED")
+    normal = scenario_predicted_service_ms(42, 10000, 1, 50)
+    cancelled = scenario_predicted_service_ms(42, 10000, 1, 50, "CANCELLED")
     assert cancelled >= normal
 
 
@@ -131,4 +131,4 @@ def test_prediction_error_config_reaches_adapter(tmp_path):
     jobs = adapter.load(workload_path, root_seed=config.root_seed)
 
     assert len(jobs) == 1
-    assert jobs[0].predicted_service_ms == phase3_predicted_service_ms(42, 10000, 7, 50)
+    assert jobs[0].predicted_service_ms == scenario_predicted_service_ms(42, 10000, 7, 50)

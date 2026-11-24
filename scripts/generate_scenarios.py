@@ -1,6 +1,6 @@
-"""Generate D31 scenario variants from local materialized workload CSVs.
+"""Generate the workload scenario variants from local materialized workload CSVs.
 
-Example: uv run python scripts/generate_phase3_scenarios.py --full-csv data/interim/venus_full.csv
+Example: uv run python scripts/generate_scenarios.py --full-csv data/interim/venus_full.csv
 """
 
 import argparse
@@ -28,7 +28,7 @@ def rows_from_csv(path: Path) -> list[dict[str, str]]:
 def derive_topology(rows: list[dict[str, str]], gpus_per_node: int = 8) -> dict:
     """Derive whole-node capacity from max per-tenant recorded GPU concurrency proxy.
 
-    This is an explicit fallback; confirm quotas against the team's official quota table
+    This is an explicit fallback; confirm quotas against the recorded quota table
     before using generated scenarios for scientific results.
     """
     maxima: dict[str, int] = defaultdict(int)
@@ -57,7 +57,7 @@ def generate(full_csv: Path, *, quota_yaml: Path | None = None) -> list[Path]:
     full = rows_from_csv(full_csv)
     sample = yaml.safe_load(SAMPLE_CONFIG.read_text(encoding="utf-8"))
     if quota_yaml is None:
-        raise ValueError("Provide --quota-yaml with the team's approved 15-tenant quota table")
+        raise ValueError("Provide --quota-yaml with the 15-tenant quota topology")
     quotas = yaml.safe_load(quota_yaml.read_text(encoding="utf-8"))
     topology = quotas["topology"] if "topology" in quotas else quotas
     all_tenants = {row["tenant"] for row in full}
@@ -67,10 +67,10 @@ def generate(full_csv: Path, *, quota_yaml: Path | None = None) -> list[Path]:
             f"Quota table mismatch: missing={all_tenants - defined}, extra={defined - all_tenants}"
         )
     if topology["gpus_per_node"] != 8 or len(topology["tenants"]) != 15:
-        raise ValueError("Approved full-window topology must have 15 tenants and 8 GPUs/node")
+        raise ValueError("The full-window topology must have 15 tenants and 8 GPUs per node")
     node_ids = [node for tenant in topology["tenants"] for node in tenant["node_ids"]]
     if len(node_ids) != 135 or sorted(node_ids) != list(range(135)):
-        raise ValueError("Approved full-window topology must have exactly nodes 0..134")
+        raise ValueError("The full-window topology must have exactly nodes 0..134")
     if any(tenant["quota_gpus"] != 8 * len(tenant["node_ids"]) for tenant in topology["tenants"]):
         raise ValueError("Tenant GPU quotas must equal eight times their node counts")
     top5 = {tenant["tenant"] for tenant in sample["topology"]["tenants"]}

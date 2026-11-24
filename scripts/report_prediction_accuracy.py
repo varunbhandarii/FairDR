@@ -1,8 +1,4 @@
-"""Report deterministic D28 prediction accuracy for each supported error level.
-
-The report describes the *current* injector implementation; it does not validate
-an unratified heavy-tail mixture or early-termination distribution.
-"""
+"""Report deterministic prediction accuracy for each supported error level."""
 
 import argparse
 import csv
@@ -10,7 +6,7 @@ from pathlib import Path
 
 from fairdr.workload.attributes import (
     PREDICTION_LEVELS,
-    phase3_predicted_service_ms,
+    scenario_predicted_service_ms,
     within_100_percent_share,
 )
 
@@ -27,7 +23,7 @@ def report(workload: Path, seed: int) -> list[dict[str, int | float]]:
     results = []
     for level in PREDICTION_LEVELS:
         pairs = [
-            (service, phase3_predicted_service_ms(job_id, service, seed, level, state))
+            (service, scenario_predicted_service_ms(job_id, service, seed, level, state))
             for job_id, service, state in jobs
         ]
         results.append(

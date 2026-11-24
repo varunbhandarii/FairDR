@@ -2,7 +2,7 @@
 
 import csv
 
-from scripts.report_phase3_predictions import report
+from scripts.report_prediction_accuracy import report
 
 
 def test_report_levels_and_oracle(tmp_path):

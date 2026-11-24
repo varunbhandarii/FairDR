@@ -1,16 +1,15 @@
-from fairdr.workload.phase3_calendar import sweep_grid, weekday_cluster_calendar
+from fairdr.workload.events import sweep_grid, weekday_cluster_calendar
 
 
-def test_calendar_and_grid():
+def test_default_calendar_has_six_ordered_events_and_a_400_cell_grid():
     events = weekday_cluster_calendar(first_weekday=1, days_in_window=26)
     assert len(events) == 6
     assert len(sweep_grid()) == 400
     assert all(a.end_ms <= b.notice_ms for a, b in zip(events, events[1:], strict=False))
 
 
-def test_phase3_calendar_ten_weekday_events() -> None:
-    from fairdr.workload.events import DAY_MS
-    from fairdr.workload.phase3_calendar import weekday_cluster_calendar
+def test_ten_events_form_two_five_weekday_clusters() -> None:
+    from fairdr.workload.events import DAY_MS, weekday_cluster_calendar
 
     events = weekday_cluster_calendar(
         first_weekday=0,
@@ -27,7 +26,7 @@ def test_phase3_calendar_ten_weekday_events() -> None:
     )
 
 
-def test_phase3_calibration_uses_pre_event_power() -> None:
+def test_targets_use_reference_power_before_each_event() -> None:
     from dataclasses import dataclass
 
     from fairdr.workload.events import EventTime, calibrate_targets
@@ -71,13 +70,13 @@ def test_phase3_calibration_uses_pre_event_power() -> None:
     ]
 
 
-def test_phase3_calibration_rejects_incompatible_horizon(tmp_path):
-    """Reject reference runs whose horizon differs from Phase 3."""
+def test_reference_loader_rejects_incompatible_horizon(tmp_path):
+    """Reject reference runs whose horizon differs from the expected one."""
     import json
 
     import pytest
 
-    from scripts.calibrate_phase3 import load_reference
+    from scripts.calibrate_events import load_reference
 
     run_dir = tmp_path / "reference" / "run_001"
     run_dir.mkdir(parents=True)
@@ -109,13 +108,13 @@ def test_phase3_calibration_rejects_incompatible_horizon(tmp_path):
         )
 
 
-def test_phase3_calibration_rejects_wrong_topology(tmp_path):
+def test_reference_loader_rejects_wrong_topology(tmp_path):
     """A matching seed and horizon must not bypass topology validation."""
     import json
 
     import pytest
 
-    from scripts.calibrate_phase3 import load_reference
+    from scripts.calibrate_events import load_reference
 
     reference_root = tmp_path / "references"
     run_dir = reference_root / "wrong_topology"
@@ -168,13 +167,13 @@ def test_phase3_calibration_rejects_wrong_topology(tmp_path):
         )
 
 
-def test_phase3_calibration_rejects_wrong_workload_hash(tmp_path):
+def test_reference_loader_rejects_wrong_workload_hash(tmp_path):
     """Reject a reference whose workload hash does not match."""
     import json
 
     import pytest
 
-    from scripts.calibrate_phase3 import load_reference
+    from scripts.calibrate_events import load_reference
 
     reference_root = tmp_path / "references"
     run_dir = reference_root / "wrong_hash"
@@ -227,11 +226,11 @@ def test_phase3_calibration_rejects_wrong_workload_hash(tmp_path):
         )
 
 
-def test_phase3_calibration_accepts_valid_reference(tmp_path):
+def test_reference_loader_accepts_valid_reference(tmp_path):
     """Load a reference with matching seed, horizon, config and hash."""
     import json
 
-    from scripts.calibrate_phase3 import load_reference
+    from scripts.calibrate_events import load_reference
 
     reference_root = tmp_path / "references"
     run_dir = reference_root / "valid_reference"
@@ -288,11 +287,11 @@ def test_phase3_calibration_accepts_valid_reference(tmp_path):
     assert transitions[1].power_after_w == 90000
 
 
-def test_phase3_calibration_accepts_reference_without_expected_config(tmp_path):
+def test_reference_loader_accepts_reference_without_expected_config(tmp_path):
     """A valid reference should load without an expected configuration."""
     import json
 
-    from scripts.calibrate_phase3 import load_reference
+    from scripts.calibrate_events import load_reference
 
     reference_root = tmp_path / "references"
     run_dir = reference_root / "valid_reference"

@@ -1,4 +1,4 @@
-"""Calibrate Phase 3 weekday-cluster events from zero-event reference runs."""
+"""Calibrate weekday-cluster event targets from zero-event reference runs."""
 
 import argparse
 import csv
@@ -7,8 +7,11 @@ import json
 from pathlib import Path
 from types import SimpleNamespace
 
-from fairdr.workload.events import calibrate_targets, write_calibrated_events_csv
-from fairdr.workload.phase3_calendar import weekday_cluster_calendar
+from fairdr.workload.events import (
+    calibrate_targets,
+    weekday_cluster_calendar,
+    write_calibrated_events_csv,
+)
 
 DAY_MS = 86_400_000
 
@@ -101,18 +104,18 @@ def main() -> None:
     parser.add_argument(
         "--references",
         type=Path,
-        default=Path("data/results/phase3_reference"),
+        default=Path("data/results"),
     )
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("data/interim/events_phase3.csv"),
+        default=Path("data/interim/events_calibrated.csv"),
     )
     parser.add_argument(
         "--config",
         type=Path,
         required=True,
-        help="Expected Phase 3 reference-run YAML configuration",
+        help="Run configuration the zero-event references were made with",
     )
     parser.add_argument("--seeds", type=int, default=30)
     parser.add_argument("--days", type=int, default=26)

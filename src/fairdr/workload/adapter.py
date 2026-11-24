@@ -1,13 +1,14 @@
 """Convert materialized Helios slices into immutable simulator JobSpec records."""
 
 import csv
+from decimal import Decimal
 from pathlib import Path
 
 from fairdr.config import CheckpointConfig, WorkloadConfig
 from fairdr.model.inputs import JobSpec
 from fairdr.workload.attributes import (
     job_power_permille,
-    phase3_predicted_service_ms,
+    scenario_predicted_service_ms,
     tenant_priority,
 )
 
@@ -33,8 +34,10 @@ class HeliosSliceAdapter:
             raise ValueError("Tenant GPU quotas must be positive")
         if prediction_error_percent not in (0, 10, 25, 50, 100):
             raise ValueError("Unsupported prediction error level")
-        self.workload = workload if workload is not None else WorkloadConfig(
-            prediction_error=prediction_error_percent / 100
+        self.workload = (
+            workload
+            if workload is not None
+            else WorkloadConfig(prediction_error=Decimal(prediction_error_percent) / 100)
         )
         self.prediction_error_percent = int(self.workload.prediction_error * 100)
         self.quotas = dict(quotas) if quotas is not None else None
@@ -98,7 +101,7 @@ class HeliosSliceAdapter:
                             user=row["user"],
                             submit_ms=submit_ms,
                             service_ms=service_ms,
-                            predicted_service_ms=phase3_predicted_service_ms(
+                            predicted_service_ms=scenario_predicted_service_ms(
                                 job_id,
                                 service_ms,
                                 root_seed,

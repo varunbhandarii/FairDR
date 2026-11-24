@@ -54,7 +54,7 @@ def predicted_service_ms(
     return max(1, round(service_ms * math.exp(-(sigma**2) / 2 + sigma * z)))
 
 
-def phase3_predicted_service_ms(
+def scenario_predicted_service_ms(
     job_id: int,
     service_ms: int,
     root_seed: int,
@@ -65,7 +65,7 @@ def phase3_predicted_service_ms(
     heavy_tail: bool = False,
     early_termination: bool = False,
 ) -> int:
-    """Materialize deterministic D28 predictions using independent keyed streams.
+    """Materialize one job's prediction for a scenario from independent keyed streams.
 
     The early-termination scenario models CANCELLED/FAILED jobs with true
     service divided by a uniform fraction; it does not compound lognormal error.
