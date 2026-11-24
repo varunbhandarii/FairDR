@@ -409,8 +409,15 @@ def check_view(view: ClusterView) -> None:
     _require(len(planned) == len(set(planned)), "One plan per job")
     for plan in view.pause_plans:
         job = jobs.get(plan.job_id)
+        # A job released early by a reused periodic checkpoint keeps its plan until the
+        # deadline is audited.
         _require(
-            job is not None and job.state in ALLOCATED, f"Plan for {plan.job_id} needs a live gang"
+            job is not None
+            and (
+                job.state in ALLOCATED
+                or (job.state is JobState.PAUSED and job.state_enter_ms < plan.deadline_ms)
+            ),
+            f"Plan for {plan.job_id} needs a live gang or an early pause",
         )
         assert job is not None and event is not None
         _require(plan.cause_event_id == event.event_id, f"Plan for {plan.job_id} cause")

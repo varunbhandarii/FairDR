@@ -770,7 +770,10 @@ def _pause_saved(sim: Sim, index: int, event_id: int) -> None:
     )
     _drain_empty(sim)
     _open_charge(sim, index, "pause", event_id)
-    if sim._jobs[index].job_id in sim._plans:
+    plan = sim._plans.get(sim._jobs[index].job_id)
+    # A job released early by a reused checkpoint keeps its plan, and so cannot resume,
+    # until its pause deadline is audited.
+    if plan is not None and plan.deadline_ms <= sim.now_ms:
         _drop_plan(sim, index, TransitionReason.PLAN_DEADLINE_AUDITED)
     _request_dispatch(sim)
 
@@ -781,6 +784,7 @@ def _pause_deadline(sim: Sim, job_id: int, event_id: int) -> None:
     if state is JobState.PAUSED:
         if job_id in sim._plans:
             _drop_plan(sim, index, TransitionReason.PLAN_DEADLINE_AUDITED)
+            _request_dispatch(sim)
         return
     if state not in _ALLOCATED:
         if job_id in sim._plans:
@@ -930,6 +934,9 @@ def _dispatch(sim: Sim) -> None:
         for job_id in requests:
             index = sim._job_index[job_id]
             if _state(sim, index) is not JobState.PAUSED:
+                continue
+            if job_id in sim._plans:  # released early; its deadline is not yet audited
+                sim._resume_requests.append(job_id)
                 continue
             allocation = _placement(sim, index)
             if allocation is None and _request_wake(sim, index):
