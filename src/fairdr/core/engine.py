@@ -167,6 +167,11 @@ class Sim:
         self._version = 0
         self._view_cache_version = -1
         self._view_cache: ClusterView | None = None
+        # Chained BLAKE2b over the records folded so far, in record_id order, and how many
+        # transitions, charges and violations it covers; the inputs' digest is memoized.
+        self._log_hash = bytes(32)
+        self._log_cursor: tuple[int, int, int] = (0, 0, 0)
+        self._identity: bytes | None = None
 
 
 class Snapshot:
@@ -2067,7 +2072,12 @@ def _clone(source: Sim) -> Sim:
 
 
 def snapshot(sim: Sim) -> Snapshot:
-    """Copy mutable state without changing the source simulation."""
+    """Copy mutable state without changing the source simulation.
+
+    The source's pending records are folded into its chained log hash first (a memo that
+    never changes a digest value), so every branch of the snapshot digests only its own
+    records."""
+    _fold_log(sim)
     return Snapshot(_clone(sim))
 
 
@@ -2157,17 +2167,40 @@ def _apply_perturbation(sim: Sim, perturb: Perturbation) -> None:
         )
 
 
+_ENCODED_ENUMS: dict[Enum, bytes] = {}
+_DATACLASS_SHAPES: dict[type, tuple[bytes, tuple[tuple[str, bytes], ...]]] = {}
+
+
 def _encode(value: object) -> bytes:
+    kind = type(value)
+    # Exact-type fast paths; subclasses (bool, IntEnum, StrEnum) take the general checks.
+    if kind is int:
+        data = str(value).encode()
+        return b"i" + len(data).to_bytes(8, "big") + data
+    if kind is tuple or kind is list:
+        parts = [_encode(item) for item in cast(Sequence[object], value)]
+        return (
+            b"l"
+            + len(parts).to_bytes(8, "big")
+            + b"".join(len(part).to_bytes(8, "big") + part for part in parts)
+        )
+    if kind is str:
+        data = cast(str, value).encode("utf-8")
+        return b"s" + len(data).to_bytes(8, "big") + data
     if value is None:
         return b"n"
     if isinstance(value, bool):
         return b"b1" if value else b"b0"
     if isinstance(value, Enum):
-        return (
-            b"e"
-            + _encode(type(value).__module__ + "." + type(value).__qualname__)
-            + _encode(value.value)
-        )
+        encoded = _ENCODED_ENUMS.get(value)
+        if encoded is None:
+            encoded = (
+                b"e"
+                + _encode(type(value).__module__ + "." + type(value).__qualname__)
+                + _encode(value.value)
+            )
+            _ENCODED_ENUMS[value] = encoded
+        return encoded
     if isinstance(value, int):
         data = str(value).encode()
         return b"i" + len(data).to_bytes(8, "big") + data
@@ -2188,27 +2221,37 @@ def _encode(value: object) -> bytes:
             + _encode(type(value).__module__ + "." + type(value).__qualname__)
             + _encode(value.model_dump(mode="python"))
         )
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        fields = tuple(
-            (field.name, getattr(value, field.name)) for field in dataclasses.fields(value)
-        )
-        return (
-            b"d"
-            + _encode(type(value).__module__ + "." + type(value).__qualname__)
-            + _encode(fields)
-        )
+    shape = _DATACLASS_SHAPES.get(kind)
+    if shape is None and dataclasses.is_dataclass(value) and not isinstance(value, type):
+        # The bytes of _encode(tuple((name, field value) pairs)), with each pair's head
+        # (list tag, length 2, encoded name) computed once per class.
+        heads = []
+        for field in dataclasses.fields(value):
+            name = _encode(field.name)
+            heads.append(
+                (field.name, b"l" + (2).to_bytes(8, "big") + len(name).to_bytes(8, "big") + name)
+            )
+        shape = (b"d" + _encode(kind.__module__ + "." + kind.__qualname__), tuple(heads))
+        _DATACLASS_SHAPES[kind] = shape
+    if shape is not None:
+        pairs = []
+        for name, head in shape[1]:
+            item = _encode(getattr(value, name))
+            pair = head + len(item).to_bytes(8, "big") + item
+            pairs.append(len(pair).to_bytes(8, "big") + pair)
+        return shape[0] + b"l" + len(pairs).to_bytes(8, "big") + b"".join(pairs)
     if isinstance(value, (tuple, list)):
-        parts = tuple(_encode(item) for item in value)
-        return (
-            b"l"
-            + len(parts).to_bytes(8, "big")
-            + b"".join(len(part).to_bytes(8, "big") + part for part in parts)
-        )
+        return _encode(list(cast(Sequence[object], value)))
     if isinstance(value, (set, frozenset)):
-        return _encode(tuple(sorted(_encode(item) for item in value)))
+        return _encode(tuple(sorted(_encode(item) for item in cast(set[object], value))))
     if isinstance(value, dict):
         return b"m" + _encode(
-            tuple(sorted((_encode(key), _encode(item)) for key, item in value.items()))
+            tuple(
+                sorted(
+                    (_encode(key), _encode(item))
+                    for key, item in cast(dict[object, object], value).items()
+                )
+            )
         )
     slots = getattr(type(value), "__slots__", ())
     if slots:
@@ -2221,61 +2264,60 @@ def _encode(value: object) -> bytes:
     raise TypeError(f"Cannot encode {type(value).__qualname__}")
 
 
-def digest(sim: Sim) -> bytes:
-    """Return a 32-byte BLAKE2b digest of complete canonical continuation state."""
-    extended_reasons = {
-        TransitionReason.PERIODIC_CHECKPOINT_STARTED,
-        TransitionReason.NODE_DRAINED,
-        TransitionReason.WAKE_STARTED,
-        TransitionReason.WAKE_COMPLETED,
-        TransitionReason.WAKE_CANCELLED,
-        TransitionReason.HOLD_STARTED,
-        TransitionReason.HOLD_ENDED,
-    }
-    extended = (
-        sim.inputs.power.drain_empty_nodes
-        or any(job.ckpt_interval_ms is not None for job in sim._jobs)
-        or bool(sim._wake_jobs)
-        or bool(np.any(sim._hold_until >= 0))
-        or any(record.reason in extended_reasons for record in sim._transitions)
+def _fold_log(sim: Sim) -> None:
+    """Fold the records appended since the last fold into the chained log hash (R24).
+
+    Each record, in record_id order across transitions, charges and violations, updates
+    the chain as ``h = BLAKE2b(h || encode(record))``. Folding is a memo: the hash depends
+    only on the record sequence, never on when it is folded."""
+    transitions, charges, violations = sim._log_cursor
+    pending = sorted(
+        (
+            *sim._transitions[transitions:],
+            *sim._charges[charges:],
+            *sim._violations[violations:],
+        ),
+        key=lambda record: record.record_id,
     )
-    legacy_array_names = {
-        "_state",
-        "_state_enter",
-        "_progress",
-        "_saved",
-        "_executed",
-        "_rollback",
-        "_first_start",
-        "_finish",
-        "_generation",
-        "_plan_generation",
-        "_checkpoint_end",
-        "_pending_checkpoint",
-        "_pause_deadline",
-        "_pause_event",
-        "_pause_time",
-        "_node_slots",
-        "_node_state",
-    }
+    if not pending:
+        return
+    chained = sim._log_hash
+    for record in pending:
+        chained = hashlib.blake2b(
+            chained + _encode(record), digest_size=32, person=b"fairdr-log-v1"
+        ).digest()
+    sim._log_hash = chained
+    sim._log_cursor = (len(sim._transitions), len(sim._charges), len(sim._violations))
+
+
+def digest(sim: Sim) -> bytes:
+    """Return a 32-byte BLAKE2b digest of complete canonical continuation state.
+
+    The log enters through its chained hash, so the cost grows with the records appended
+    since the last digest or snapshot, not with the whole history; the immutable inputs and
+    bound policy enter through a memoized digest of their own."""
+    _fold_log(sim)
+    if sim._identity is None:
+        sim._identity = hashlib.blake2b(
+            _encode((sim.inputs, sim.policy.name, sim.policy, sim._arrivals)),
+            digest_size=32,
+            person=b"fairdr-inputs-v1",
+        ).digest()
     arrays = tuple(
         (name, value)
         for name, value in sorted(sim.__dict__.items())
-        if isinstance(value, np.ndarray) and (extended or name in legacy_array_names)
+        if isinstance(value, np.ndarray)
     )
     live_heap = tuple(sorted(entry for entry in sim._heap if _live(sim, entry)))
-    legacy_value = (
-        1,
+    value = (
+        3,
+        sim._identity,
         sim.now_ms,
         sim.energy_mj,
-        sim.inputs,
-        sim.policy.name,
-        sim.policy,
         sim.policy_state,
         arrays,
         tuple(sim._allocations),
         live_heap,
-        sim._arrivals,
         sim._arrival_cursor,
         sim._next_seq,
         sim._announced,
@@ -2288,22 +2330,12 @@ def digest(sim: Sim) -> bytes:
         tuple(sim._completions),
         sim._tenant_usage,
         sim._open_charges,
-        tuple(sim._transitions),
-        tuple(sim._charges),
-        tuple(sim._violations),
         sim._next_record,
         sim._violation,
-    )
-    value = (
-        (
-            2,
-            legacy_value,
-            sim._actual_w,
-            sim._reserved_w,
-            sim._wake_jobs,
-            sim._tenant_waiting,
-        )
-        if extended
-        else legacy_value
+        sim._log_hash,
+        sim._actual_w,
+        sim._reserved_w,
+        sim._wake_jobs,
+        sim._tenant_waiting,
     )
     return hashlib.blake2b(_encode(value), digest_size=32, person=b"fairdr-sim-v1").digest()
