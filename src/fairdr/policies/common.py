@@ -11,7 +11,7 @@ from fractions import Fraction
 
 from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent
-from fairdr.model.records import JobState, NodeState, PausePlanView
+from fairdr.model.records import JobState, NodeState, NodeView, PausePlanView
 from fairdr.policies.api import (
     Action,
     CancelPause,
@@ -35,45 +35,59 @@ def _require_int(name: str, value: int, *, minimum: int = 0) -> None:
         raise ValueError(f"{name} must be an integer >= {minimum}")
 
 
-def _preview(
-    view: ClusterView,
-    selection: Sequence[int],
-    deadline_ms: int,
-    exclude_plan_job_ids: Sequence[int] = (),
-) -> int:
-    if view.drain_empty_nodes:
-        raise NotImplementedError("Node-draining power projection is not implemented")
-    _require_int("deadline_ms", deadline_ms, minimum=view.now_ms)
-    nodes = {node.node_id: node for node in view.nodes}
-    jobs = {job.job_id: job for job in view.jobs}
-    allocations = {allocation.job_id: allocation for allocation in view.allocations}
-    if len(nodes) != len(view.nodes) or len(jobs) != len(view.jobs):
-        raise ValueError("Node and job IDs must be unique")
-    if len(allocations) != len(view.allocations):
-        raise ValueError("Allocation job IDs must be unique")
-    if sum(node.reserved_power_w for node in view.nodes) != view.reserved_power_w:
-        raise ValueError("Node reservations must sum to facility reserved power")
-    selected = set(selection)
-    for identifier in (*selection, *exclude_plan_job_ids):
-        _require_int("job_id", identifier)
-    excluded = set(exclude_plan_job_ids)
-    selected.update(
-        plan.job_id
-        for plan in view.pause_plans
-        if plan.deadline_ms <= deadline_ms and plan.job_id not in excluded
-    )
-    if selected.difference(jobs):
-        raise ValueError("Preview selection or due plan names an unknown live job")
-    relief = 0
-    for job_id in sorted(selected):
-        allocation = allocations.get(job_id)
+def _projection_target(view: ClusterView, deadline_ms: int) -> int | None:
+    event = view.active_event
+    if event is not None and not event.start_ms <= deadline_ms < event.end_ms:
+        return None
+    return view.cap_w if view.cap_w is not None else view.announced_target_w
+
+
+class _Projection:
+    """One callback's immutable input plus lazily checked per-job release watts."""
+
+    def __init__(self, view: ClusterView, deadline_ms: int) -> None:
+        _require_int("deadline_ms", deadline_ms, minimum=view.now_ms)
+        self.nodes = {node.node_id: node for node in view.nodes}
+        self.jobs = {job.job_id: job for job in view.jobs}
+        self.allocations = {allocation.job_id: allocation for allocation in view.allocations}
+        if len(self.nodes) != len(view.nodes) or len(self.jobs) != len(view.jobs):
+            raise ValueError("Node and job IDs must be unique")
+        if len(self.allocations) != len(view.allocations):
+            raise ValueError("Allocation job IDs must be unique")
+        if sum(node.reserved_power_w for node in view.nodes) != view.reserved_power_w:
+            raise ValueError("Node reservations must sum to facility reserved power")
+        self.reserved_w = view.reserved_power_w
+        self.due = {plan.job_id for plan in view.pause_plans if plan.deadline_ms <= deadline_ms}
+        self.release: dict[int, int] = {}
+        self.target = _projection_target(view, deadline_ms) if view.drain_empty_nodes else None
+        self.drainable = tuple(
+            (
+                node.node_id,
+                frozenset(job for job in node.slot_job_ids if job is not None),
+                node.host_w + len(node.slot_job_ids) * node.bare_idle_w,
+            )
+            for node in sorted(view.nodes, key=lambda n: n.node_id, reverse=True)
+            if self.target is not None
+            and node.state is NodeState.ON
+            and node.wake_reserved_for is None
+            and all(owner is None for owner in node.slot_reserved_for)
+        )
+
+    def _release_w(self, job_id: int) -> int:
+        if job_id in self.release:
+            return self.release[job_id]
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise ValueError("Preview selection or due plan names an unknown live job")
+        allocation = self.allocations.get(job_id)
         if allocation is None:
-            if jobs[job_id].state in _ALLOCATED:
+            if job.state in _ALLOCATED:
                 raise ValueError("An allocated job is missing its allocation view")
-            continue
+            return 0
+        relief = 0
         seen: set[tuple[int, int]] = set()
         for node_id, slot in allocation.allocation:
-            node = nodes.get(node_id)
+            node = self.nodes.get(node_id)
             if (
                 node is None
                 or not 0 <= slot < len(node.slot_job_ids)
@@ -83,10 +97,27 @@ def _preview(
                 raise ValueError("Allocation and node occupancy disagree")
             seen.add((node_id, slot))
             relief += max(allocation.active_gpu_w, node.allocated_idle_w) - node.bare_idle_w
-    result = view.reserved_power_w - relief
-    if result < 0:
-        raise ValueError("A release cannot free more than facility reserved power")
-    return result
+        self.release[job_id] = relief
+        return relief
+
+    def selected(self, selection: Sequence[int], excluded: Sequence[int] = ()) -> set[int]:
+        for identifier in (*selection, *excluded):
+            _require_int("job_id", identifier)
+        return self.due.difference(excluded).union(selection)
+
+    def evaluate(self, selected: set[int]) -> tuple[int, set[int]]:
+        result = self.reserved_w - sum(self._release_w(job_id) for job_id in sorted(selected))
+        drained: set[int] = set()
+        if self.target is not None:
+            for node_id, owners, idle_w in self.drainable:
+                if result <= self.target:
+                    break
+                if owners.issubset(selected):
+                    result -= idle_w
+                    drained.add(node_id)
+        if result < 0:
+            raise ValueError("A release cannot free more than facility reserved power")
+        return result, drained
 
 
 def projected_reserved_w(
@@ -105,7 +136,8 @@ def projected_reserved_w(
     an explicitly selected job remains selected even when its old plan is excluded.
     Plans with a deadline later than ``deadline_ms`` have no effect on this preview.
     """
-    return _preview(view, selection, deadline_ms, exclude_plan_job_ids)
+    projection = _Projection(view, deadline_ms)
+    return projection.evaluate(projection.selected(selection, exclude_plan_job_ids))[0]
 
 
 def marginal_relief_w(
@@ -117,14 +149,10 @@ def marginal_relief_w(
     exclude_plan_job_ids: Sequence[int] = (),
 ) -> int:
     """Reduction in projected reserved draw from adding ``job_id`` to ``selection``."""
-    return projected_reserved_w(
-        view, selection, deadline_ms=deadline_ms, exclude_plan_job_ids=exclude_plan_job_ids
-    ) - projected_reserved_w(
-        view,
-        (*selection, job_id),
-        deadline_ms=deadline_ms,
-        exclude_plan_job_ids=exclude_plan_job_ids,
-    )
+    projection = _Projection(view, deadline_ms)
+    selected = projection.selected(selection, exclude_plan_job_ids)
+    _require_int("job_id", job_id)
+    return projection.evaluate(selected)[0] - projection.evaluate(selected | {job_id})[0]
 
 
 def _estimated_cost(
@@ -154,6 +182,13 @@ def _estimated_cost(
             stall = job.ckpt_stall_ms
         else:
             early = deadline_ms - end
+    elif job.state is JobState.RESTORING:
+        restore_end = job.state_enter_ms + job.restore_ms
+        if max(view.now_ms, restore_end) <= deadline_ms - job.ckpt_stall_ms:
+            stall = job.ckpt_stall_ms
+        else:
+            running_ms = max(0, deadline_ms - max(view.now_ms, restore_end))
+            lost = running_ms if fallback else min(running_ms, job.est_remaining_ms)
     overhead = stall + lost + job.restore_ms
     return max(0, event.end_ms - deadline_ms) + early + overhead, overhead, early
 
@@ -199,52 +234,103 @@ def greedy_score(
 def _queue_penalty(
     job: JobView, view: ClusterView, delay_ms: int, deadline_ms: int, config: FairDRConfig
 ) -> Decimal:
-    """Price a head that becomes resource-feasible but cap-blocked after a release."""
+    head = _blocked_head(job, view, deadline_ms)
+    if head is None:
+        return Decimal(0)
+    return Decimal(delay_ms) / Decimal(max(head.predicted_service_ms, config.slowdown_floor_ms))
+
+
+def _blocked_head(job: JobView, view: ClusterView, deadline_ms: int) -> JobView | None:
+    """The FIFO head if its prospective placement or wake fits slots but fails the cap."""
+    cap = _projection_target(view, deadline_ms)
+    if cap is None:
+        return None
     queued = [
         head
         for head in view.jobs
         if head.tenant == job.tenant and head.state in (JobState.QUEUED, JobState.DEFERRED)
     ]
     if not queued:
-        return Decimal(0)
+        return None
     head = min(queued, key=lambda entry: (entry.submit_ms, entry.job_id))
     metadata = next((a for a in view.allocations if a.job_id == head.job_id), None)
     if metadata is None:
         raise ValueError("Queue-aware scoring needs active-power metadata for the queue head")
-    selected = {job.job_id}
-    selected.update(plan.job_id for plan in view.pause_plans if plan.deadline_ms <= deadline_ms)
+    projection = _Projection(view, deadline_ms)
+    selected = projection.selected((job.job_id,))
+    admitted, drained = projection.evaluate(selected)
     nodes = sorted(
-        (node for node in view.nodes if node.tenant == head.tenant and node.state is NodeState.ON),
-        key=lambda n: n.node_id,
+        (node for node in view.nodes if node.tenant == head.tenant), key=lambda node: node.node_id
     )
-    free = [
-        sum(
-            (owner is None or owner in selected) and reserved in (None, head.job_id)
-            for owner, reserved in zip(node.slot_job_ids, node.slot_reserved_for, strict=True)
+    own = sum(node.slot_reserved_for.count(head.job_id) for node in nodes)
+    if own == head.gpus:
+        return head if admitted > cap else None
+    placement = _head_placement(
+        head.gpus, head.job_id, nodes, selected, drained, view.drain_empty_nodes
+    )
+    if placement is None:
+        return None
+    for node, slots, wakes in placement:
+        active = max(metadata.active_gpu_w, node.allocated_idle_w)
+        if wakes:
+            promised = node.host_w + len(node.slot_job_ids) * node.bare_idle_w
+            promised += len(slots) * (active - node.bare_idle_w)
+            admitted += max(node.waking_node_w, promised)
+        else:
+            admitted += sum(node.slot_reserved_for[slot] is None for slot in slots) * (
+                active - node.bare_idle_w
+            )
+    return head if admitted > cap else None
+
+
+def _head_placement(
+    gpus: int,
+    job_id: int,
+    nodes: Sequence[NodeView],
+    selected: set[int],
+    drained: set[int],
+    allow_wake: bool,
+) -> list[tuple[NodeView, tuple[int, ...], bool]] | None:
+    """Whole nodes followed by best-fit remainder; request the fewest OFF nodes."""
+    if not nodes:
+        return None
+    width = len(nodes[0].slot_job_ids)
+    available = []
+    for node in nodes:
+        wakes = node.state is NodeState.OFF or node.node_id in drained
+        if node.state is NodeState.WAKING or (wakes and not allow_wake):
+            continue
+        free = tuple(
+            slot
+            for slot, (owner, reservation) in enumerate(
+                zip(node.slot_job_ids, node.slot_reserved_for, strict=True)
+            )
+            if (owner is None or owner in selected) and reservation in (None, job_id)
         )
-        for node in nodes
-    ]
-    width = max((len(node.slot_job_ids) for node in nodes), default=0)
-    if width == 0:
-        return Decimal(0)
-    whole, remainder = divmod(head.gpus, width)
-    available = list(free)
-    for _ in range(whole):
-        if width not in available:
-            return Decimal(0)
-        available.remove(width)
-    if remainder and not any(count >= remainder for count in available):
-        return Decimal(0)
-    cap = view.cap_w if view.cap_w is not None else view.announced_target_w
-    if cap is None:
-        return Decimal(0)
-    # ON homogeneous nodes share the configured idle draw; placement cannot change it.
-    idle = nodes[0].bare_idle_w
-    admitted = projected_reserved_w(view, (job.job_id,), deadline_ms=deadline_ms)
-    admitted += head.gpus * (metadata.active_gpu_w - idle)
-    if admitted <= cap:
-        return Decimal(0)
-    return Decimal(delay_ms) / Decimal(max(head.predicted_service_ms, config.slowdown_floor_ms))
+        available.append((node, free, wakes))
+    whole, remainder = divmod(gpus, width) if gpus > width else (0, gpus)
+    full = sorted(
+        (entry for entry in available if len(entry[1]) == width),
+        key=lambda entry: (entry[2], entry[0].node_id),
+    )
+    if len(full) < whole:
+        return None
+    result = full[:whole]
+    if remainder:
+        used = {node.node_id for node, _, _ in result}
+        fitting = [
+            entry
+            for entry in available
+            if entry[0].node_id not in used and len(entry[1]) >= remainder
+        ]
+        if not fitting:
+            return None
+        node, slots, wakes = min(
+            fitting,
+            key=lambda entry: (entry[2], 0 if entry[2] else len(entry[1]), entry[0].node_id),
+        )
+        result.append((node, slots[:remainder], wakes))
+    return result
 
 
 def rank_key(score: Decimal, job: JobView) -> tuple[Decimal, bytes, int]:
@@ -272,48 +358,56 @@ def select_greedy(
     remaining = set(candidates)
     if len(remaining) != len(candidates) or remaining.difference(jobs):
         raise ValueError("Candidate IDs must be unique known jobs")
+    projection = _Projection(view, deadline_ms)
+    projected_selection = projection.selected(())
     selected: list[int] = []
-    while projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+    cache: dict[int, tuple[tuple[int, Decimal, bool], tuple[Decimal, int, bytes, int]]] = {}
+    while (before := projection.evaluate(projected_selection)[0]) > target_w:
+        scoring_view = view
+        if config.queue_aware and not fallback and selected:
+            event_id = view.active_event.event_id if view.active_event else 0
+            scoring_view = replace(
+                view,
+                pause_plans=view.pause_plans
+                + tuple(
+                    PausePlanView(identifier, event_id, deadline_ms, None)
+                    for identifier in selected
+                ),
+            )
         ranked = []
         for job_id in sorted(remaining):
             job = jobs[job_id]
             if job.state not in _ALLOCATED:
                 continue
-            relief = marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms)
+            relief = before - projection.evaluate(projected_selection | {job_id})[0]
             if relief <= 0:
                 continue
-            scoring_view = replace(
-                view,
-                pause_plans=(
-                    *view.pause_plans,
-                    *(
-                        PausePlanView(
-                            identifier,
-                            view.active_event.event_id if view.active_event else 0,
-                            deadline_ms,
-                            None,
-                        )
-                        for identifier in selected
-                    ),
-                ),
+            blocked = (
+                config.queue_aware
+                and not fallback
+                and (_blocked_head(job, scoring_view, deadline_ms) is not None)
             )
-            score = greedy_score(
-                job,
-                scoring_view,
-                relief,
-                weight=weights[job.tenant],
-                deadline_ms=deadline_ms,
-                config=config,
-                fallback=fallback,
-            )
-            rank, tenant, identifier = rank_key(score, job)
-            ranked.append(
-                ((rank, -relief if score.is_infinite() else 0, tenant, identifier), job_id)
-            )
+            key = (relief, weights[job.tenant], blocked)
+            prior = cache.get(job_id)
+            if prior is None or prior[0] != key:
+                score = greedy_score(
+                    job,
+                    scoring_view,
+                    relief,
+                    weight=key[1],
+                    deadline_ms=deadline_ms,
+                    config=config,
+                    fallback=fallback,
+                )
+                rank, tenant, identifier = rank_key(score, job)
+                prior = key, (rank, -relief if score.is_infinite() else 0, tenant, identifier)
+                cache[job_id] = prior
+            ranked.append((prior[1], job_id))
         if not ranked:
             break
         chosen = min(ranked)[1]
         selected.append(chosen)
+        projected_selection.add(chosen)
         remaining.remove(chosen)
     return tuple(selected)
 
@@ -322,6 +416,17 @@ def prune(
     view: ClusterView, selection: Sequence[int], *, target_w: int, deadline_ms: int
 ) -> tuple[int, ...]:
     """Drop, in reverse selection order, any victim whose removal stays compliant."""
+    return _prune(view, selection, target_w=target_w, deadline_ms=deadline_ms)
+
+
+def _prune(
+    view: ClusterView,
+    selection: Sequence[int],
+    *,
+    target_w: int,
+    deadline_ms: int,
+    exclude_plan_job_ids: Sequence[int] = (),
+) -> tuple[int, ...]:
     result = list(selection)
     if len(set(result)) != len(result):
         raise ValueError("Victim IDs must be unique")
@@ -330,7 +435,15 @@ def prune(
         changed = False
         for job_id in tuple(reversed(result)):
             reduced = [entry for entry in result if entry != job_id]
-            if projected_reserved_w(view, reduced, deadline_ms=deadline_ms) <= target_w:
+            if (
+                projected_reserved_w(
+                    view,
+                    reduced,
+                    deadline_ms=deadline_ms,
+                    exclude_plan_job_ids=exclude_plan_job_ids,
+                )
+                <= target_w
+            ):
                 result = reduced
                 changed = True
     return tuple(result)
@@ -455,11 +568,13 @@ def headroom_actions(
                 else plan.deadline_ms
             )
         )
-        base = replace(
+        kept = _prune(
             view,
-            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
+            cancellable,
+            target_w=event.target_w,
+            deadline_ms=deadline,
+            exclude_plan_job_ids=cancellable,
         )
-        kept = prune(base, cancellable, target_w=event.target_w, deadline_ms=deadline)
         cancelled = set(cancellable).difference(kept)
         actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
         view = replace(
