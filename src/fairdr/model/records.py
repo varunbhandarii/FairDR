@@ -253,12 +253,34 @@ class Perturbation:
     not be RUNNING at the fork; the engine checks this when the hold starts. A
     single-job placebo is a one-element tuple. Holding one job in each tenant at once is
     valid only inside a cap-free window, where tenants cannot affect each other.
+
+    The record validates its own shape when built: at least one held job, unique integer
+    job IDs, a positive integer duration, and either no offsets or one nonnegative integer
+    offset per held job. Tenant membership and job state are the engine's to check.
     """
 
     job_ids: tuple[int, ...]
     duration_ms: TimeMs
     kind: Literal["execution_hold"]
     start_offsets_ms: tuple[TimeMs, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.kind != "execution_hold":
+            raise ValueError(f"Unknown perturbation kind {self.kind!r}")
+        if not isinstance(self.job_ids, tuple) or not self.job_ids:
+            raise ValueError("A perturbation needs a nonempty tuple of held job IDs")
+        if any(type(job_id) is not int for job_id in self.job_ids):
+            raise ValueError("Held job IDs must be integers")
+        if len(set(self.job_ids)) != len(self.job_ids):
+            raise ValueError("Held job IDs must be unique")
+        if type(self.duration_ms) is not int or self.duration_ms <= 0:
+            raise ValueError("A hold must last a positive integer number of milliseconds")
+        if not isinstance(self.start_offsets_ms, tuple):
+            raise ValueError("Hold start offsets must be a tuple")
+        if self.start_offsets_ms and len(self.start_offsets_ms) != len(self.job_ids):
+            raise ValueError("Give one start offset per held job, or none")
+        if any(type(offset) is not int or offset < 0 for offset in self.start_offsets_ms):
+            raise ValueError("Hold start offsets must be nonnegative integers")
 
 
 @dataclass(frozen=True, slots=True)

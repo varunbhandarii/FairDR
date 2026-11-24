@@ -9,7 +9,13 @@ from fairdr.model.records import JobObservation, SimRecords
 
 @dataclass(frozen=True, slots=True)
 class AttributionRecord:
-    """Per-job outcome of one event's counterfactual fork over its window."""
+    """Per-job outcome of one event's counterfactual fork over its window.
+
+    ``direct_ms`` is the ledger time the event adds inside its window (curtailed minus
+    counterfactual), ``indirect_ms = attributed_ms - direct_ms``, and ``residual_ms`` is
+    the event's own ledger time after its window that no later window attributes. The
+    headline delay is ``direct_ms + residual_ms`` plus ``indirect_ms`` when gated in.
+    """
 
     event_id: int
     job_id: int
@@ -18,6 +24,7 @@ class AttributionRecord:
     attributed_ms: int
     direct_ms: int
     indirect_ms: int
+    residual_ms: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,9 +41,16 @@ class PlaceboRecord:
 
 @dataclass(frozen=True, slots=True)
 class TenantMetrics:
+    """One tenant's exported row.
+
+    ``mean_bounded_slowdown`` is the mean over the tenant's finished exposure jobs and is
+    ``None`` when it has none, for example with an empty exposure set or an empty
+    calendar. ``attributed_slowdown`` is ``x_u``, which is 0 for an empty exposure set.
+    """
+
     tenant: str
     direct_gpu_ms: int
-    mean_bounded_slowdown: Fraction
+    mean_bounded_slowdown: Fraction | None
     attributed_slowdown: Fraction | None
 
 

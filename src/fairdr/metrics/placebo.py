@@ -1,8 +1,10 @@
 """Placebo floors, exact permutation levels and the indirect-harm gate.
 
 For event ``e`` and tenant ``u``, ``I(u,e)`` sums ``g_j * I(j,e)`` over the tenant's jobs.
-Each placebo branch held one of the tenant's jobs for a short time and gives a statistic
-``Pi`` in the same GPU-ms currency. With ``m`` placebo statistics and
+Each placebo held one of the tenant's jobs for ``HOLD_MS`` from its own start offset
+after the notice and gives a statistic ``Pi`` in the same GPU-ms currency. A placebo is a
+distinct (held job, offset) pair: offsets lie on the 5-minute grid from 0 to 90 minutes,
+and each hold ends by the window end. With ``m`` distinct placebos and
 ``c = #{k : |Pi_k| >= |I|}`` (ties count against the observed value):
 
 - the floor is ``F = max |Pi_k|``;
@@ -12,7 +14,7 @@ Each placebo branch held one of the tenant's jobs for a short time and gives a s
 - the pair is testable only with at least ``K`` placebos, and its indirect harm is gated
   in only if it is testable and ``|I| > F``, which is then a one-sided ``1/(K+1)`` level.
 
-Direct harm is never gated: ``A*(j,e) = Ddir(j,e) + G(u,e) * I(j,e)``.
+Direct harm and the residual are never gated: ``A*(j,e) = Ddir + R + G(u,e) * I``.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -20,6 +22,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.metrics.attribution import Window
 from fairdr.model.inputs import JobSpec, TenantSpec
 
 PLACEBO_K = 19
@@ -74,6 +77,8 @@ def _attributions(
             raise ValueError(f"Attribution row names an unknown job {record.job_id}")
         if record.indirect_ms != record.attributed_ms - record.direct_ms:
             raise ValueError(f"Attribution row for job {record.job_id} does not add up")
+        if record.residual_ms < 0:
+            raise ValueError(f"Attribution row for job {record.job_id} has a negative residual")
         key = (record.event_id, record.job_id)
         if key in rows:
             raise ValueError(f"Repeated attribution row for event {key[0]}, job {key[1]}")
@@ -81,29 +86,50 @@ def _attributions(
     return rows
 
 
+def _check_offset(placebo: PlaceboRecord, window: Window) -> None:
+    """A hold starts on the 5-minute grid within 90 minutes and ends by the window end."""
+    offset = placebo.hold_offset_ms
+    where = f"event {placebo.event_id}, job {placebo.held_job_id}"
+    if type(offset) is not int or offset < 0:
+        raise ValueError(f"Placebo hold offset must be a nonnegative integer ({where})")
+    if offset % HOLD_OFFSET_STEP_MS or offset > HOLD_OFFSET_MAX_MS:
+        raise ValueError(f"Placebo hold offset {offset} is off the 0-90 minute grid ({where})")
+    if offset + HOLD_MS > window.end_ms - window.cut_ms:
+        raise ValueError(f"Placebo hold at offset {offset} ends after the window ({where})")
+
+
 def tenant_tests(
     jobs: Sequence[JobSpec],
     tenants: Sequence[TenantSpec],
-    event_ids: Sequence[int],
+    windows: Sequence[Window],
     attributions: Iterable[AttributionRecord],
     placebos: Iterable[PlaceboRecord],
     *,
     k: int = PLACEBO_K,
 ) -> tuple[TenantTest, ...]:
-    """One test per (event, configured tenant), in event-ID then tenant UTF-8 order."""
+    """One test per (event, configured tenant), in event-ID then tenant UTF-8 order.
+
+    ``windows`` are the events' attribution windows. Each placebo must be a distinct
+    (held job, offset) pair of its event and tenant with a valid offset (module docstring);
+    ``m`` is the number of those pairs.
+    """
     if type(k) is not int or k < 1:
         raise ValueError("The placebo count K must be a positive integer")
     specs = _jobs(jobs)
     names = _tenants(tenants)
-    events = tuple(sorted(set(event_ids)))
-    if len(events) != len(event_ids):
+    by_event = {window.event_id: window for window in windows}
+    if len(by_event) != len(windows):
         raise ValueError("Event IDs must be unique")
+    events = tuple(sorted(by_event))
     indirect = {(event_id, name): 0 for event_id in events for name in names}
     for record in _attributions(attributions, specs).values():
-        if record.event_id not in events:
+        window = by_event.get(record.event_id)
+        if window is None:
             raise ValueError(f"Attribution row names unknown event {record.event_id}")
+        if record.window_end_ms != window.end_ms:
+            raise ValueError(f"Attribution row for event {record.event_id} has another window")
         indirect[(record.event_id, record.tenant)] += specs[record.job_id].gpus * record.indirect_ms
-    statistics: dict[tuple[int, str], list[int]] = {key: [] for key in indirect}
+    statistics: dict[tuple[int, str], dict[tuple[int, int], int]] = {key: {} for key in indirect}
     branches: set[tuple[int, str, int]] = set()
     for placebo in placebos:
         key = (placebo.event_id, placebo.tenant)
@@ -112,14 +138,20 @@ def tenant_tests(
         held = specs.get(placebo.held_job_id)
         if held is None or held.tenant != placebo.tenant:
             raise ValueError(f"Placebo holds job {placebo.held_job_id} of another tenant")
+        if type(placebo.statistic_gpu_ms) is not int:
+            raise ValueError(f"Placebo statistic must be integer GPU-ms {key}")
+        _check_offset(placebo, by_event[placebo.event_id])
         branch = (placebo.event_id, placebo.tenant, placebo.branch)
         if branch in branches:
             raise ValueError(f"Repeated placebo branch {branch}")
         branches.add(branch)
-        statistics[key].append(placebo.statistic_gpu_ms)
+        pair = (placebo.held_job_id, placebo.hold_offset_ms)
+        if pair in statistics[key]:
+            raise ValueError(f"Repeated placebo pair (job, offset) {pair} for {key}")
+        statistics[key][pair] = placebo.statistic_gpu_ms
     result: list[TenantTest] = []
     for (event_id, name), observed in indirect.items():
-        values = [abs(value) for value in statistics[(event_id, name)]]
+        values = [abs(value) for value in statistics[(event_id, name)].values()]
         m = len(values)
         testable = m >= k
         if m:
@@ -150,7 +182,7 @@ def gated_delay_ms(
     attributions: Iterable[AttributionRecord],
     tests: Iterable[TenantTest],
 ) -> dict[int, int]:
-    """Per job, ``sum over e of A*(j,e) = Ddir(j,e) + G(u,e) * I(j,e)``; 0 without rows."""
+    """Per job, ``sum over e of A*(j,e) = Ddir + R + G(u,e) * I``; 0 without rows."""
     specs = _jobs(jobs)
     gates = {(test.event_id, test.tenant): test.gated_in for test in tests}
     totals = dict.fromkeys(sorted(specs), 0)
@@ -158,7 +190,9 @@ def gated_delay_ms(
         gate = gates.get((event_id, record.tenant))
         if gate is None:
             raise ValueError(f"No placebo test for event {event_id}, tenant {record.tenant}")
-        totals[job_id] += record.direct_ms + (record.indirect_ms if gate else 0)
+        totals[job_id] += (
+            record.direct_ms + record.residual_ms + (record.indirect_ms if gate else 0)
+        )
     return totals
 
 

@@ -14,7 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.config import FairDRConfig
+from fairdr.core.engine import create_sim, observe_jobs, records, run_until
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, TenantMetrics
+from fairdr.metrics.attribution import Window
 from fairdr.metrics.core import jain
 from fairdr.metrics.forked import ForkedMetrics, ForkedMetricsCalculator
 from fairdr.metrics.placebo import (
@@ -26,17 +29,19 @@ from fairdr.metrics.placebo import (
     tenant_tests,
 )
 from fairdr.model.inputs import TenantSpec
+from fairdr.policies.baselines import ThroughputGreedy
 from tests.fixtures.toys import toy1
 from tests.unit.test_metrics_core import TOY1_LOG, TOY1_OBSERVED, TOY1_REFERENCE
 
 M = 60_000
 TOY1 = toy1()
 T1 = 830 * M
+WINDOWS = (Window(1, 40 * M, T1, False),)
 TENANT = {1: "A", 2: "A", 3: "B", 4: "B"}
 
 # Toy 1 attribution at T = 830 (minutes): A, Ddir, I per job.
 ROWS = tuple(
-    AttributionRecord(1, job_id, TENANT[job_id], T1, a * M, d * M, (a - d) * M)
+    AttributionRecord(1, job_id, TENANT[job_id], T1, a * M, d * M, (a - d) * M, 0)
     for job_id, a, d in ((1, 0, 0), (2, 0, 0), (3, 63, 63), (4, 63, 60))
 )
 OFFSETS = tuple(range(0, 91, 5))
@@ -62,7 +67,7 @@ def _evaluate(
 
 
 def test_toy1_gates_in_b_indirect_harm_at_an_exact_five_percent_level() -> None:
-    tests = tenant_tests(TOY1.jobs, TOY1.tenants, (1,), ROWS, PLACEBOS)
+    tests = tenant_tests(TOY1.jobs, TOY1.tenants, WINDOWS, ROWS, PLACEBOS)
     assert tests == (
         TenantTest(1, "A", 0, 19, 0, Fraction(1), Fraction(1, 20), True, False),
         TenantTest(1, "B", 1_440_000, 19, 8_000, Fraction(1, 20), Fraction(1), True, True),
@@ -128,7 +133,7 @@ def test_a_placebo_at_least_as_large_raises_the_p_value_and_the_floor() -> None:
 
 
 def test_a_tenant_without_placebos_has_no_floor() -> None:
-    (a, b) = tenant_tests(TOY1.jobs, TOY1.tenants, (1,), ROWS, B_PLACEBOS)
+    (a, b) = tenant_tests(TOY1.jobs, TOY1.tenants, WINDOWS, ROWS, B_PLACEBOS)
     assert (a.placebo_count, a.floor_gpu_ms, a.p_value, a.percentile_rank) == (0, None, None, None)
     assert (a.testable, a.gated_in) == (False, False)
     assert pooled_ranks((a, b))[0] == PooledRank("A", 0, None, None)
@@ -144,6 +149,30 @@ def test_an_empty_exposure_set_gives_zero_tenant_slowdown() -> None:
     assert result.tests[2] == TenantTest(1, "C", 0, 0, None, None, None, False, False)
 
 
+def test_summarize_reports_zero_slowdown_for_a_tenant_without_exposure_jobs() -> None:
+    tenants = (*TOY1.tenants, TenantSpec("C", 8, (2,)))
+    calculator = replace(_calculator(), tenants=tenants)
+    rows = calculator.summarize(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS)
+    assert rows == (
+        TenantMetrics("A", 0, Fraction(1), Fraction(0)),
+        TenantMetrics("B", 59_040_000, Fraction(209, 40), Fraction(49, 40)),
+        TenantMetrics("C", 0, None, Fraction(0)),
+    )
+
+
+def test_summarize_with_an_empty_calendar_reports_zero_slowdown_for_every_tenant() -> None:
+    # The zero-event run is its own reference: no windows, an empty exposure set.
+    inputs = toy1(events=False)
+    sim = run_until(create_sim(inputs, ThroughputGreedy(FairDRConfig())), inputs.horizon_ms)
+    observed = observe_jobs(sim)
+    calculator = replace(_calculator(), events=())
+    rows = calculator.summarize(observed, records(sim), observed, (), ())
+    assert rows == (
+        TenantMetrics("A", 0, None, Fraction(0)),
+        TenantMetrics("B", 0, None, Fraction(0)),
+    )
+
+
 @pytest.mark.parametrize(
     "placebos",
     [
@@ -151,11 +180,41 @@ def test_an_empty_exposure_set_gives_zero_tenant_slowdown() -> None:
         (replace(B_PLACEBOS[0], held_job_id=1),),  # holds another tenant's job
         (replace(B_PLACEBOS[0], tenant="C"),),  # unknown tenant
         (replace(B_PLACEBOS[0], event_id=2),),  # unknown event
+        # One (job, offset) pair in two branches is one placebo, not two.
+        (B_PLACEBOS[0], replace(B_PLACEBOS[0], branch=1)),
+        (replace(B_PLACEBOS[0], hold_offset_ms=-5 * M),),  # a negative offset
+        (replace(B_PLACEBOS[0], hold_offset_ms=7 * M),),  # off the 5-minute grid
+        (replace(B_PLACEBOS[0], hold_offset_ms=95 * M),),  # beyond 90 minutes
+        (replace(B_PLACEBOS[0], hold_offset_ms=float(5 * M)),),  # not an integer
+        (replace(B_PLACEBOS[0], statistic_gpu_ms=8_000.0),),  # not integer GPU-ms
     ],
 )
 def test_inconsistent_placebos_are_rejected(placebos: tuple[PlaceboRecord, ...]) -> None:
     with pytest.raises(ValueError):
-        tenant_tests(TOY1.jobs, TOY1.tenants, (1,), ROWS, placebos)
+        tenant_tests(TOY1.jobs, TOY1.tenants, WINDOWS, ROWS, placebos)
+
+
+def test_nineteen_copies_of_one_pair_are_not_nineteen_placebos() -> None:
+    copies = tuple(replace(B_PLACEBOS[0], branch=k) for k in range(19))
+    with pytest.raises(ValueError, match="Repeated placebo pair"):
+        tenant_tests(TOY1.jobs, TOY1.tenants, WINDOWS, ROWS, A_PLACEBOS + copies)
+    # One job held at 19 distinct offsets is 19 distinct placebos.
+    b = tenant_tests(TOY1.jobs, TOY1.tenants, WINDOWS, ROWS, A_PLACEBOS + B_PLACEBOS)[1]
+    assert (b.placebo_count, b.testable, b.gated_in) == (19, True, True)
+
+
+def test_a_hold_must_end_by_the_window_end() -> None:
+    # With W = 0, Toy 1's window is [40, 110): 70 minutes, so 65 min fits and 70 min does not.
+    # The T = 830 rows are relabelled only to reach the placebo checks.
+    calculator = replace(_calculator(), window_ms=0)
+    rows = tuple(replace(row, window_end_ms=110 * M) for row in ROWS)
+    fits = (replace(B_PLACEBOS[0], hold_offset_ms=65 * M),)
+    assert calculator.evaluate(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, rows, fits).tests[1] == (
+        TenantTest(1, "B", 1_440_000, 1, 8_000, Fraction(1, 2), Fraction(1), False, False)
+    )
+    late = (replace(B_PLACEBOS[0], hold_offset_ms=70 * M),)
+    with pytest.raises(ValueError, match="ends after the window"):
+        calculator.evaluate(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, rows, late)
 
 
 @pytest.mark.parametrize(

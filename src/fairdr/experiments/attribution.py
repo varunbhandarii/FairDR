@@ -4,7 +4,10 @@ The curtailed branch is the evaluated run itself. It is advanced in steps: a sna
 each notice ``c_e`` and an observation at each window end ``T_e``. Both cuts are
 observation-neutral, so the run's records and final digest equal those of an uncut run.
 Each counterfactual forks the notice snapshot with event ``e`` dropped and runs to
-``T_e``; it keeps only its observations and digest. Nothing here enters a policy view.
+``T_e``; it keeps only its observations, its charges inside its window and its digest.
+Direct time nets the counterfactual's in-window ledger out of the curtailed one, and each
+event's residual reads the later windows' counterfactual charges. Nothing here enters a
+policy view.
 """
 
 from collections.abc import Sequence
@@ -19,16 +22,21 @@ from fairdr.metrics.attribution import (
     charges_after_window_gpu_ms,
     direct_time_ms,
     event_attribution,
+    residual_ms,
     windows,
 )
 from fairdr.metrics.core import WINDOW_MS, all_charges
-from fairdr.model.records import JobObservation, SimRecords
+from fairdr.model.records import DirectCharge, JobObservation, SimRecords
 from fairdr.policies.api import CurtailmentPolicy
 
 
 @dataclass(frozen=True, slots=True)
 class EventWindowResult:
-    """One event's window, the harm it does not see, and its counterfactual digest."""
+    """One event's window, its charges after the window, and its counterfactual digest.
+
+    ``after_window_gpu_ms`` is the event's own charge time after ``T_e`` in GPU-ms; the
+    rows' residuals carry it into the headline except where a later event prolonged it.
+    """
 
     window: Window
     after_window_gpu_ms: int
@@ -79,30 +87,55 @@ def run_attribution(
     # clipping them to each window is exact however the engine sliced its charges.
     charges = all_charges(log, observations)
 
-    results: list[EventWindowResult] = []
-    attributions: list[AttributionRecord] = []
+    observed: dict[int, tuple[JobObservation, ...]] = {}
+    carried: dict[int, tuple[DirectCharge, ...]] = {}
+    digests: dict[int, bytes] = {}
     for cut in cuts:
         window = cut.window
         branch = engine.fork(cut.snapshot, drop_event=window.event_id)
         engine.run_until(branch, window.end_ms)
+        observed[window.event_id] = engine.observe_jobs(branch)
+        carried[window.event_id] = _inside(
+            all_charges(engine.records(branch), observed[window.event_id]), window
+        )
+        digests[window.event_id] = engine.digest(branch)
+
+    results: list[EventWindowResult] = []
+    attributions: list[AttributionRecord] = []
+    for cut in cuts:
+        window = cut.window
         attributions.extend(
             event_attribution(
                 inputs.jobs,
                 window,
                 cut.curtailed,
-                engine.observe_jobs(branch),
-                direct_time_ms(charges, window.event_id, window.cut_ms, window.end_ms),
+                observed[window.event_id],
+                direct_time_ms(charges, carried[window.event_id], window.cut_ms, window.end_ms),
+                residual_ms(charges, window.event_id, plan, carried, inputs.horizon_ms),
             )
         )
         results.append(
             EventWindowResult(
                 window,
                 charges_after_window_gpu_ms(charges, window.event_id, window.end_ms),
-                engine.digest(branch),
+                digests[window.event_id],
             )
         )
     return AttributionResult(
         tuple(results), tuple(attributions), log, observations, engine.digest(sim)
+    )
+
+
+def _inside(charges: Sequence[DirectCharge], window: Window) -> tuple[DirectCharge, ...]:
+    """The charges with ledger time inside the window; the shared prefix is dropped."""
+    return tuple(
+        charge
+        for charge in charges
+        if (
+            window.cut_ms <= charge.interval_start_ms < window.end_ms
+            if charge.kind == "rollback"
+            else charge.interval_start_ms < window.end_ms and charge.interval_end_ms > window.cut_ms
+        )
     )
 
 

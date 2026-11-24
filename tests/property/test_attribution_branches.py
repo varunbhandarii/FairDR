@@ -2,7 +2,8 @@
 
 A null fork reproduces the main run; a counterfactual shares the curtailed run's history
 up to its fork; two identical forks agree; the cuts leave the curtailed run unchanged; and
-each event's charges split exactly into the in-window direct time and the remainder.
+direct time plus residuals never count a job's ledger time twice, including back-to-back
+events and pauses that outlast their window.
 """
 
 from collections.abc import Callable
@@ -18,7 +19,7 @@ from fairdr.config import FairDRConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.attribution import run_attribution
-from fairdr.metrics.attribution import windows
+from fairdr.metrics.attribution import ledger_time_ms, windows
 from fairdr.metrics.core import all_charges
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.policies.api import CurtailmentPolicy
@@ -51,7 +52,8 @@ def curtailed(draw: st.DrawFn) -> EngineInputs:
                 event_id, notice * MINUTE_MS, start * MINUTE_MS, end * MINUTE_MS, target
             )
         )
-        time = end + draw(st.integers(0, 120))
+        # A gap of 0 puts the next notice on this event's end (back-to-back events).
+        time = end + draw(st.one_of(st.just(0), st.integers(0, 120)))
     return replace(inputs, events=tuple(events))
 
 
@@ -93,26 +95,33 @@ def test_cuts_and_forks_share_random_numbers_with_the_main_run(
 
 
 @pytest.mark.parametrize("name", POLICIES)
-@given(inputs=curtailed())
-def test_event_charges_split_into_window_time_and_the_remainder(
-    inputs: EngineInputs, name: str
+@given(
+    inputs=curtailed(),
+    # Short windows leave pauses running past T_e, often into the next event's window.
+    window_ms=st.sampled_from((0, 30 * MINUTE_MS, WINDOW_MS)),
+)
+def test_direct_time_and_residuals_never_count_ledger_time_twice(
+    inputs: EngineInputs, name: str, window_ms: int
 ) -> None:
-    result = run_attribution(inputs, POLICIES[name](), window_ms=WINDOW_MS)
+    result = run_attribution(inputs, POLICIES[name](), window_ms=window_ms)
     charges = all_charges(result.records, result.observations)
-    gpus = {job.job_id: job.gpus for job in inputs.jobs}
-    direct_total: dict[int, int] = {}
+    ledger: dict[int, int] = {}
     for charge in charges:
-        direct_total[charge.job_id] = direct_total.get(charge.job_id, 0) + charge.duration_ms
-    in_window: dict[int, int] = {}
+        ledger[charge.job_id] = ledger.get(charge.job_id, 0) + charge.duration_ms
+    counted: dict[int, int] = {}
     for item in result.windows:
-        event_id = item.window.event_id
-        caused = sum(charge.gpu_ms for charge in charges if charge.cause_event_id == event_id)
-        rows = [record for record in result.attributions if record.event_id == event_id]
-        assert sum(gpus[r.job_id] * r.direct_ms for r in rows) + item.after_window_gpu_ms == caused
+        window = item.window
+        in_window = ledger_time_ms(charges, window.cut_ms, window.end_ms)
+        rows = [record for record in result.attributions if record.event_id == window.event_id]
         for record in rows:
             assert record.indirect_ms == record.attributed_ms - record.direct_ms
-            in_window[record.job_id] = in_window.get(record.job_id, 0) + record.direct_ms
-    assert all(in_window[job_id] <= direct_total.get(job_id, 0) for job_id in in_window)
+            assert record.residual_ms >= 0
+            # Netting the counterfactual can only lower the curtailed in-window ledger.
+            assert record.direct_ms <= in_window.get(record.job_id, 0)
+            counted[record.job_id] = (
+                counted.get(record.job_id, 0) + record.direct_ms + record.residual_ms
+            )
+    assert all(total <= ledger.get(job_id, 0) for job_id, total in counted.items())
 
 
 @pytest.mark.parametrize("name", POLICIES)

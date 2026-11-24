@@ -521,31 +521,22 @@ def run_metrics(
     )
 
 
-def tenant_metrics(metrics: RunMetrics, jobs: Sequence[JobSpec]) -> tuple[TenantMetrics, ...]:
+def tenant_metrics(metrics: RunMetrics) -> tuple[TenantMetrics, ...]:
     """The exported per-tenant rows: direct GPU-ms, mean bounded slowdown and ``x_u``.
 
-    The bounded-slowdown mean is over the tenant's finished exposure jobs; a tenant
-    without one has no defined mean, so this raises rather than inventing a value.
+    Every configured tenant gets a row. The bounded-slowdown mean is over the tenant's
+    finished exposure jobs and is ``None`` without one; ``x_u`` is 0 for an empty
+    exposure set, as ``run_metrics`` computes it.
     """
-    tenant_of = {job.job_id: job.tenant for job in jobs}
-    rows: list[TenantMetrics] = []
-    for tenant, slowdown in metrics.tenant_slowdown.items():
-        values = [
-            value
-            for job_id, value in metrics.bounded_slowdown.items()
-            if tenant_of[job_id] == tenant
-        ]
-        if not values:
-            raise ValueError(f"Tenant {tenant} has no finished exposure job")
-        rows.append(
-            TenantMetrics(
-                tenant=tenant,
-                direct_gpu_ms=metrics.direct_gpu_ms[tenant],
-                mean_bounded_slowdown=sum(values, Fraction(0)) / len(values),
-                attributed_slowdown=slowdown,
-            )
+    return tuple(
+        TenantMetrics(
+            tenant=tenant,
+            direct_gpu_ms=metrics.direct_gpu_ms[tenant],
+            mean_bounded_slowdown=metrics.tenant_bsd_mean[tenant],
+            attributed_slowdown=slowdown,
         )
-    return tuple(rows)
+        for tenant, slowdown in metrics.tenant_slowdown.items()
+    )
 
 
 def burden_by_event(
