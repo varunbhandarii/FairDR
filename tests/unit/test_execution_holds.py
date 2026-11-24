@@ -111,7 +111,7 @@ def test_fork_time_validation_keeps_ids_tenants_offsets_and_the_cap_free_window(
             fork(snap, perturb=perturbation)
 
 
-def test_a_scheduled_hold_keeps_the_periodic_checkpoints_before_it() -> None:
+def test_a_later_hold_keeps_the_periodic_checkpoints_before_it() -> None:
     sim = create_sim(
         inputs(
             (job(1, "A", service_ms=10_000, interval_ms=1_000, stall_ms=10, gpus=8),), {"A": (0,)}

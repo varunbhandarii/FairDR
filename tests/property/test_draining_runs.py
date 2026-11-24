@@ -144,7 +144,7 @@ def _guard_matches_shared_preview(sim: Sim) -> None:
         assert engine._fits_power(sim, index, placement) is (shared <= target)
 
 
-@settings(max_examples=60, deadline=None)
+@settings(deadline=None)
 @given(
     inputs=draining_instances(),
     seed=st.integers(0, 2**32),

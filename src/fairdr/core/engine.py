@@ -679,7 +679,7 @@ def _checkpoint_begin(sim: Sim, job_id: int, event_id: int) -> None:
 def _periodic_checkpoint_begin(sim: Sim, job_id: int) -> None:
     index = sim._job_index[job_id]
     # A hold that has not started yet does not stop the checkpoint; during an active hold
-    # this event is already stale, and the hold's end reschedules a due checkpoint.
+    # this event is already stale, and the hold's end pushes a due checkpoint again.
     if _state(sim, index) is not JobState.RUNNING or sim._hold_active[index]:
         return
     if int(sim._progress[index]) >= sim._jobs[index].service_ms:
@@ -869,11 +869,11 @@ def _hold_event(sim: Sim, job_id: int, boundary: int) -> None:
 
 
 def _start_hold(sim: Sim, index: int) -> None:
-    """Start a scheduled hold, or log a deterministic no-op when the job is not RUNNING with
+    """Start a pending hold, or log a deterministic no-op when the job is not RUNNING with
     work left at its start instant (the Perturbation contract checks it here, not at the
     fork)."""
     if sim._hold_until[index] < 0 or sim._hold_start[index] != sim.now_ms:
-        raise RuntimeError("A hold start must match its scheduled hold")
+        raise RuntimeError("A hold start must match its pending hold")
     job = sim._jobs[index]
     if _state(sim, index) is not JobState.RUNNING or int(sim._progress[index]) >= job.service_ms:
         _clear_hold(sim, index)
@@ -915,7 +915,7 @@ def _end_hold(sim: Sim, index: int) -> None:
 
 
 def _cancel_hold(sim: Sim, index: int) -> None:
-    """End an active hold early. A hold that has not started stays scheduled, so its own
+    """End an active hold early. A hold that has not started stays pending, so its own
     start instant decides whether it applies."""
     if not sim._hold_active[index]:
         return
