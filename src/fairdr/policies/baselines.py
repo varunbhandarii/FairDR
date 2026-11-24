@@ -1,14 +1,15 @@
-"""Baseline curtailment policies. Each satisfies CurtailmentPolicy[State]; a baseline whose
-behavior is not implemented raises NotImplementedError. Greedy-rank baselines call
-fairdr.policies.common, never a copy of it."""
+"""Baseline curtailment policies. Each satisfies CurtailmentPolicy[State], and each state
+carries the run's tenant table so that charges are validated as FairDR validates them.
+Greedy-rank baselines call fairdr.policies.common, never a copy of it."""
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from fractions import Fraction
 
 from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
-from fairdr.model.records import DirectCharge, JobState
+from fairdr.model.records import DirectCharge, JobState, PausePlanView
 from fairdr.policies import common
 from fairdr.policies.api import (
     Action,
@@ -19,18 +20,48 @@ from fairdr.policies.api import (
     Resume,
 )
 
-_NOT_IMPLEMENTED = "Baseline behavior is not implemented"
 _CHARGE_KINDS = ("pause", "defer", "signal_checkpoint", "restore", "rollback")
 _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
 
 
 @dataclass(frozen=True, slots=True)
-class GreedyState:
-    """Charge cursor plus the shared prediction-residual window."""
+class TenantQuota:
+    """One row of the run's tenant table, which every baseline state carries so that a
+    charge naming an unknown tenant or exceeding its quota fails under every policy."""
 
+    tenant: str
+    quota_gpus: int
+
+
+@dataclass(frozen=True, slots=True)
+class GreedyState:
+    """Tenant table, charge cursor and the shared prediction-residual window."""
+
+    tenants: tuple[TenantQuota, ...]
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
     prediction_fallback: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TenantDraw:
+    """A tenant's running-power reservation over its candidates at an event's notice."""
+
+    tenant: str
+    draw_w: int
+
+
+@dataclass(frozen=True, slots=True)
+class ProportionalState:
+    """GreedyState's fields plus the current event's split: the tenants with positive draw
+    at its notice, in shedding order. The split is kept for that event only."""
+
+    tenants: tuple[TenantQuota, ...]
+    last_charge_record_id: int | None
+    completions: tuple[CompletionObservation, ...]
+    prediction_fallback: bool
+    event_id: int | None
+    draws: tuple[TenantDraw, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +73,8 @@ class TenantWattTime:
 
 @dataclass(frozen=True, slots=True)
 class HyPPState:
+    """Committed watt-time per tenant, which doubles as the tenant table."""
+
     watt_time: tuple[TenantWattTime, ...]
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
@@ -50,12 +83,14 @@ class HyPPState:
 
 @dataclass(frozen=True, slots=True)
 class ChargeCursorState:
+    tenants: tuple[TenantQuota, ...]
     last_charge_record_id: int | None
 
 
 @dataclass(frozen=True, slots=True)
 class RoundRobinState:
     pointer: int
+    tenants: tuple[TenantQuota, ...]
     last_charge_record_id: int | None
 
 
@@ -65,20 +100,27 @@ class TenantTier:
     tier: int
 
 
-def _require_tenants(tenants: Sequence[TenantSpec]) -> None:
-    """Reject the tenant lists FairDR's init_state rejects."""
+def _tenant_table(tenants: Sequence[TenantSpec]) -> tuple[TenantQuota, ...]:
+    """The run's tenants sorted by UTF-8 bytes; rejects the lists FairDR's init_state rejects."""
     if not tenants or len({tenant.tenant for tenant in tenants}) != len(tenants):
         raise ValueError("Tenants must be nonempty and unique")
     for tenant in tenants:
         common._require_int("quota_gpus", tenant.quota_gpus, minimum=1)
+    return tuple(
+        TenantQuota(tenant.tenant, tenant.quota_gpus)
+        for tenant in sorted(tenants, key=lambda tenant: tenant.tenant.encode("utf-8"))
+    )
 
 
-def _charge_cursor(charge: DirectCharge, last_record_id: int | None) -> int:
-    """Validate a charge record as FairDR does before touching state; return its record ID.
+def _quotas(table: Sequence[TenantQuota] | Sequence[TenantWattTime]) -> dict[str, int]:
+    return {entry.tenant: entry.quota_gpus for entry in table}
 
-    Baseline states carry no tenant table, so a charge's tenant and quota are left to the
-    engine's input validation, which rejects jobs of unknown tenants or above quota.
-    """
+
+def _charge_cursor(
+    charge: DirectCharge, last_record_id: int | None, quotas: Mapping[str, int]
+) -> int:
+    """Validate a charge record exactly as FairDR does before touching state, including its
+    tenant's membership and quota; return its record ID."""
     for name in (
         "record_id",
         "cause_event_id",
@@ -96,17 +138,21 @@ def _charge_cursor(charge: DirectCharge, last_record_id: int | None) -> int:
         raise ValueError("Unknown charge kind")
     if charge.gpu_ms != charge.gpus * charge.duration_ms:
         raise ValueError("Charge GPU-time does not match duration and gang size")
+    if not isinstance(charge.tenant, str) or charge.tenant not in quotas:
+        raise ValueError("Charge names an unknown tenant")
+    if charge.gpus > quotas[charge.tenant]:
+        raise ValueError("A charged job exceeds its tenant quota")
     if charge.kind == "rollback":
         if charge.interval_start_ms != charge.interval_end_ms:
             raise ValueError("Rollback is an instantaneous lost-work charge")
     elif charge.interval_end_ms - charge.interval_start_ms != charge.duration_ms:
         raise ValueError("Slot-time charge must equal its interval duration")
-    if not isinstance(charge.tenant, str) or not charge.tenant:
-        raise ValueError("Charge names no tenant")
     return charge.record_id
 
 
-def _observe(view: ClusterView, state: GreedyState, config: FairDRConfig) -> GreedyState:
+def _observe[S: (GreedyState, ProportionalState, HyPPState)](
+    view: ClusterView, state: S, config: FairDRConfig
+) -> S:
     """Fold the view's new completions into the window and recompute the fallback flag."""
     completions = common.update_observations(
         state.completions, view.new_completions, size=config.residual_window
@@ -122,17 +168,26 @@ def _unit_weights(view: ClusterView) -> dict[str, Decimal]:
     return {tenant.tenant: Decimal(1) for tenant in view.tenants}
 
 
+def _fairdr_reprune(
+    view: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
+) -> tuple[int, ...]:
+    return common.prune(view, plans, target_w=target_w, deadline_ms=deadline_ms)
+
+
 def _headroom_actions(
     view: ClusterView,
     select: Callable[[ClusterView, int, int], tuple[int, ...]],
     resume_order: Callable[[ClusterView], tuple[int, ...]],
+    reprune: Callable[[ClusterView, tuple[int, ...], int, int], tuple[int, ...]] = (
+        _fairdr_reprune
+    ),
 ) -> list[Action]:
     """The shared headroom skeleton for a baseline with its own
     victim order and resume order. It follows common.headroom_actions step for step:
-    during notice, re-prune this event's withdrawable plans with FairDR's prune and cancel
-    the dropped ones; if the projection still exceeds the target, return only those
-    cancellations and Pause actions for new victims; otherwise also request every
-    eligible resume. Outside an event it only requests resumes.
+    during notice, re-prune this event's withdrawable plans (with FairDR's prune unless the
+    baseline has its own) and cancel the dropped ones; if the projection still exceeds the
+    target, return only those cancellations and Pause actions for new victims; otherwise
+    also request every eligible resume. Outside an event it only requests resumes.
     """
     event = view.active_event
     if event is None or view.now_ms >= event.end_ms:
@@ -155,7 +210,7 @@ def _headroom_actions(
             view,
             pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
         )
-        kept = common.prune(base, cancellable, target_w=event.target_w, deadline_ms=deadline)
+        kept = reprune(base, cancellable, event.target_w, deadline)
         cancelled = set(cancellable).difference(kept)
         actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
         view = replace(
@@ -165,6 +220,64 @@ def _headroom_actions(
     if common.projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
         return [*actions, *(Pause(job_id) for job_id in select(view, event.target_w, deadline))]
     return [*actions, *(Resume(job_id) for job_id in resume_order(view))]
+
+
+def _candidates(view: ClusterView) -> tuple[int, ...]:
+    """Allocated jobs without a pending pause plan, in view order."""
+    planned = {plan.job_id for plan in view.pause_plans}
+    return tuple(
+        job.job_id for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
+    )
+
+
+def _greedy_pick(
+    view: ClusterView,
+    selection: Sequence[int],
+    pool: Sequence[int],
+    deadline_ms: int,
+    *,
+    config: FairDRConfig,
+    fallback: bool,
+) -> int | None:
+    """The greedy-rank maximum over ``pool`` given ``selection``, from common.select_greedy
+    itself: the selection enters as due plans, exactly as select_greedy scores its own
+    picks, and the target sits one watt below the current projection, so the first pick
+    with positive relief ends the loop. None when no job in the pool frees anything."""
+    projection = common.projected_reserved_w(view, selection, deadline_ms=deadline_ms)
+    remaining = tuple(job_id for job_id in pool if job_id not in selection)
+    if projection == 0 or not remaining:
+        return None
+    event_id = view.active_event.event_id if view.active_event is not None else 0
+    planned = replace(
+        view,
+        pause_plans=(
+            *view.pause_plans,
+            *(PausePlanView(job_id, event_id, deadline_ms, None) for job_id in selection),
+        ),
+    )
+    picked = common.select_greedy(
+        planned,
+        target_w=projection - 1,
+        deadline_ms=deadline_ms,
+        weights=_unit_weights(view),
+        candidates=remaining,
+        config=config,
+        fallback=fallback,
+    )
+    return picked[0] if picked else None
+
+
+def _default_resume_order(view: ClusterView, held: frozenset[int] = frozenset()) -> tuple[int, ...]:
+    """Eligible PAUSED jobs (no pending plan, not held) by (state_enter_ms, tenant bytes,
+    job_id)."""
+    planned = {plan.job_id for plan in view.pause_plans}
+    eligible = [
+        job
+        for job in view.jobs
+        if job.state is JobState.PAUSED and job.job_id not in planned and job.job_id not in held
+    ]
+    eligible.sort(key=lambda job: (job.state_enter_ms, job.tenant.encode("utf-8"), job.job_id))
+    return tuple(job.job_id for job in eligible)
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,8 +292,7 @@ class ThroughputGreedy:
         return "throughput-greedy"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> GreedyState:
-        _require_tenants(tenants)
-        return GreedyState(None, (), False)
+        return GreedyState(_tenant_table(tenants), None, (), False)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: GreedyState
@@ -207,13 +319,19 @@ class ThroughputGreedy:
 
     def on_charge(self, charge: DirectCharge, state: GreedyState) -> GreedyState:
         return replace(
-            state, last_charge_record_id=_charge_cursor(charge, state.last_charge_record_id)
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
         )
 
 
 @dataclass(frozen=True, slots=True)
 class PerEventProportional:
-    """Each tenant sheds a share of the event's need proportional to its draw; no memory."""
+    """Each tenant sheds a share of the event's need proportional to its draw, with the
+    overshoot of its discrete gangs credited to the next tenant; victims are held until
+    the event ends. No memory across events: the split of an event is fixed at its notice
+    and used only for that event's re-prunes and extra victims."""
 
     config: FairDRConfig
 
@@ -221,26 +339,148 @@ class PerEventProportional:
     def name(self) -> str:
         return "per-event-proportional"
 
-    def init_state(self, tenants: Sequence[TenantSpec]) -> GreedyState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+    def init_state(self, tenants: Sequence[TenantSpec]) -> ProportionalState:
+        return ProportionalState(_tenant_table(tenants), None, (), False, None, ())
+
+    @staticmethod
+    def _draws(view: ClusterView) -> tuple[TenantDraw, ...]:
+        """Per-tenant gpus x active watts over the tenant's candidates, positive draws only,
+        larger draw first, then tenant bytes."""
+        allocations = {allocation.job_id: allocation for allocation in view.allocations}
+        jobs = {job.job_id: job for job in view.jobs}
+        totals: dict[str, int] = {}
+        for job_id in _candidates(view):
+            job = jobs[job_id]
+            draw = job.gpus * allocations[job_id].active_gpu_w
+            totals[job.tenant] = totals.get(job.tenant, 0) + draw
+        rows = [TenantDraw(tenant, draw) for tenant, draw in totals.items() if draw > 0]
+        rows.sort(key=lambda row: (-row.draw_w, row.tenant.encode("utf-8")))
+        return tuple(rows)
+
+    def _split(
+        self,
+        view: ClusterView,
+        draws: tuple[TenantDraw, ...],
+        pool: tuple[int, ...],
+        target_w: int,
+        deadline_ms: int,
+        fallback: bool,
+    ) -> tuple[int, ...]:
+        """Shares, carry, tenant-local prune and the unpruned tail sweep over ``pool``."""
+
+        def project(selection: Sequence[int]) -> int:
+            return common.projected_reserved_w(view, selection, deadline_ms=deadline_ms)
+
+        def pick(selection: Sequence[int], options: Sequence[int]) -> int | None:
+            return _greedy_pick(
+                view, selection, options, deadline_ms, config=self.config, fallback=fallback
+            )
+
+        need_w = project(()) - target_w
+        if need_w <= 0:
+            return ()
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        total = sum(row.draw_w for row in draws)
+        selected: list[int] = []
+        carry = Fraction(0)
+        for row in draws:
+            need = Fraction(need_w * row.draw_w, total) - carry
+            own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
+            before = project(selected)
+            mine: list[int] = []
+            while before - project((*selected, *mine)) < need:
+                chosen = pick((*selected, *mine), own)
+                if chosen is None:
+                    break
+                mine.append(chosen)
+            changed = True
+            while changed:  # tenant-local prune, in reverse selection order
+                changed = False
+                for job_id in tuple(reversed(mine)):
+                    reduced = [entry for entry in mine if entry != job_id]
+                    if before - project((*selected, *reduced)) >= need:
+                        mine = reduced
+                        changed = True
+            carry = before - project((*selected, *mine)) - need
+            selected.extend(mine)
+        while project(selected) > target_w:  # tail sweep, never pruned
+            chosen = pick(selected, pool)
+            if chosen is None:
+                break
+            selected.append(chosen)
+        return tuple(selected)
+
+    def _event_draws(self, view: ClusterView, state: ProportionalState) -> tuple[TenantDraw, ...]:
+        event = view.active_event
+        if event is not None and state.event_id == event.event_id:
+            return state.draws
+        return self._draws(view)
 
     def on_signal(
-        self, view: ClusterView, event: CurtailmentEvent, state: GreedyState
-    ) -> tuple[list[Action], GreedyState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        self, view: ClusterView, event: CurtailmentEvent, state: ProportionalState
+    ) -> tuple[list[Action], ProportionalState]:
+        state = _observe(view, state, self.config)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        draws = self._draws(view)
+        state = replace(state, event_id=event.event_id, draws=draws)
+        selected = self._split(
+            view,
+            draws,
+            _candidates(view),
+            event.target_w,
+            event.start_ms,
+            state.prediction_fallback,
+        )
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
-        self, view: ClusterView, state: GreedyState
-    ) -> tuple[list[Action], GreedyState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        self, view: ClusterView, state: ProportionalState
+    ) -> tuple[list[Action], ProportionalState]:
+        state = _observe(view, state, self.config)
+        draws = self._event_draws(view, state)
+        fallback = state.prediction_fallback
+        event = view.active_event
 
-    def on_charge(self, charge: DirectCharge, state: GreedyState) -> GreedyState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            return self._split(
+                current, draws, _candidates(current), target_w, deadline_ms, fallback
+            )
+
+        def reprune(
+            base: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
+        ) -> tuple[int, ...]:
+            # The event's own split over the plans that can still be withdrawn.
+            return self._split(base, draws, plans, target_w, deadline_ms, fallback)
+
+        def resume_order(current: ClusterView) -> tuple[int, ...]:
+            held = frozenset(
+                job.job_id
+                for job in current.jobs
+                if event is not None
+                and current.now_ms < event.end_ms
+                and job.state is JobState.PAUSED
+                and job.pause_cause_event_id == event.event_id
+            )
+            return _default_resume_order(current, held)
+
+        return _headroom_actions(view, select, resume_order, reprune), state
+
+    def on_charge(self, charge: DirectCharge, state: ProportionalState) -> ProportionalState:
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class HyPPCumulativeWatts:
-    """Tenant-first min-max on committed watt-milliseconds per quota GPU."""
+    """Tenant-first min-max on committed watt-milliseconds per quota GPU. Each step takes
+    every tenant's greedy-rank maximum and picks the one whose tenant has the smallest
+    ratio after the pick, ties to the earlier tenant. Prune survivors commit their marginal
+    relief, replayed in selection order, times the event time it covers; the commitment
+    is never reconciled with what was delivered."""
 
     config: FairDRConfig
 
@@ -249,43 +489,217 @@ class HyPPCumulativeWatts:
         return "hypp-cumulative-watts"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> HyPPState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        rows = tuple(
+            TenantWattTime(row.tenant, row.quota_gpus, 0) for row in _tenant_table(tenants)
+        )
+        return HyPPState(rows, None, (), False)
+
+    def _select(
+        self, view: ClusterView, state: HyPPState, target_w: int, deadline_ms: int
+    ) -> tuple[tuple[int, ...], HyPPState]:
+        event = view.active_event
+        if event is None:
+            raise ValueError("Selection requires an announced or active event")
+        hold_ms = max(0, event.end_ms - deadline_ms)
+        pool = _candidates(view)
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        tentative = {row.tenant: row.committed_w_ms for row in state.watt_time}
+        selected: list[int] = []
+        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+            best: tuple[Fraction, int, int] | None = None
+            for row in state.watt_time:
+                own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
+                pick = _greedy_pick(
+                    view,
+                    selected,
+                    own,
+                    deadline_ms,
+                    config=self.config,
+                    fallback=state.prediction_fallback,
+                )
+                if pick is None:
+                    continue
+                relief = common.marginal_relief_w(view, selected, pick, deadline_ms=deadline_ms)
+                key = Fraction(tentative[row.tenant] + relief * hold_ms, row.quota_gpus)
+                if best is None or key < best[0]:
+                    best = (key, pick, relief)
+            if best is None:
+                break
+            _, pick, relief = best
+            selected.append(pick)
+            tentative[tenant_of[pick]] += relief * hold_ms
+        survivors = common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        committed = {row.tenant: row.committed_w_ms for row in state.watt_time}
+        done: list[int] = []
+        for job_id in survivors:
+            relief = common.marginal_relief_w(view, done, job_id, deadline_ms=deadline_ms)
+            committed[tenant_of[job_id]] += relief * hold_ms
+            done.append(job_id)
+        rows = tuple(replace(row, committed_w_ms=committed[row.tenant]) for row in state.watt_time)
+        return survivors, replace(state, watt_time=rows)
+
+    @staticmethod
+    def _resume_order(view: ClusterView, state: HyPPState) -> tuple[int, ...]:
+        """Most committed watt-time per quota GPU first, then (state_enter_ms, tenant
+        bytes, job_id)."""
+        ratio = {
+            row.tenant: Fraction(row.committed_w_ms, row.quota_gpus) for row in state.watt_time
+        }
+        planned = {plan.job_id for plan in view.pause_plans}
+        eligible = [
+            job for job in view.jobs if job.state is JobState.PAUSED and job.job_id not in planned
+        ]
+        eligible.sort(
+            key=lambda job: (
+                -ratio[job.tenant],
+                job.state_enter_ms,
+                job.tenant.encode("utf-8"),
+                job.job_id,
+            )
+        )
+        return tuple(job.job_id for job in eligible)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: HyPPState
     ) -> tuple[list[Action], HyPPState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        state = _observe(view, state, self.config)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected, state = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(self, view: ClusterView, state: HyPPState) -> tuple[list[Action], HyPPState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        state = _observe(view, state, self.config)
+        after = state
+
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            nonlocal after
+            selected, after = self._select(current, state, target_w, deadline_ms)
+            return selected
+
+        actions = _headroom_actions(
+            view, select, lambda current: self._resume_order(current, state)
+        )
+        return actions, after
 
     def on_charge(self, charge: DirectCharge, state: HyPPState) -> HyPPState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.watt_time)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
 class AstraeaStyle:
-    """The tenant with the most attained GPU-time per quota GPU sheds first."""
+    """The tenant with the most attained GPU-time per quota GPU, projected to the event's
+    end, sheds first; within it, the job with the most attained service. Attainment is
+    allocated GPU time read from view.tenant_usage, so finished jobs count. Positive
+    relief only, then FairDR's prune; the least-served tenant resumes first."""
 
     @property
     def name(self) -> str:
         return "astraea-style"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return ChargeCursorState(_tenant_table(tenants), None)
+
+    @staticmethod
+    def _attained(view: ClusterView, state: ChargeCursorState) -> dict[str, int]:
+        attained = {usage.tenant: usage.attained_gpu_ms for usage in view.tenant_usage}
+        missing = [row.tenant for row in state.tenants if row.tenant not in attained]
+        if missing:
+            raise ValueError(f"No attained GPU-time for tenant {missing[0]!r}")
+        return attained
+
+    def _select(
+        self, view: ClusterView, state: ChargeCursorState, target_w: int, deadline_ms: int
+    ) -> tuple[int, ...]:
+        """Most served tenant by projected ratio, then earliest UTF-8; within it the most
+        attained service (gpus x elapsed_ms), then lowest job_id; rescored each pick."""
+        event = view.active_event
+        if event is None:
+            raise ValueError("Selection requires an announced or active event")
+        attained = self._attained(view, state)
+        quotas = _quotas(state.tenants)
+        jobs = {job.job_id: job for job in view.jobs}
+        pool = _candidates(view)
+        selected: list[int] = []
+        while common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w:
+            remaining = [job_id for job_id in pool if job_id not in selected]
+            positive = [
+                job_id
+                for job_id in remaining
+                if common.marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms) > 0
+            ]
+            if not positive:
+                break
+            unselected_gpus: dict[str, int] = {}
+            for job_id in remaining:
+                job = jobs[job_id]
+                unselected_gpus[job.tenant] = unselected_gpus.get(job.tenant, 0) + job.gpus
+
+            remaining_ms = event.end_ms - view.now_ms
+            ratios = {
+                name: Fraction(
+                    attained[name] + unselected_gpus[name] * remaining_ms,
+                    quotas[name] * event.end_ms,
+                )
+                for name in sorted({jobs[job_id].tenant for job_id in positive})
+            }
+            tenant = min(ratios, key=lambda name: (-ratios[name], name.encode("utf-8")))
+            selected.append(
+                min(
+                    (job_id for job_id in positive if jobs[job_id].tenant == tenant),
+                    key=lambda job_id: (-jobs[job_id].gpus * jobs[job_id].elapsed_ms, job_id),
+                )
+            )
+        return common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+
+    def _resume_order(self, view: ClusterView, state: ChargeCursorState) -> tuple[int, ...]:
+        """Least attained GPU-time per quota GPU first, then (state_enter_ms, tenant bytes,
+        job_id)."""
+        attained = self._attained(view, state)
+        quotas = _quotas(state.tenants)
+        planned = {plan.job_id for plan in view.pause_plans}
+        eligible = [
+            job for job in view.jobs if job.state is JobState.PAUSED and job.job_id not in planned
+        ]
+        eligible.sort(
+            key=lambda job: (
+                Fraction(attained[job.tenant], quotas[job.tenant]),
+                job.state_enter_ms,
+                job.tenant.encode("utf-8"),
+                job.job_id,
+            )
+        )
+        return tuple(job.job_id for job in eligible)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
         self, view: ClusterView, state: ChargeCursorState
     ) -> tuple[list[Action], ChargeCursorState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return _headroom_actions(
+            view,
+            lambda current, target_w, deadline_ms: self._select(
+                current, state, target_w, deadline_ms
+            ),
+            lambda current: self._resume_order(current, state),
+        ), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,10 +729,10 @@ class FixedPriority:
         raise ValueError(f"Tenant {tenant!r} has no priority tier")
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
-        _require_tenants(tenants)
-        for tenant in tenants:
+        table = _tenant_table(tenants)
+        for tenant in table:
             self._tier(tenant.tenant)
-        return ChargeCursorState(None)
+        return ChargeCursorState(table, None)
 
     def _select(self, view: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
         """Lowest tier first, then largest marginal relief, tenant bytes and job_id; only
@@ -374,7 +788,12 @@ class FixedPriority:
         return _headroom_actions(view, self._select, self._resume_order), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
-        return ChargeCursorState(_charge_cursor(charge, state.last_charge_record_id))
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,17 +806,69 @@ class RoundRobinBurden:
         return "round-robin-burden"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> RoundRobinState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return RoundRobinState(0, _tenant_table(tenants), None)
+
+    @staticmethod
+    def _select(
+        view: ClusterView, state: RoundRobinState, target_w: int, deadline_ms: int
+    ) -> tuple[tuple[int, ...], RoundRobinState]:
+        """Each turn the pointed tenant gives up its largest-relief candidate (then lowest
+        job_id) if it has one with positive relief; stop once compliant or after a full
+        round without a pick. FairDR's prune follows, and the pointer moves past the tenant
+        of the last survivor, so a tenant whose pick was pruned keeps its turn."""
+        names = [row.tenant for row in state.tenants]
+        count = len(names)
+        if not 0 <= state.pointer < count:
+            raise ValueError("Round-robin pointer is outside the tenant table")
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        pool = _candidates(view)
+        selected: list[int] = []
+        pointer, idle = state.pointer, 0
+        while (
+            idle < count
+            and common.projected_reserved_w(view, selected, deadline_ms=deadline_ms) > target_w
+        ):
+            ranked = []
+            for job_id in pool:
+                if tenant_of[job_id] != names[pointer] or job_id in selected:
+                    continue
+                relief = common.marginal_relief_w(view, selected, job_id, deadline_ms=deadline_ms)
+                if relief > 0:
+                    ranked.append((-relief, job_id))
+            if ranked:
+                selected.append(min(ranked)[1])
+                idle = 0
+            else:
+                idle += 1
+            pointer = (pointer + 1) % count
+        survivors = common.prune(view, selected, target_w=target_w, deadline_ms=deadline_ms)
+        if survivors:
+            state = replace(state, pointer=(names.index(tenant_of[survivors[-1]]) + 1) % count)
+        return survivors, state
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: RoundRobinState
     ) -> tuple[list[Action], RoundRobinState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected, state = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
 
     def on_headroom(
         self, view: ClusterView, state: RoundRobinState
     ) -> tuple[list[Action], RoundRobinState]:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        after = state
+
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            nonlocal after
+            selected, after = self._select(current, state, target_w, deadline_ms)
+            return selected
+
+        return _headroom_actions(view, select, _default_resume_order), after
 
     def on_charge(self, charge: DirectCharge, state: RoundRobinState) -> RoundRobinState:
-        raise NotImplementedError(_NOT_IMPLEMENTED)
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )

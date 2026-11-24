@@ -1,4 +1,4 @@
-"""Throughput-greedy and fixed-priority driving the engine on the toy instances.
+"""The baselines driving the engine on the toy instances.
 
 Expected values are the hand-derived Toy 1 and Toy 2 answers and baseline hand-runs,
 never output of the code under test.
@@ -13,7 +13,15 @@ from fairdr.core.engine import EngineInputs, Sim, create_sim, observe_jobs, reco
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import CapViolation, JobState, NodeSpec, PowerModelSpec
 from fairdr.policies.api import CurtailmentPolicy
-from fairdr.policies.baselines import FixedPriority, TenantTier, ThroughputGreedy
+from fairdr.policies.baselines import (
+    AstraeaStyle,
+    FixedPriority,
+    HyPPCumulativeWatts,
+    PerEventProportional,
+    RoundRobinBurden,
+    TenantTier,
+    ThroughputGreedy,
+)
 from fairdr.policies.fairdr import FairDR
 
 MINUTE = 60_000
@@ -140,8 +148,96 @@ def test_fixed_priority_seed_0_sheds_tenant_b_on_both_toys() -> None:
     assert records(second).violations == ()
 
 
+def test_toy1_per_event_proportional_holds_j1_and_j3_for_the_event() -> None:
+    # Baseline specification section 9.2: J4 runs once J2 finishes at 60; the held
+    # victims restore together at CAP_END.
+    sim = _run(toy1(), PerEventProportional(CONFIG))
+    assert _finishes(sim) == {1: 183, 2: 60, 3: 243, 4: 90}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 50, 110),
+        (1, "restore", 1, 110, 112),
+        (1, "signal_checkpoint", 1, 49, 50),
+        (3, "pause", 1, 50, 110),
+        (3, "restore", 1, 110, 112),
+        (3, "signal_checkpoint", 1, 49, 50),
+        (4, "defer", 1, 50, 60),
+    ]
+    assert records(sim).violations == ()
+
+
+def test_toy2_per_event_proportional_pauses_a_every_event() -> None:
+    sim = _run(toy2(), PerEventProportional(CONFIG))
+    assert _finishes(sim) == {1: 780, 2: 1_000}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 60, 120),
+        (1, "pause", 2, 180, 240),
+        (1, "pause", 3, 300, 360),
+    ]
+    assert records(sim).violations == ()
+
+
+def test_toy1_hypp_follows_the_alternative_plan() -> None:
+    # Baseline specification section 9.2: the oracle's alternative plan {J1, J2}.
+    sim = _run(toy1(), HyPPCumulativeWatts(CONFIG))
+    assert _finishes(sim) == {1: 183, 2: 123, 3: 180, 4: 210}
+    assert records(sim).violations == ()
+    assert {episode[0] for episode in _episodes(sim) if episode[1] == "pause"} == {1, 2}
+
+
+def test_toy2_hypp_alternates_a_b_a() -> None:
+    sim = _run(toy2(), HyPPCumulativeWatts(CONFIG))
+    assert _finishes(sim) == {1: 720, 2: 1_060}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 60, 120),
+        (1, "pause", 3, 300, 360),
+        (2, "pause", 2, 180, 240),
+    ]
+    assert records(sim).violations == ()
+
+
+def test_toy1_astraea_style_follows_the_throughput_timeline() -> None:
+    sim = _run(toy1(), AstraeaStyle())
+    assert _finishes(sim) == {1: 120, 2: 60, 3: 243, 4: 273}
+    assert _trajectory(sim) == _trajectory(_run(toy1(), ThroughputGreedy(CONFIG)))
+
+
+def test_toy2_astraea_style_alternates_a_b_a() -> None:
+    sim = _run(toy2(), AstraeaStyle())
+    assert _finishes(sim) == {1: 720, 2: 1_060}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 60, 120),
+        (1, "pause", 3, 300, 360),
+        (2, "pause", 2, 180, 240),
+    ]
+    assert records(sim).violations == ()
+
+
+def test_toy1_round_robin_follows_the_throughput_timeline() -> None:
+    sim = _run(toy1(), RoundRobinBurden())
+    assert _finishes(sim) == {1: 120, 2: 60, 3: 243, 4: 273}
+    assert _trajectory(sim) == _trajectory(_run(toy1(), ThroughputGreedy(CONFIG)))
+
+
+def test_toy2_round_robin_alternates_a_b_a() -> None:
+    sim = _run(toy2(), RoundRobinBurden())
+    assert _finishes(sim) == {1: 720, 2: 1_060}
+    assert _episodes(sim) == [
+        (1, "pause", 1, 60, 120),
+        (1, "pause", 3, 300, 360),
+        (2, "pause", 2, 180, 240),
+    ]
+    assert records(sim).violations == ()
+
+
 def test_infeasible_cap_pauses_every_running_job_and_logs_one_violation() -> None:
-    for policy in (ThroughputGreedy(CONFIG), FixedPriority(SEED_0_TIERS)):
+    for policy in (
+        ThroughputGreedy(CONFIG),
+        FixedPriority(SEED_0_TIERS),
+        PerEventProportional(CONFIG),
+        HyPPCumulativeWatts(CONFIG),
+        AstraeaStyle(),
+        RoundRobinBurden(),
+    ):
         sim = create_sim(toy1(target_w=0), policy)
         run_until(sim, 51 * MINUTE)
         states = {job.job_id: job.state for job in observe_jobs(sim)}

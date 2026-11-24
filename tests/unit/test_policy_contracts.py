@@ -14,6 +14,7 @@ from fairdr.policies.baselines import (
     HyPPCumulativeWatts,
     HyPPState,
     PerEventProportional,
+    ProportionalState,
     RoundRobinBurden,
     RoundRobinState,
     TenantTier,
@@ -28,7 +29,7 @@ def test_every_policy_satisfies_the_protocol_and_has_a_config_name() -> None:
     scoring = FairDRConfig()
     fairdr: CurtailmentPolicy[FairDRState] = FairDR(scoring)
     greedy: CurtailmentPolicy[GreedyState] = ThroughputGreedy(scoring)
-    proportional: CurtailmentPolicy[GreedyState] = PerEventProportional(scoring)
+    proportional: CurtailmentPolicy[ProportionalState] = PerEventProportional(scoring)
     hypp: CurtailmentPolicy[HyPPState] = HyPPCumulativeWatts(scoring)
     astraea: CurtailmentPolicy[ChargeCursorState] = AstraeaStyle()
     fixed: CurtailmentPolicy[ChargeCursorState] = FixedPriority((TenantTier("A", 0),))
