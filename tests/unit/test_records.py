@@ -6,6 +6,7 @@ from fairdr.model.records import (
     JOB_STATE_CHANGES,
     REASON_KIND,
     JobState,
+    Perturbation,
     TransitionKind,
     TransitionReason,
     TransitionRecord,
@@ -99,3 +100,10 @@ def test_records_reject_mismatched_kind_reason_or_states(
 ) -> None:
     with pytest.raises(ValueError):
         record(kind, reason, before, after)
+
+
+def test_holds_start_at_the_fork_unless_offsets_are_given() -> None:
+    at_fork = Perturbation((3,), 1_000, "execution_hold")
+    assert at_fork.start_offsets_ms == ()
+    staggered = Perturbation((3, 5), 1_000, "execution_hold", start_offsets_ms=(0, 300_000))
+    assert staggered.start_offsets_ms == (0, 300_000)
