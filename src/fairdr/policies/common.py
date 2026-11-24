@@ -119,6 +119,53 @@ class _Projection:
             raise ValueError("A release cannot free more than facility reserved power")
         return result, drained
 
+    def projected(self, selection: Sequence[int] = (), excluded: Sequence[int] = ()) -> int:
+        """``projected_reserved_w`` for this projection's view and deadline."""
+        return self.evaluate(self.selected(selection, excluded))[0]
+
+    def relief(self, selection: Sequence[int], job_id: int, excluded: Sequence[int] = ()) -> int:
+        """``marginal_relief_w`` for this projection's view and deadline."""
+        selected = self.selected(selection, excluded)
+        _require_int("job_id", job_id)
+        return self.evaluate(selected)[0] - self.evaluate(selected | {job_id})[0]
+
+    def reliefs(self, selected: set[int], job_ids: Sequence[int]) -> tuple[int, ...]:
+        """Each job's marginal relief on top of ``selected``, a set from ``selected()``.
+
+        Equal job by job to ``evaluate(selected)[0] - evaluate(selected | {job})[0]``. The
+        selection's release and the nodes one more release could empty are found once, so
+        the cost per job grows with neither the selection nor the node count.
+        """
+        before = self.evaluate(selected)[0]
+        released = self.reserved_w - sum(self._release_w(job_id) for job_id in sorted(selected))
+        # A node drains with one more release only if it misses at most that job's slots.
+        near: list[tuple[int, int | None]] = []
+        if self.target is not None:
+            for _, owners, idle_w in self.drainable:
+                missing = owners.difference(selected)
+                if len(missing) <= 1:
+                    near.append((idle_w, next(iter(missing), None)))
+        result: list[int] = []
+        for job_id in job_ids:
+            if job_id in selected:
+                result.append(0)
+                continue
+            value = released - self._release_w(job_id)
+            if self.target is not None:
+                for idle_w, owner in near:
+                    if value <= self.target:
+                        break
+                    if owner is None or owner == job_id:
+                        value -= idle_w
+            if value < 0:
+                raise ValueError("A release cannot free more than facility reserved power")
+            result.append(before - value)
+        return tuple(result)
+
+
+ReservedProjection = _Projection
+"""Public name for building one projection per callback and evaluating many selections."""
+
 
 def projected_reserved_w(
     view: ClusterView,
@@ -443,37 +490,102 @@ def select_greedy(
     candidates: Sequence[int],
     config: FairDRConfig,
     fallback: bool,
+    projection: ReservedProjection | None = None,
 ) -> tuple[int, ...]:
-    """Pick by rescored greedy rank until the projection is compliant, in selection order."""
+    """Pick by rescored greedy rank until the projection is compliant, in selection order.
+
+    ``projection``, when given, must be ``ReservedProjection(view, deadline_ms)``; passing
+    it lets one callback reuse a single projection for selection and pruning.
+    """
     _require_int("target_w", target_w)
-    jobs = {job.job_id: job for job in view.jobs}
+    return _greedy_picks(
+        view,
+        projection,
+        (),
+        target_w=target_w,
+        deadline_ms=deadline_ms,
+        weights=weights,
+        candidates=candidates,
+        config=config,
+        fallback=fallback,
+    )
+
+
+def greedy_pick(
+    view: ClusterView,
+    projection: ReservedProjection,
+    selection: Sequence[int],
+    pool: Sequence[int],
+    *,
+    deadline_ms: int,
+    weights: Mapping[str, Decimal],
+    config: FairDRConfig,
+    fallback: bool,
+) -> int | None:
+    """The greedy-rank maximum over ``pool`` given ``selection``, or None when no job in the
+    pool frees anything. The selection is scored as plans due at ``deadline_ms``, exactly as
+    select_greedy scores its own earlier picks; ``projection`` is that of ``view``."""
+    before = projection.projected(selection)
+    taken = set(selection)
+    remaining = tuple(job_id for job_id in pool if job_id not in taken)
+    if before == 0 or not remaining:
+        return None
+    picked = _greedy_picks(
+        view,
+        projection,
+        tuple(selection),
+        target_w=before - 1,
+        deadline_ms=deadline_ms,
+        weights=weights,
+        candidates=remaining,
+        config=config,
+        fallback=fallback,
+    )
+    return picked[0] if picked else None
+
+
+def _greedy_picks(
+    view: ClusterView,
+    projection: ReservedProjection | None,
+    initial: tuple[int, ...],
+    *,
+    target_w: int,
+    deadline_ms: int,
+    weights: Mapping[str, Decimal],
+    candidates: Sequence[int],
+    config: FairDRConfig,
+    fallback: bool,
+) -> tuple[int, ...]:
+    """The rescored greedy loop. ``initial`` jobs count as plans due at the deadline."""
+    jobs = {job.job_id: job for job in view.jobs} if projection is None else projection.jobs
     remaining = set(candidates)
     if len(remaining) != len(candidates) or remaining.difference(jobs):
         raise ValueError("Candidate IDs must be unique known jobs")
-    projection = _Projection(view, deadline_ms)
-    projected_selection = projection.selected(())
+    if projection is None:
+        projection = _Projection(view, deadline_ms)
+    projected_selection = projection.selected(initial)
     selected: list[int] = []
     cache: dict[int, tuple[tuple[int, Decimal, bool], tuple[Decimal, int, bytes, int]]] = {}
-    while (before := projection.evaluate(projected_selection)[0]) > target_w:
+    while projection.evaluate(projected_selection)[0] > target_w:
         scoring_view = view
-        if config.queue_aware and not fallback and selected:
+        if config.queue_aware and not fallback and (initial or selected):
             event_id = view.active_event.event_id if view.active_event else 0
             scoring_view = replace(
                 view,
                 pause_plans=view.pause_plans
                 + tuple(
                     PausePlanView(identifier, event_id, deadline_ms, None)
-                    for identifier in selected
+                    for identifier in (*initial, *selected)
                 ),
             )
+        order = [job_id for job_id in sorted(remaining) if jobs[job_id].state in _ALLOCATED]
         ranked = []
-        for job_id in sorted(remaining):
-            job = jobs[job_id]
-            if job.state not in _ALLOCATED:
-                continue
-            relief = before - projection.evaluate(projected_selection | {job_id})[0]
+        for job_id, relief in zip(
+            order, projection.reliefs(projected_selection, order), strict=True
+        ):
             if relief <= 0:
                 continue
+            job = jobs[job_id]
             blocked = (
                 config.queue_aware
                 and not fallback
@@ -505,37 +617,30 @@ def select_greedy(
 
 
 def prune(
-    view: ClusterView, selection: Sequence[int], *, target_w: int, deadline_ms: int
-) -> tuple[int, ...]:
-    """Drop, in reverse selection order, any victim whose removal stays compliant."""
-    return _prune(view, selection, target_w=target_w, deadline_ms=deadline_ms)
-
-
-def _prune(
     view: ClusterView,
     selection: Sequence[int],
     *,
     target_w: int,
     deadline_ms: int,
-    exclude_plan_job_ids: Sequence[int] = (),
+    projection: ReservedProjection | None = None,
 ) -> tuple[int, ...]:
+    """Drop, in reverse selection order, any victim whose removal stays compliant.
+
+    ``projection``, when given, must be ``ReservedProjection(view, deadline_ms)``.
+    """
     result = list(selection)
     if len(set(result)) != len(result):
         raise ValueError("Victim IDs must be unique")
+    if not result:
+        return ()
+    if projection is None:
+        projection = _Projection(view, deadline_ms)
     changed = True
     while changed:
         changed = False
         for job_id in tuple(reversed(result)):
             reduced = [entry for entry in result if entry != job_id]
-            if (
-                projected_reserved_w(
-                    view,
-                    reduced,
-                    deadline_ms=deadline_ms,
-                    exclude_plan_job_ids=exclude_plan_job_ids,
-                )
-                <= target_w
-            ):
+            if projection.projected(reduced) <= target_w:
                 result = reduced
                 changed = True
     return tuple(result)
@@ -606,6 +711,35 @@ def resume_order(view: ClusterView, *, weights: Mapping[str, Decimal]) -> tuple[
     )
 
 
+def _greedy_victims(
+    view: ClusterView,
+    *,
+    target_w: int,
+    deadline_ms: int,
+    weights: Mapping[str, Decimal],
+    config: FairDRConfig,
+    fallback: bool,
+) -> tuple[int, ...]:
+    """Greedy picks over the unplanned allocated jobs, then the prune, on one projection."""
+    planned = {plan.job_id for plan in view.pause_plans}
+    candidates = tuple(
+        job.job_id for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
+    )
+    _require_int("target_w", target_w)
+    projection = _Projection(view, deadline_ms)
+    selected = select_greedy(
+        view,
+        target_w=target_w,
+        deadline_ms=deadline_ms,
+        weights=weights,
+        candidates=candidates,
+        config=config,
+        fallback=fallback,
+        projection=projection,
+    )
+    return prune(view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection)
+
+
 def signal_actions(
     view: ClusterView,
     event: CurtailmentEvent,
@@ -616,22 +750,16 @@ def signal_actions(
 ) -> list[Action]:
     """Shared notice-time victim selection; state updates remain in the policy."""
     view = replace(view, active_event=event, announced_target_w=event.target_w)
-    planned = {plan.job_id for plan in view.pause_plans}
-    candidates = tuple(
-        job.job_id for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
-    )
-    selected = select_greedy(
-        view,
-        target_w=event.target_w,
-        deadline_ms=event.start_ms,
-        weights=weights,
-        candidates=candidates,
-        config=config,
-        fallback=fallback,
-    )
     return [
         Pause(job_id)
-        for job_id in prune(view, selected, target_w=event.target_w, deadline_ms=event.start_ms)
+        for job_id in _greedy_victims(
+            view,
+            target_w=event.target_w,
+            deadline_ms=event.start_ms,
+            weights=weights,
+            config=config,
+            fallback=fallback,
+        )
     ]
 
 
@@ -660,13 +788,11 @@ def headroom_actions(
                 else plan.deadline_ms
             )
         )
-        kept = _prune(
+        base = replace(
             view,
-            cancellable,
-            target_w=event.target_w,
-            deadline_ms=deadline,
-            exclude_plan_job_ids=cancellable,
+            pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancellable),
         )
+        kept = prune(base, cancellable, target_w=event.target_w, deadline_ms=deadline)
         cancelled = set(cancellable).difference(kept)
         actions.extend(CancelPause(job_id) for job_id in cancellable if job_id in cancelled)
         view = replace(
@@ -674,19 +800,13 @@ def headroom_actions(
             pause_plans=tuple(plan for plan in view.pause_plans if plan.job_id not in cancelled),
         )
     if projected_reserved_w(view, (), deadline_ms=deadline) > event.target_w:
-        planned = {plan.job_id for plan in view.pause_plans}
-        candidates = tuple(
-            job.job_id for job in view.jobs if job.state in _ALLOCATED and job.job_id not in planned
-        )
-        selected = select_greedy(
+        selected = _greedy_victims(
             view,
             target_w=event.target_w,
             deadline_ms=deadline,
             weights=weights,
-            candidates=candidates,
             config=config,
             fallback=fallback,
         )
-        selected = prune(view, selected, target_w=event.target_w, deadline_ms=deadline)
         return [*actions, *(Pause(job_id) for job_id in selected)]
     return [*actions, *(Resume(job_id) for job_id in resume_order(view, weights=weights))]
