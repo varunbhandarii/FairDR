@@ -100,15 +100,20 @@ def test_fork_time_validation_keeps_ids_tenants_offsets_and_the_cap_free_window(
     )
     run_until(sim, 10)
     snap = snapshot(sim)
-    for perturbation, message in (
-        (_hold(9, duration_ms=5), "name a job"),
-        (_hold(1, 2, duration_ms=5), "one held job per tenant"),
-        (_hold(1, duration_ms=5, offsets=(-1,)), "offset"),
-        (_hold(1, duration_ms=0), "positive"),
-        (_hold(1, duration_ms=5, offsets=(500,)), "cap-free"),
+    for build, message in (
+        (lambda: _hold(9, duration_ms=5), "name a job"),
+        (lambda: _hold(1, 2, duration_ms=5), "one held job per tenant"),
+        (lambda: _hold(1, duration_ms=5, offsets=(500,)), "cap-free"),
     ):
         with pytest.raises(InvalidForkError, match=message):
-            fork(snap, perturb=perturbation)
+            fork(snap, perturb=build())
+    # A malformed hold is rejected by the record or by the fork; either is a ValueError.
+    for build, message in (
+        (lambda: _hold(1, duration_ms=5, offsets=(-1,)), "offset"),
+        (lambda: _hold(1, duration_ms=0), "positive"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            fork(snap, perturb=build())
 
 
 def test_a_later_hold_keeps_the_periodic_checkpoints_before_it() -> None:
