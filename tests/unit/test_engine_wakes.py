@@ -7,7 +7,7 @@ from fairdr.core.engine import create_sim, observe_jobs, records, run_until
 from fairdr.core.invariants import check
 from fairdr.metrics.core import energy_mj
 from fairdr.model.inputs import CurtailmentEvent
-from fairdr.model.records import TransitionReason
+from fairdr.model.records import TransitionKind, TransitionReason
 from fairdr.policies.api import Pause
 from tests.fixtures.engine_cases import DEFAULT_POWER, Scripted, inputs, job
 
@@ -150,3 +150,36 @@ def test_a_zero_length_wake_resumes_its_paused_job_in_the_same_pass() -> None:
     resumed = [r.time_ms for r in records(sim).transitions if r.reason is TransitionReason.RESUMED]
     assert resumed == [2_000]
     assert observe_jobs(sim)[0].finish_ms == 11_000
+
+
+def test_a_head_deferred_for_its_wake_stays_deferred_until_the_cap_permits() -> None:
+    # A's job 3 needs node 2 woken after cap start drains it; tenant B's arrivals during
+    # the cap run dispatch passes. Job 3 must stay DEFERRED through them, with one defer
+    # charge slice per pass boundary but no DEFERRED -> QUEUED -> DEFERRED flips.
+    sim = create_sim(
+        inputs(
+            (
+                job(1, "A", service_ms=6_000_000, gpus=8),
+                job(2, "A", service_ms=600_000, gpus=8),
+                job(3, "A", service_ms=1_200_000, gpus=8),
+                *(job(10 + k, "B", submit_ms=(11 + 2 * k) * 60_000, gpus=1) for k in range(4)),
+            ),
+            {"A": (1, 2), "B": (0,)},
+            events=(CurtailmentEvent(1, 300_000, 600_000, 1_200_000, 3_490),),
+        ),
+        Scripted(),
+    )
+    run_until(sim, 1_200_001)
+    check(sim)
+    job3 = [
+        (record.time_ms, record.reason)
+        for record in records(sim).transitions
+        if record.job_id == 3 and record.kind is TransitionKind.JOB_STATE
+    ]
+    assert job3 == [
+        (0, TransitionReason.ARRIVED),
+        (600_000, TransitionReason.CAP_DEFERRED),
+        (1_200_000, TransitionReason.DEFERRAL_CLEARED_AT_CAP_END),
+    ]
+    charged = sum(c.gpu_ms for c in records(sim).charges if c.job_id == 3 and c.kind == "defer")
+    assert charged == 8 * 600_000

@@ -963,6 +963,9 @@ def _dispatch(sim: Sim) -> None:
                         _rejection(sim, index, TransitionReason.HELD_BY_POLICY)
                         break
                     if allocation is None:
+                        reservation = _wake_reservation(sim, index)
+                        if reservation is not None and not _wake_fits(sim, index, reservation):
+                            break  # the wake it needs still fails the guard: stay deferred
                         _close_charge(sim, index)
                         sim._policy_deferred.pop(job.job_id, None)
                         _change(
