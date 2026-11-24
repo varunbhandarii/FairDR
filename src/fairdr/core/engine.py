@@ -932,14 +932,19 @@ def _dispatch(sim: Sim) -> None:
             if _state(sim, index) is not JobState.PAUSED:
                 continue
             allocation = _placement(sim, index)
+            if allocation is None and _request_wake(sim, index):
+                # A zero-length wake has already completed; otherwise wait for the wake.
+                allocation = _placement(sim, index)
+                if allocation is None:
+                    sim._resume_requests.append(job_id)
+                    continue
             if allocation is None:
-                if not _request_wake(sim, index):
-                    reason = (
-                        TransitionReason.OVER_POWER
-                        if _wake_reservation(sim, index) is not None and _cause(sim) is not None
-                        else TransitionReason.NO_RESOURCES
-                    )
-                    _rejection(sim, index, reason)
+                reason = (
+                    TransitionReason.OVER_POWER
+                    if _wake_reservation(sim, index) is not None and _cause(sim) is not None
+                    else TransitionReason.NO_RESOURCES
+                )
+                _rejection(sim, index, reason)
                 sim._resume_requests.append(job_id)
             elif not _fits_power(sim, index, allocation):
                 _rejection(sim, index, TransitionReason.OVER_POWER)
@@ -981,7 +986,9 @@ def _dispatch(sim: Sim) -> None:
                         )
                 if allocation is None:
                     if _request_wake(sim, index):
-                        break
+                        if _placement(sim, index) is None:
+                            break
+                        continue  # a zero-length wake completed: place the head now
                     if _wake_reservation(sim, index) is not None and _cause(sim) is not None:
                         cause = cast(int, _cause(sim))
                         _change(

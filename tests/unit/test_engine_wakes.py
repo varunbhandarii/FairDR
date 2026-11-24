@@ -8,6 +8,7 @@ from fairdr.core.invariants import check
 from fairdr.metrics.core import energy_mj
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import TransitionReason
+from fairdr.policies.api import Pause
 from tests.fixtures.engine_cases import DEFAULT_POWER, Scripted, inputs, job
 
 NODE_REASONS = {
@@ -110,3 +111,42 @@ def test_wake_records_chain_the_draw_so_the_log_reconstructs_energy() -> None:
     for previous, record in pairwise(log.transitions):
         assert record.power_before_w == previous.power_after_w
     assert energy_mj(log, horizon) == sim.energy_mj
+
+
+def test_a_zero_length_wake_admits_its_job_in_the_same_pass() -> None:
+    sim = create_sim(
+        inputs(
+            (job(1, "A", submit_ms=3_000, service_ms=1_000, gpus=8),),
+            {"A": (0,)},
+            events=(CurtailmentEvent(1, 0, 1_000, 2_000, 100),),
+            power=replace(DEFAULT_POWER, wake_ms=0),
+        ),
+        Scripted(),
+    )
+    run_until(sim, 10_000)
+    check(sim)
+    assert _node_records(sim) == [
+        (1_000, TransitionReason.NODE_DRAINED, 0),
+        (3_000, TransitionReason.WAKE_STARTED, 0),
+        (3_000, TransitionReason.WAKE_COMPLETED, 0),
+    ]
+    observed = observe_jobs(sim)[0]
+    assert (observed.first_start_ms, observed.finish_ms) == (3_000, 4_000)
+
+
+def test_a_zero_length_wake_resumes_its_paused_job_in_the_same_pass() -> None:
+    # The job is paused at cap start and its node drained; at cap end its resume wakes it.
+    sim = create_sim(
+        inputs(
+            (job(1, "A", service_ms=10_000, gpus=8),),
+            {"A": (0,)},
+            events=(CurtailmentEvent(1, 500, 1_000, 2_000, 100),),
+            power=replace(DEFAULT_POWER, wake_ms=0),
+        ),
+        Scripted(signal=((1, (Pause(1),)),), resume_after_events=True),
+    )
+    run_until(sim, 20_000)
+    check(sim)
+    resumed = [r.time_ms for r in records(sim).transitions if r.reason is TransitionReason.RESUMED]
+    assert resumed == [2_000]
+    assert observe_jobs(sim)[0].finish_ms == 11_000
