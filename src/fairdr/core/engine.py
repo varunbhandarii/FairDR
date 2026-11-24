@@ -138,7 +138,6 @@ class Sim:
         self._node_reserved_w.flags.writeable = False
         self._actual_w = sum(empty_draws)
         self._reserved_w = self._actual_w
-        self._power_history: list[tuple[int, int]] = [(0, self._actual_w)]
         self._heap: list[HeapEntry] = []
         self._next_seq = self._arrival_cursor = 0
         self._arrivals: tuple[tuple[int, int, int, int, int], ...] = ()
@@ -1542,7 +1541,6 @@ def _refresh_nodes(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
     if not indices:
         _invalidate(sim)
         return
-    facility_before = sim._actual_w
     with _write(sim._node_actual_w, sim._node_reserved_w):
         for index in indices:
             old_actual = int(sim._node_actual_w[index])
@@ -1553,11 +1551,6 @@ def _refresh_nodes(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
             sim._node_reserved_w[index] = reserved
             sim._actual_w += actual - old_actual
             sim._reserved_w += reserved - old_reserved
-    if sim._actual_w != facility_before:
-        if sim._power_history and sim._power_history[-1][0] == sim.now_ms:
-            sim._power_history[-1] = (sim.now_ms, sim._actual_w)
-        else:
-            sim._power_history.append((sim.now_ms, sim._actual_w))
     _invalidate(sim)
 
 
@@ -2051,7 +2044,6 @@ def _clone(source: Sim) -> Sim:
         "_transitions",
         "_charges",
         "_violations",
-        "_power_history",
     ):
         setattr(clone, name, list(getattr(source, name)))
     for name in ("_dispatch_times", "_dropped", "_noticed"):
