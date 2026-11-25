@@ -8,39 +8,65 @@ Each counterfactual forks the notice snapshot with event ``e`` dropped and runs 
 Direct time nets the counterfactual's in-window ledger out of the curtailed one, and each
 event's residual reads the later windows' counterfactual charges. Nothing here enters a
 policy view.
+
+Placebos: in the counterfactual branch, a (job, offset) pair is eligible if the job is
+RUNNING with work left at the ``run_until(c_e + offset)`` boundary, for offsets of 0, 5,
+..., 90 minutes whose 1 s hold ends by ``T_e``. Each tenant draws up to ``K`` distinct
+pairs without replacement from its pairs sorted by job ID and offset; with ``K`` or fewer
+it takes them all. Branch ``k`` forks the notice snapshot with the event dropped and holds
+every tenant's ``k``-th pair at its own offset; the statistic of tenant ``u`` is
+``sum over its jobs of g_j * (C_j^pl(T_e) - C_j^cf(T_e)) - g_held * h``.
 """
 
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
+from fairdr.config import RunConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
-from fairdr.metrics.api import AttributionRecord
+from fairdr.experiments.inputs import build_engine_inputs, build_policy
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord
 from fairdr.metrics.attribution import (
     Window,
     charges_after_window_gpu_ms,
     direct_time_ms,
     event_attribution,
+    projected_completion,
     residual_ms,
     windows,
 )
 from fairdr.metrics.core import WINDOW_MS, all_charges
-from fairdr.model.records import DirectCharge, JobObservation, SimRecords
+from fairdr.metrics.placebo import HOLD_MS, HOLD_OFFSET_MAX_MS, HOLD_OFFSET_STEP_MS, PLACEBO_K
+from fairdr.model.inputs import CurtailmentEvent, JobSpec
+from fairdr.model.records import (
+    DirectCharge,
+    JobObservation,
+    JobState,
+    Perturbation,
+    SimRecords,
+)
 from fairdr.policies.api import CurtailmentPolicy
+from fairdr.rng import DrawKey, uniform_int
+
+PLACEBO_STREAM = "placebo.pick"
 
 
 @dataclass(frozen=True, slots=True)
 class EventWindowResult:
-    """One event's window, its charges after the window, and its counterfactual digest.
+    """One event's window, its charges after the window, and its branch digests.
 
     ``after_window_gpu_ms`` is the event's own charge time after ``T_e`` in GPU-ms; the
     rows' residuals carry it into the headline except where a later event prolonged it.
+    ``eligible_pairs`` counts each tenant's eligible (job, offset) pairs, in tenant
+    UTF-8 order; ``placebo_digests`` holds one digest per placebo branch, in branch order.
     """
 
     window: Window
     after_window_gpu_ms: int
     counterfactual_digest: bytes
+    eligible_pairs: tuple[tuple[str, int], ...] = ()
+    placebo_digests: tuple[bytes, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,13 +75,17 @@ class AttributionResult:
 
     ``attributions`` is sorted by (event notice order, job ID). ``records``,
     ``observations`` and ``final_digest`` are the curtailed run's, read at ``H``.
+    ``window_ms`` is ``W`` and ``placebo_k`` the most placebo branches per event.
     """
 
+    window_ms: int
+    placebo_k: int
     windows: tuple[EventWindowResult, ...]
     attributions: tuple[AttributionRecord, ...]
     records: SimRecords
     observations: tuple[JobObservation, ...]
     final_digest: bytes
+    placebos: tuple[PlaceboRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,13 +95,102 @@ class _Cut:
     curtailed: tuple[JobObservation, ...]
 
 
+def draw_pairs(
+    pairs: Sequence[tuple[int, int]], k: int, *, root_seed: int, event_id: int, tenant: str
+) -> tuple[tuple[int, int], ...]:
+    """Up to ``k`` distinct (job, offset) pairs, drawn without replacement.
+
+    Pick ``i`` takes index ``int.from_bytes(sha256(key)[:8], "big") mod |remaining|`` of
+    the remaining pairs sorted by job ID and offset, with key stream ``placebo.pick`` and
+    entity ``e<event_id>:<tenant>:k<i>``. With ``k`` or fewer pairs, all are taken in order.
+    """
+    remaining = sorted(set(pairs))
+    if len(remaining) != len(pairs):
+        raise ValueError("Placebo pairs must be distinct")
+    if len(remaining) <= k:
+        return tuple(remaining)
+    picked: list[tuple[int, int]] = []
+    for index in range(k):
+        key = DrawKey(root_seed, PLACEBO_STREAM, f"e{event_id}:{tenant}:k{index}", 0)
+        picked.append(remaining.pop(uniform_int(key, 0, len(remaining) - 1)))
+    return tuple(picked)
+
+
+def _completions(
+    jobs: Sequence[JobSpec], observations: Sequence[JobObservation], end_ms: int
+) -> dict[int, int]:
+    seen = {observation.job_id: observation for observation in observations}
+    return {
+        job.job_id: projected_completion(job, seen[job.job_id], end_ms)
+        for job in jobs
+        if job.submit_ms < end_ms
+    }
+
+
+def _placebos(
+    inputs: EngineInputs,
+    cut: _Cut,
+    branch: engine.Sim,
+    k: int,
+    root_seed: int,
+) -> tuple[tuple[tuple[str, int], ...], tuple[PlaceboRecord, ...], tuple[bytes, ...]]:
+    """Find eligible pairs while advancing ``branch`` to ``T_e``, then run the placebos."""
+    window = cut.window
+    specs = {job.job_id: job for job in inputs.jobs}
+    tenants = sorted((tenant.tenant for tenant in inputs.tenants), key=lambda name: name.encode())
+    pairs: dict[str, list[tuple[int, int]]] = {name: [] for name in tenants}
+    last = window.end_ms - window.cut_ms - HOLD_MS
+    for offset in range(0, min(HOLD_OFFSET_MAX_MS, last) + 1, HOLD_OFFSET_STEP_MS):
+        engine.run_until(branch, window.cut_ms + offset)
+        for observation in engine.observe_jobs(branch):
+            job = specs[observation.job_id]
+            if observation.state is JobState.RUNNING and observation.progress_ms < job.service_ms:
+                pairs[job.tenant].append((job.job_id, offset))
+    engine.run_until(branch, window.end_ms)
+    base = _completions(inputs.jobs, engine.observe_jobs(branch), window.end_ms)
+    picks = {
+        name: draw_pairs(pairs[name], k, root_seed=root_seed, event_id=window.event_id, tenant=name)
+        for name in tenants
+    }
+    records: list[PlaceboRecord] = []
+    digests: list[bytes] = []
+    for index in range(max((len(chosen) for chosen in picks.values()), default=0)):
+        held = [(name, *picks[name][index]) for name in tenants if index < len(picks[name])]
+        perturb = Perturbation(
+            tuple(job_id for _, job_id, _ in held),
+            HOLD_MS,
+            "execution_hold",
+            start_offsets_ms=tuple(offset for _, _, offset in held),
+        )
+        placebo = engine.fork(cut.snapshot, drop_event=window.event_id, perturb=perturb)
+        engine.run_until(placebo, window.end_ms)
+        moved = _completions(inputs.jobs, engine.observe_jobs(placebo), window.end_ms)
+        lag: dict[str, int] = dict.fromkeys(tenants, 0)
+        for job_id, completion in moved.items():
+            lag[specs[job_id].tenant] += specs[job_id].gpus * (completion - base[job_id])
+        for name, job_id, offset in held:
+            statistic = lag[name] - specs[job_id].gpus * HOLD_MS
+            records.append(PlaceboRecord(window.event_id, name, index, job_id, statistic, offset))
+        digests.append(engine.digest(placebo))
+    counts = tuple((name, len(pairs[name])) for name in tenants)
+    return counts, tuple(records), tuple(digests)
+
+
 def run_attribution(
     inputs: EngineInputs,
     policy: CurtailmentPolicy[Any],
     *,
     window_ms: int = WINDOW_MS,
+    placebos: int = 0,
+    root_seed: int = 0,
 ) -> AttributionResult:
-    """Run the curtailed branch to ``H`` and one counterfactual branch per event."""
+    """Run the curtailed branch to ``H`` and, per event, a counterfactual and its placebos.
+
+    ``placebos`` is ``K``, the most placebo branches per event; 0 runs none. ``root_seed``
+    keys the placebo picks and must be the run's own root seed.
+    """
+    if type(placebos) is not int or placebos < 0:
+        raise ValueError("The placebo count must be a nonnegative integer")
     plan = windows(inputs.events, inputs.horizon_ms, window_ms)
     sim = engine.create_sim(inputs, policy)
     cuts: list[_Cut] = []
@@ -90,9 +209,19 @@ def run_attribution(
     observed: dict[int, tuple[JobObservation, ...]] = {}
     carried: dict[int, tuple[DirectCharge, ...]] = {}
     digests: dict[int, bytes] = {}
+    counts: dict[int, tuple[tuple[str, int], ...]] = {}
+    placebo_digests: dict[int, tuple[bytes, ...]] = {}
+    placebo_records: list[PlaceboRecord] = []
     for cut in cuts:
         window = cut.window
         branch = engine.fork(cut.snapshot, drop_event=window.event_id)
+        counts[window.event_id] = ()
+        placebo_digests[window.event_id] = ()
+        if placebos:
+            found, records, branch_digests = _placebos(inputs, cut, branch, placebos, root_seed)
+            counts[window.event_id] = found
+            placebo_digests[window.event_id] = branch_digests
+            placebo_records.extend(records)
         engine.run_until(branch, window.end_ms)
         observed[window.event_id] = engine.observe_jobs(branch)
         carried[window.event_id] = _inside(
@@ -119,10 +248,35 @@ def run_attribution(
                 window,
                 charges_after_window_gpu_ms(charges, window.event_id, window.end_ms),
                 digests[window.event_id],
+                counts[window.event_id],
+                placebo_digests[window.event_id],
             )
         )
     return AttributionResult(
-        tuple(results), tuple(attributions), log, observations, engine.digest(sim)
+        window_ms,
+        placebos,
+        tuple(results),
+        tuple(attributions),
+        log,
+        observations,
+        engine.digest(sim),
+        tuple(placebo_records),
+    )
+
+
+def attribute(
+    config: RunConfig,
+    jobs: Sequence[JobSpec],
+    events: Sequence[CurtailmentEvent],
+    *,
+    placebos: int = PLACEBO_K,
+    window_ms: int = WINDOW_MS,
+) -> AttributionResult:
+    """Build the configured run and attribute it, keying placebo picks by its root seed."""
+    inputs = build_engine_inputs(config, jobs, events)
+    policy = build_policy(config, inputs.tenants, config.root_seed)
+    return run_attribution(
+        inputs, policy, window_ms=window_ms, placebos=placebos, root_seed=config.root_seed
     )
 
 
