@@ -807,6 +807,11 @@ def _checkpoint_end(sim: Sim, job_id: int, event_id: int) -> None:
             cause=None if event_id < 0 else event_id,
         )
         _schedule_predictions(sim, index)
+        # A periodic checkpoint frees no slot, and outside an announced or active cap its
+        # lower stall draw cannot admit anything; with no PAUSED job the pass would not
+        # call the policy either, so it could only repeat the blocked heads' rejections.
+        if sim._announced is None and sim._active is None and not sim._paused_jobs:
+            return
     _request_dispatch(sim)
 
 
