@@ -610,10 +610,20 @@ class HyPPCumulativeWatts:
 
 @dataclass(frozen=True, slots=True)
 class AstraeaStyle:
-    """The tenant with the most attained GPU-time per quota GPU, projected to the event's
-    end, sheds first; within it, the job with the most attained service. Attainment is
-    allocated GPU time read from view.tenant_usage, so finished jobs count. Positive
-    relief only, then FairDR's prune; the least-served tenant resumes first."""
+    """Astraea's tenant order with Tiresias's job order.
+
+    Tenant order (Astraea, TPDS 2022, Eq. 12 with the Eq. 16 quota share, Alg. 1 Phase 1,
+    reversed): the tenant with the most attained GPU time per quota GPU, projected to the
+    event's end, sheds first, rescored after each pick. Attainment is allocated GPU time
+    read from view.tenant_usage, so finished jobs count.
+
+    Job order (Tiresias, NSDI 2019, continuous 2D-LAS, Pseudocode 1 line 3, reversed):
+    within the tenant, the job with the most attained service, gpus x elapsed_ms, yields.
+    Astraea's own job fairness (Eq. 15, Alg. 2) needs each job's fair-share integral over
+    its lifetime, which depends on the tenant's active-job count between callbacks; the
+    view cannot supply that history, so the job order is Tiresias's and is labeled so.
+
+    Positive relief only, then FairDR's prune; the least-served tenant resumes first."""
 
     @property
     def name(self) -> str:
@@ -633,8 +643,8 @@ class AstraeaStyle:
     def _select(
         self, view: ClusterView, state: ChargeCursorState, target_w: int, deadline_ms: int
     ) -> tuple[int, ...]:
-        """Most served tenant by projected ratio, then earliest UTF-8; within it the most
-        attained service (gpus x elapsed_ms), then lowest job_id; rescored each pick."""
+        """Most served tenant by projected ratio, then earliest UTF-8; within it Tiresias's
+        most attained service (gpus x elapsed_ms), then lowest job_id; rescored each pick."""
         event = view.active_event
         if event is None:
             raise ValueError("Selection requires an announced or active event")
