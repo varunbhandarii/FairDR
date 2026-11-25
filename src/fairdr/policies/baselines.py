@@ -2,7 +2,7 @@
 carries the run's tenant table so that charges are validated as FairDR validates them.
 Greedy-rank baselines call fairdr.policies.common, never a copy of it."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from fractions import Fraction
@@ -96,6 +96,52 @@ class RoundRobinState:
 class TenantTier:
     tenant: str
     tier: int
+
+
+@dataclass(frozen=True, slots=True)
+class EventOrder:
+    """One event's seeded tenant order, materialized before time zero from the stream
+    ``baseline.event_tenant_order``. Among tenants a baseline otherwise ranks equal, the
+    earlier one in ``tenants`` goes first."""
+
+    event_id: int
+    tenants: tuple[str, ...]
+
+
+def _validate_event_orders(orders: Sequence[EventOrder]) -> None:
+    """Event IDs listed once each in increasing order; each order names a tenant once."""
+    ids = [order.event_id for order in orders]
+    for event_id in ids:
+        common._require_int("event_id", event_id)
+    if any(left >= right for left, right in zip(ids, ids[1:], strict=False)):
+        raise ValueError("Event orders must list each event once, in increasing event ID")
+    for order in orders:
+        if not all(isinstance(name, str) for name in order.tenants):
+            raise ValueError("An event order lists tenant names")
+        if len(set(order.tenants)) != len(order.tenants):
+            raise ValueError("An event order lists each tenant once")
+
+
+def _check_event_orders(orders: Sequence[EventOrder], table: Sequence[TenantQuota]) -> None:
+    """Every event order is a permutation of the run's tenants."""
+    names = sorted(row.tenant for row in table)
+    for order in orders:
+        if sorted(order.tenants) != names:
+            raise ValueError(f"Event {order.event_id}'s order must list every tenant once")
+
+
+def _tie_rank(
+    orders: Sequence[EventOrder] | None, event_id: int
+) -> Callable[[str], tuple[int, bytes]]:
+    """The tie key among tenants for one event: the seeded order when the policy has one,
+    else tenant UTF-8 bytes."""
+    if orders is None:
+        return lambda tenant: (0, tenant.encode("utf-8"))
+    order = next((entry for entry in orders if entry.event_id == event_id), None)
+    if order is None:
+        raise ValueError(f"No seeded tenant order for event {event_id}")
+    position = {tenant: index for index, tenant in enumerate(order.tenants)}
+    return lambda tenant: (position[tenant], tenant.encode("utf-8"))
 
 
 def _tenant_table(tenants: Sequence[TenantSpec]) -> tuple[TenantQuota, ...]:
@@ -274,21 +320,33 @@ class PerEventProportional:
     """Each tenant sheds a share of the event's need proportional to its draw, with the
     overshoot of its discrete gangs credited to the next tenant; victims are held until
     the event ends. No memory across events: the split of an event is fixed at its notice
-    and used only for that event's re-prunes and extra victims."""
+    and used only for that event's re-prunes and extra victims.
+
+    Larger draw sheds first. ``event_orders`` breaks equal draws by each event's seeded
+    tenant order, so an equal-draw event's overshoot lands on no tenant systematically;
+    without it, equal draws go in tenant byte order, which puts every such event on the
+    same tenant when single gangs overshoot."""
 
     config: FairDRConfig
+    event_orders: tuple[EventOrder, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.event_orders is not None:
+            _validate_event_orders(self.event_orders)
 
     @property
     def name(self) -> str:
         return "per-event-proportional"
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> ProportionalState:
-        return ProportionalState(_tenant_table(tenants), None, (), False, None, ())
+        table = _tenant_table(tenants)
+        if self.event_orders is not None:
+            _check_event_orders(self.event_orders, table)
+        return ProportionalState(table, None, (), False, None, ())
 
-    @staticmethod
-    def _draws(view: ClusterView) -> tuple[TenantDraw, ...]:
+    def _draws(self, view: ClusterView, event_id: int) -> tuple[TenantDraw, ...]:
         """Per-tenant gpus x active watts over the tenant's candidates, positive draws only,
-        larger draw first, then tenant bytes."""
+        larger draw first, then the event's tie order."""
         allocations = {allocation.job_id: allocation for allocation in view.allocations}
         jobs = {job.job_id: job for job in view.jobs}
         totals: dict[str, int] = {}
@@ -297,7 +355,8 @@ class PerEventProportional:
             draw = job.gpus * allocations[job_id].active_gpu_w
             totals[job.tenant] = totals.get(job.tenant, 0) + draw
         rows = [TenantDraw(tenant, draw) for tenant, draw in totals.items() if draw > 0]
-        rows.sort(key=lambda row: (-row.draw_w, row.tenant.encode("utf-8")))
+        tie = _tie_rank(self.event_orders, event_id)
+        rows.sort(key=lambda row: (-row.draw_w, tie(row.tenant)))
         return tuple(rows)
 
     def _split(
@@ -360,16 +419,18 @@ class PerEventProportional:
 
     def _event_draws(self, view: ClusterView, state: ProportionalState) -> tuple[TenantDraw, ...]:
         event = view.active_event
-        if event is not None and state.event_id == event.event_id:
+        if event is None:
+            return ()
+        if state.event_id == event.event_id:
             return state.draws
-        return self._draws(view)
+        return self._draws(view, event.event_id)
 
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: ProportionalState
     ) -> tuple[list[Action], ProportionalState]:
         state = _observe(view, state, self.config)
         view = replace(view, active_event=event, announced_target_w=event.target_w)
-        draws = self._draws(view)
+        draws = self._draws(view, event.event_id)
         state = replace(state, event_id=event.event_id, draws=draws)
         selected = self._split(
             view,

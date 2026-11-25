@@ -83,7 +83,15 @@ def prepared_state(policy: Any, view: ClusterView, extra: dict[str, Any]) -> Any
     elif policy.name == "round-robin-burden":
         state = replace(state, pointer=extra["pointer"] % len(state.tenants))
     elif policy.name == "per-event-proportional" and extra["kept"] and view.active_event:
-        state = replace(state, event_id=view.active_event.event_id, draws=type(policy)._draws(view))
+        event_id = view.active_event.event_id
+        # The reference copy's draws take only the view; the policy's also take the event,
+        # whose seeded order breaks equal draws (byte order when it has none).
+        draws = (
+            type(policy)._draws(view)
+            if isinstance(policy, reference_baselines.PerEventProportional)
+            else policy._draws(view, event_id)
+        )
+        state = replace(state, event_id=event_id, draws=draws)
     return state
 
 

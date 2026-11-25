@@ -676,7 +676,7 @@ def attribute(
     """Build the configured run and attribute it over its configured window, keying the
     picks by its root seed."""
     inputs = build_engine_inputs(config, jobs, events)
-    policy = build_policy(config, inputs.tenants, config.root_seed)
+    policy = build_policy(config, inputs.tenants, config.root_seed, inputs.events)
     return run_attribution(
         inputs,
         policy,

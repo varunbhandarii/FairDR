@@ -96,7 +96,7 @@ def test_builder_preserves_model_options_for_engine_capability_validation() -> N
 def test_policy_factory_selects_existing_configured_class(name: str) -> None:
     value = config(policy={"name": name})
     inputs = build_engine_inputs(value, jobs(), ())
-    assert build_policy(value, inputs.tenants, value.root_seed).name == name
+    assert build_policy(value, inputs.tenants, value.root_seed, inputs.events).name == name
 
 
 def test_fixed_priority_factory_draws_tiers_from_the_tenant_tier_stream() -> None:
@@ -104,9 +104,24 @@ def test_fixed_priority_factory_draws_tiers_from_the_tenant_tier_stream() -> Non
 
     value = config(policy={"name": "fixed-priority"})
     inputs = build_engine_inputs(value, jobs(), ())
-    policy = build_policy(value, inputs.tenants, 0)
+    policy = build_policy(value, inputs.tenants, 0, inputs.events)
     assert isinstance(policy, FixedPriority)
     assert [(tier.tenant, tier.tier) for tier in policy.tenant_tiers] == [("A", 2), ("B", 0)]
-    root_one = build_policy(value, inputs.tenants, 1)
+    root_one = build_policy(value, inputs.tenants, 1, inputs.events)
     assert isinstance(root_one, FixedPriority)
     assert [tier.tier for tier in root_one.tenant_tiers] == [1, 0]
+
+
+def test_proportional_factory_materializes_seeded_event_orders_from_the_calendar() -> None:
+    from fairdr.policies.baselines import EventOrder, PerEventProportional
+
+    value = config(policy={"name": "per-event-proportional"}, horizon_ms=10_000_000)
+    calendar = (
+        CurtailmentEvent(2, 1_000_000, 2_000_000, 3_000_000, 100),
+        CurtailmentEvent(1, 0, 500_000, 900_000, 100),
+    )
+    inputs = build_engine_inputs(value, jobs(), calendar)
+    policy = build_policy(value, inputs.tenants, 0, inputs.events)
+    assert isinstance(policy, PerEventProportional)
+    # Pinned keys (tests/unit/test_rng.py): E1 A before B, E2 B before A.
+    assert policy.event_orders == (EventOrder(1, ("A", "B")), EventOrder(2, ("B", "A")))

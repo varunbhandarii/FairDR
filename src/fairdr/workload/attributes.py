@@ -7,11 +7,12 @@ from decimal import Decimal
 from fractions import Fraction
 
 from fairdr.config import WorkloadConfig
-from fairdr.policies.baselines import TenantTier
+from fairdr.policies.baselines import EventOrder, TenantTier
 from fairdr.rng import DrawKey, generator, job_entity_id, uniform_int
 
 ACTIVE_POWER_STREAM = "attr.active_power_permille"
 TENANT_TIER_STREAM = "baseline.tenant_tier"
+EVENT_ORDER_STREAM = "baseline.event_tenant_order"
 PREDICTION_STREAM = "pred.z"
 EARLY_TERMINATION_STREAM = "pred.early"
 MIXTURE_STREAM = "pred.mix"
@@ -35,6 +36,35 @@ def tenant_tiers(root_seed: int, tenants: Iterable[str]) -> tuple[TenantTier, ..
     """Every tenant's tier, ordered by tenant UTF-8 bytes, as fixed-priority expects."""
     names = sorted(set(tenants), key=lambda tenant: tenant.encode("utf-8"))
     return tuple(TenantTier(tenant, tenant_priority(tenant, root_seed)) for tenant in names)
+
+
+def event_order_key(tenant: str, event_id: int, root_seed: int) -> int:
+    """A tenant's 64-bit sort key for one event, keyed by the tenant with the event ID as
+    the draw index."""
+    return uniform_int(DrawKey(root_seed, EVENT_ORDER_STREAM, tenant, event_id), 0, 2**64 - 1)
+
+
+def event_tenant_orders(
+    root_seed: int, tenants: Iterable[str], event_ids: Iterable[int]
+) -> tuple[EventOrder, ...]:
+    """Each event's seeded tenant order: ascending key, then tenant UTF-8 bytes. Events are
+    listed once each in increasing ID, as the per-event baselines expect."""
+    names = sorted(set(tenants), key=lambda tenant: tenant.encode("utf-8"))
+    return tuple(
+        EventOrder(
+            event_id,
+            tuple(
+                sorted(
+                    names,
+                    key=lambda tenant: (
+                        event_order_key(tenant, event_id, root_seed),
+                        tenant.encode("utf-8"),
+                    ),
+                )
+            ),
+        )
+        for event_id in sorted(set(event_ids))
+    )
 
 
 def predicted_service_ms(
