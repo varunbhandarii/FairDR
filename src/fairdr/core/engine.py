@@ -57,6 +57,18 @@ _JOB_STATES = tuple(JobState)
 _NODE_STATES = tuple(NodeState)
 _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
 _LIVE = frozenset(set(JobState) - {JobState.NOT_ARRIVED, JobState.DONE})
+_CODE_BY_STATE = {state: code for code, state in enumerate(_JOB_STATES)}
+_RUNNING_CODE = _CODE_BY_STATE[JobState.RUNNING]
+_CLASSES = tuple(
+    (
+        state in _ALLOCATED,
+        state is JobState.PAUSED,
+        state is JobState.DEFERRED,
+        state in _LIVE,
+    )
+    for state in _JOB_STATES
+)
+"""Per state code: allocated, paused, deferred and live, the job-index sets it joins."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,8 +466,12 @@ def _next_key(sim: Sim) -> tuple[int, int, int, int] | None:
     return min(heap_key, arrival)
 
 
-def _pop(sim: Sim) -> tuple[EventKind, int, int, int, int]:
-    key = _next_key(sim)
+def _pop(
+    sim: Sim, key: tuple[int, int, int, int] | None = None
+) -> tuple[EventKind, int, int, int, int]:
+    """Pop the next event; ``key`` is its key when the caller has just computed it."""
+    if key is None:
+        key = _next_key(sim)
     assert key is not None
     if sim._arrival_cursor < len(sim._arrivals) and sim._arrivals[sim._arrival_cursor][:4] == key:
         _, _, job_id, seq, index = sim._arrivals[sim._arrival_cursor]
@@ -473,7 +489,7 @@ def run_until(sim: Sim, t_ms: int) -> Sim:
     while (key := _next_key(sim)) is not None and key[0] < t_ms:
         _advance(sim, key[0])
         while (key := _next_key(sim)) is not None and key[0] == sim.now_ms:
-            kind, entity, seq, generation, cause = _pop(sim)
+            kind, entity, seq, generation, cause = _pop(sim, key)
             sim._event_seq = seq
             _handle(sim, kind, entity, generation, cause)
         _audit_cap(sim)
@@ -514,19 +530,24 @@ def _accrue(sim: Sim, index: int) -> None:
     if index not in sim._allocated_jobs:
         return
     span = sim.now_ms - int(sim._accrued_until[index])
-    if span > 0:
-        with _write(sim._progress, sim._executed, sim._allocated_time, sim._idle_allocated_time):
-            sim._allocated_time[index] += span
-            if _state(sim, index) is JobState.RUNNING and not sim._hold_active[index]:
-                sim._progress[index] += span
-                sim._executed[index] += span
-                if sim._progress[index] > sim._jobs[index].service_ms:
-                    raise RuntimeError("Job progress exceeded service")
-            else:
-                sim._idle_allocated_time[index] += span
-    if span:
-        with _write(sim._accrued_until):
-            sim._accrued_until[index] = sim.now_ms
+    if span <= 0:
+        return
+    with _write(
+        sim._progress,
+        sim._executed,
+        sim._allocated_time,
+        sim._idle_allocated_time,
+        sim._accrued_until,
+    ):
+        sim._allocated_time[index] += span
+        if int(sim._state[index]) == _RUNNING_CODE and not sim._hold_active[index]:
+            sim._progress[index] += span
+            sim._executed[index] += span
+            if sim._progress[index] > sim._jobs[index].service_ms:
+                raise RuntimeError("Job progress exceeded service")
+        else:
+            sim._idle_allocated_time[index] += span
+        sim._accrued_until[index] = sim.now_ms
 
 
 def _accrue_all(sim: Sim) -> None:
@@ -1654,27 +1675,23 @@ def _refresh_nodes(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
     _invalidate(sim)
 
 
-def _restate_power(sim: Sim, index: int, old: JobState, new: JobState) -> None:
+def _restate_power(sim: Sim, index: int, was_running: bool, is_running: bool) -> None:
     """Apply a state change's draw change to the job's nodes without recomputing them.
 
     An occupied slot draws the job's active watts while RUNNING and allocated-idle watts
     otherwise, and reserves the larger of the two in every state, so only the actual draw
     moves, by slots x (draw(new) - draw(old)) on each node of the gang."""
     allocation = sim._allocations[index]
-    if allocation:
-        active, idle = _gpu_w(sim, index), sim.inputs.power.allocated_idle_w
-        change = (active if new is JobState.RUNNING else idle) - (
-            active if old is JobState.RUNNING else idle
-        )
+    if allocation and was_running != is_running:
+        change = _gpu_w(sim, index) - sim.inputs.power.allocated_idle_w
+        if was_running:
+            change = -change
         if change:
-            slots: dict[int, int] = {}
-            for node_id, _ in allocation:
-                node_index = sim._node_index[node_id]
-                slots[node_index] = slots.get(node_index, 0) + 1
+            # The allocation is sorted, so each node's slots are consecutive.
             with _write(sim._node_actual_w):
-                for node_index, count in sorted(slots.items()):
-                    sim._node_actual_w[node_index] += count * change
-                    sim._actual_w += count * change
+                for node_id, _ in allocation:
+                    sim._node_actual_w[sim._node_index[node_id]] += change
+            sim._actual_w += change * len(allocation)
     _invalidate(sim)
 
 
@@ -1889,24 +1906,24 @@ def _change(
     old_allocation = sim._allocations[index] if allocation_before is None else allocation_before
     old_progress = int(sim._progress[index]) if progress_before is None else progress_before
     old_power = _power(sim) if power_before is None else power_before
-    with _write(sim._state, sim._state_enter):
-        sim._state[index], sim._state_enter[index] = _sc(new), sim.now_ms
-    for members, states in (
-        (sim._allocated_jobs, _ALLOCATED),
-        (sim._paused_jobs, (JobState.PAUSED,)),
-        (sim._deferred_jobs, (JobState.DEFERRED,)),
-        (sim._live_jobs, _LIVE),
-    ):
-        if old in states:
-            members.discard(index)
-        if new in states:
-            members.add(index)
-    tenant, gpus = sim._jobs[index].tenant, sim._jobs[index].gpus
-    sim._allocated_gpus[tenant] += gpus * ((new in _ALLOCATED) - (old in _ALLOCATED))
-    if new in _ALLOCATED and old not in _ALLOCATED:
-        with _write(sim._accrued_until):
+    old_code, new_code = int(sim._state[index]), _CODE_BY_STATE[new]
+    was, now = _CLASSES[old_code], _CLASSES[new_code]
+    with _write(sim._state, sim._state_enter, sim._accrued_until):
+        sim._state[index], sim._state_enter[index] = new_code, sim.now_ms
+        if now[0] and not was[0]:
             sim._accrued_until[index] = sim.now_ms
-    _restate_power(sim, index, old, new)
+    for position, members in enumerate(
+        (sim._allocated_jobs, sim._paused_jobs, sim._deferred_jobs, sim._live_jobs)
+    ):
+        if was[position] != now[position]:
+            if now[position]:
+                members.add(index)
+            else:
+                members.discard(index)
+    if was[0] != now[0]:
+        tenant, gpus = sim._jobs[index].tenant, sim._jobs[index].gpus
+        sim._allocated_gpus[tenant] += gpus if now[0] else -gpus
+    _restate_power(sim, index, old_code == _RUNNING_CODE, new_code == _RUNNING_CODE)
     _transition(
         sim,
         TransitionKind.JOB_STATE,
@@ -2320,6 +2337,11 @@ def _apply_perturbation(sim: Sim, perturb: Perturbation) -> None:
 
 
 _ENCODED_ENUMS: dict[Enum, bytes] = {}
+_ENCODED_MEMBERS: dict[int, bytes] = {}
+"""The same enum encodings keyed by member identity (members are singletons), which avoids
+the Python-level Enum.__hash__ on the record-folding path."""
+_LENGTH_TABLE = 4096
+_LENGTHS = tuple(size.to_bytes(8, "big") for size in range(_LENGTH_TABLE))
 _DATACLASS_SHAPES: dict[type, tuple[bytes, tuple[tuple[str, bytes], ...]]] = {}
 
 
@@ -2352,6 +2374,7 @@ def _encode(value: object) -> bytes:
                 + _encode(value.value)
             )
             _ENCODED_ENUMS[value] = encoded
+            _ENCODED_MEMBERS[id(value)] = encoded
         return encoded
     if isinstance(value, int):
         data = str(value).encode()
@@ -2387,19 +2410,27 @@ def _encode(value: object) -> bytes:
         _DATACLASS_SHAPES[kind] = shape
     if shape is not None:
         pairs = []
+        lengths = _LENGTHS
         for name, head in shape[1]:
             field = getattr(value, name)
-            if type(field) is int:
+            field_kind = type(field)
+            if field_kind is int:
                 data = str(field).encode()
-                item = b"i" + len(data).to_bytes(8, "big") + data
+                item = b"i" + lengths[len(data)] + data
             elif field is None:
                 item = b"n"
-            elif type(field) is tuple or type(field) is str:
+            elif field_kind is tuple or field_kind is str:
                 item = _encode_cached(field)
             else:
-                item = _encode(field)
-            pair = head + len(item).to_bytes(8, "big") + item
-            pairs.append(len(pair).to_bytes(8, "big") + pair)
+                item = _ENCODED_MEMBERS.get(id(field)) or _encode(field)
+            size = len(item)
+            pair = (
+                head + (lengths[size] if size < _LENGTH_TABLE else size.to_bytes(8, "big")) + item
+            )
+            size = len(pair)
+            pairs.append(
+                (lengths[size] if size < _LENGTH_TABLE else size.to_bytes(8, "big")) + pair
+            )
         return shape[0] + b"l" + len(pairs).to_bytes(8, "big") + b"".join(pairs)
     if isinstance(value, (tuple, list)):
         return _encode(list(cast(Sequence[object], value)))
