@@ -1,0 +1,17 @@
+time_ms,job_id,state_before,state_after,reason
+0,1,not_arrived,queued,arrived
+0,2,not_arrived,queued,arrived
+0,3,not_arrived,queued,arrived
+0,1,queued,running,admitted
+0,2,queued,running,admitted
+0,3,queued,running,admitted
+3480000,1,running,checkpointing,signal_checkpoint_started
+3600000,1,checkpointing,paused,paused_after_checkpoint
+7200000,1,paused,restoring,resumed
+7440000,1,restoring,running,restore_completed
+7500000,1,running,paused,paused_with_rollback
+11100000,1,paused,restoring,resumed
+11340000,1,restoring,running,restore_completed
+18000000,2,running,done,completed
+18000000,3,running,done,completed
+25860000,1,running,done,completed
