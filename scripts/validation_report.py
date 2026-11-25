@@ -9,7 +9,8 @@ Sections (the exact tests live under tests/validation):
 3. Random victim against the principled policies: skipped until that baseline is merged.
 4. Input shaking: +-1 to 5 min on 10 percent of new arrivals, one shake per seed.
 5. Arrival feedback: a user's next submission, when it followed the previous job's
-   completion, is delayed by that job's extra delay (cumulative per user).
+   completion, is delayed by that job's extra delay, and the user's later jobs move with it;
+   the shifts are iterated until they reproduce themselves.
 6. Sensitivity of the policy ranking (Kendall tau-b) to tau, signal-checkpoint stall,
    restore, host power and bare idle draw; power variants recalibrate their targets.
 7. Hold linearity anomalies on the sample (exact test 13, counted on real windows).
@@ -113,16 +114,20 @@ def shake(jobs: Sequence[JobSpec], seed: int, horizon_ms: int) -> tuple[JobSpec,
     return tuple(shaken)
 
 
-def feedback(
+def feedback_shifts(
     jobs: Sequence[JobSpec], delay_ms: dict[int, int], finish_ms: dict[int, int | None]
-) -> tuple[JobSpec, ...]:
-    """Delay a user's next new arrival by the previous job's extra delay when the user had
-    waited for that job (it was submitted after the previous reference finish); the shift
-    carries to the user's later jobs."""
+) -> dict[int, int]:
+    """Per job, how much later its user submits it under arrival feedback.
+
+    A user's new arrival that followed the previous job's reference finish (the user waited
+    for it) moves by that job's extra delay, and every later job of the user moves with it:
+    ``s_{k+1} = s_k + max(0, d_k)``. ``finish_ms`` is the unshifted reference; ``delay_ms``
+    the extra delays of the run being fed back.
+    """
     by_user: dict[str, list[JobSpec]] = {}
     for job in sorted(jobs, key=lambda job: (job.submit_ms, job.job_id)):
         by_user.setdefault(job.user, []).append(job)
-    moved: dict[int, JobSpec] = {}
+    shifts: dict[int, int] = {}
     for user_jobs in by_user.values():
         shift = 0
         previous: JobSpec | None = None
@@ -131,9 +136,10 @@ def feedback(
                 done = finish_ms.get(previous.job_id)
                 if done is not None and job.submit_ms >= done:
                     shift += max(0, delay_ms.get(previous.job_id, 0))
-            moved[job.job_id] = replace(job, submit_ms=job.submit_ms + shift)
+            if shift:
+                shifts[job.job_id] = shift
             previous = job
-    return tuple(moved[job.job_id] for job in jobs)
+    return shifts
 
 
 def recalibrated(
@@ -165,9 +171,8 @@ class Task:
     policy: str
     overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     recalibrate: bool = False
-    transform: str = ""  # "", "shake" or "feedback"
-    delays: dict[int, int] = field(default_factory=dict)
-    finishes: dict[int, int | None] = field(default_factory=dict)
+    shake: bool = False
+    shifts: dict[int, int] = field(default_factory=dict)  # arrival feedback, by job ID
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,10 +194,14 @@ def evaluate(task: Task) -> Outcome:
     started = time.perf_counter()
     config = sample_config(task.seed, task.policy, task.overrides)
     jobs = load_jobs(config)
-    if task.transform == "shake":
+    if task.shake:
         jobs = shake(jobs, task.seed, config.horizon_ms)
-    elif task.transform == "feedback":
-        jobs = feedback(jobs, task.delays, task.finishes)
+    if task.shifts:
+        last = config.horizon_ms - 1
+        jobs = tuple(
+            replace(job, submit_ms=min(job.submit_ms + task.shifts.get(job.job_id, 0), last))
+            for job in jobs
+        )
     events = calendar(task.seed)
     quiet = build_engine_inputs(config, jobs, ())
     reference = engine.run_until(
@@ -237,8 +246,8 @@ def evaluate(task: Task) -> Outcome:
         worst,
         not result.records.violations,
         time.perf_counter() - started,
-        extra if task.section == "base" else {},
-        {o.job_id: o.finish_ms for o in observed} if task.section == "base" else {},
+        extra,
+        {o.job_id: o.finish_ms for o in observed},
     )
 
 
@@ -495,6 +504,48 @@ def compare(
     return row
 
 
+def arrival_feedback(
+    base: Sequence[Outcome], workers: int, log: Callable[[str], None], rounds: int = 5
+) -> tuple[list[Outcome], list[dict[str, Any]]]:
+    """Iterate arrival feedback to a fixed point: each round shifts the workload by the
+    extra delays of the previous round's runs, until no shift changes or ``rounds`` ends."""
+    jobs = {
+        seed: load_jobs(sample_config(seed, POLICIES[0], {})) for seed in {o.seed for o in base}
+    }
+    finishes = {(o.policy, o.seed): o.finishes for o in base}
+    delays = {(o.policy, o.seed): o.delays for o in base}
+    shifts: dict[tuple[str, int], dict[int, int]] = {key: {} for key in finishes}
+    history: list[dict[str, Any]] = []
+    outcomes: list[Outcome] = []
+    for round_index in range(1, rounds + 1):
+        new = {key: feedback_shifts(jobs[key[1]], delays[key], finishes[key]) for key in finishes}
+        changed = sum(new[key] != shifts[key] for key in new)
+        moved = [value for values in new.values() for value in values.values()]
+        history.append(
+            {
+                "round": round_index,
+                "runs_with_changed_shifts": changed,
+                "shifted_jobs_per_run": len(moved) / len(new),
+                "median_shift_h": statistics.median(moved) / 3_600_000 if moved else 0.0,
+                "max_shift_h": max(moved, default=0) / 3_600_000,
+            }
+        )
+        if changed == 0:
+            break
+        shifts = new
+        outcomes = run_tasks(
+            [
+                Task("feedback", "arrival feedback", seed, name, shifts=shifts[(name, seed)])
+                for name, seed in shifts
+            ],
+            workers,
+            log,
+        )
+        delays = {(o.policy, o.seed): o.delays for o in outcomes}
+    history[-1]["converged"] = history[-1]["runs_with_changed_shifts"] == 0
+    return outcomes, history
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dispatch", choices=DISPATCH, default="fifo")
@@ -535,22 +586,7 @@ def main() -> None:
     tasks: list[Task] = []
     if "4" not in args.skip:
         tasks += [
-            Task("shake", "shaken arrivals", s, p, transform="shake")
-            for s in seeds
-            for p in POLICIES
-        ]
-    if "5" not in args.skip:
-        tasks += [
-            Task(
-                "feedback",
-                "arrival feedback",
-                o.seed,
-                o.policy,
-                transform="feedback",
-                delays=o.delays,
-                finishes=o.finishes,
-            )
-            for o in base
+            Task("shake", "shaken arrivals", s, p, shake=True) for s in seeds for p in POLICIES
         ]
     if "6" not in args.skip:
         for label, (overrides, recalibrate) in SENSITIVITY.items():
@@ -561,6 +597,10 @@ def main() -> None:
             ]
     log("variant runs")
     variants = run_tasks(tasks, args.workers, log)
+    if "5" not in args.skip:
+        log("5. arrival feedback")
+        fed, report["feedback_iterations"] = arrival_feedback(base, args.workers, log)
+        variants += fed
     for label in dict.fromkeys(o.variant for o in variants):
         comparisons.append(compare(label, base, [o for o in variants if o.variant == label]))
     report["comparisons"] = comparisons
