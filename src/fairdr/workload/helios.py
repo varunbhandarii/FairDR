@@ -10,6 +10,8 @@ from collections.abc import Iterable
 from datetime import datetime
 from pathlib import Path
 
+from fairdr.workload.estimates import JobHistory, UserHistory, history_path, write_history
+
 DROPS = frozenset({"vcEhP", "vcIya", "vcJLV", "vcJkd", "vcsBT"})
 MERGES = {"vcbIW": "vcvGl", "vc6YE": "vcvGl", "vcOhe": "vcKeu", "vccJW": "vcKeu", "vcP2J": "vchA3"}
 COLUMNS = (
@@ -54,10 +56,13 @@ def materialize_slice(
     tenants: tuple[str, ...] | None = None,
     top_k: int | None = None,
 ) -> dict:
-    """Write seed-free UTF-8/LF slice and sidecar; return the sidecar metadata.
+    """Write seed-free UTF-8/LF slice, history file and sidecar; return the sidecar metadata.
 
     ``top_k`` ranks tenants by GPU-hours of new jobs in the full September window,
     consistent with the recorded trace profile. Pass explicit tenants for reproducibility.
+    The history file (``fairdr.workload.estimates``) holds what the dispatcher's runtime
+    estimates need beyond the slice; its user histories draw on every valid GPU job of the
+    trace, dropped virtual clusters included.
     """
     if (tenants is None) == (top_k is None):
         raise ValueError("Provide exactly one of tenants or top_k")
@@ -69,6 +74,7 @@ def materialize_slice(
     source = _venus_csv(Path(raw_dir))
     audit = {"raw_rows": 0, "filtered_rows": 0, "dropped_vcs": 0}
     eligible = []
+    finished: list[tuple[str, datetime, int, int]] = []
     with source.open(encoding="utf-8-sig", newline="") as stream:
         reader = csv.DictReader(stream)
         for row in reader:
@@ -83,6 +89,9 @@ def materialize_slice(
                 continue
             if gpus <= 0 or duration <= 0 or start is None or submit is None or finish is None:
                 continue
+            finished.append(
+                (row.get("user", ""), finish, int(row["job_id"]), round(duration * 1000))
+            )
             if row["vc"] in DROPS:
                 audit["dropped_vcs"] += 1
                 continue
@@ -99,6 +108,8 @@ def materialize_slice(
     assert tenants is not None
     selected = set(tenants)
     records = []
+    history: dict[int, JobHistory] = {}
+    users = UserHistory(finished)
     counts = {"new": 0, "running_carry": 0, "queued_carry": 0}
     for row, tenant, gpus, start, submit, finish in eligible:
         if tenant not in selected:
@@ -122,6 +133,10 @@ def materialize_slice(
                     "New job arrives before 1,000 ms, where only carry-over jobs may start"
                 )
             counts["new"] += 1
+        elapsed_ms = _millis(begin, start) if carry and start < begin else 0
+        history[int(row["job_id"])] = JobHistory(
+            elapsed_ms, users.estimate_ms(row.get("user", ""), submit)
+        )
         records.append(
             {
                 "job_id": row["job_id"],
@@ -144,6 +159,7 @@ def materialize_slice(
         writer = csv.DictWriter(stream, fieldnames=COLUMNS, lineterminator="\n")
         writer.writeheader()
         writer.writerows(records)
+    write_history(history_path(output_csv), history)
     archive = Path(raw_dir) / "data.zip"
     archive_sha256 = None
     if archive.is_file():
@@ -159,6 +175,7 @@ def materialize_slice(
         "counts": counts,
         "row_count": len(records),
         "inputs_sha256": hashlib.sha256(output_csv.read_bytes()).hexdigest(),
+        "history_sha256": hashlib.sha256(history_path(output_csv).read_bytes()).hexdigest(),
     }
     output_csv.with_suffix(".json").write_text(
         json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"

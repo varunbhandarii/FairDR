@@ -10,6 +10,12 @@ from fairdr.workload.attributes import (
     scenario_predicted_service_ms,
     tenant_priority,
 )
+from fairdr.workload.estimates import (
+    JobHistory,
+    history_path,
+    read_history,
+    scheduler_estimate_ms,
+)
 
 FIRST_NEW_ARRIVAL_MS = 1_000
 
@@ -22,6 +28,10 @@ class HeliosSliceAdapter:
     one, periodic checkpoints are off and the configuration defaults apply. Predictions
     follow ``workload``; build a run's adapter with ``for_config`` so that they match the
     run's configuration.
+
+    The dispatcher's runtime estimates follow ``workload.scheduler_estimate`` and need the
+    history file the materializer writes beside the slice. A slice without that file
+    leaves every estimate ``None``, which the dispatcher reads as the 14-day limit.
     """
 
     def __init__(
@@ -49,6 +59,8 @@ class HeliosSliceAdapter:
             raise ValueError("root_seed must be a nonnegative integer")
         result: list[JobSpec] = []
         seen: set[int] = set()
+        histories = history_path(path)
+        history = read_history(histories) if histories.is_file() else None
         with Path(path).open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
             required = {
@@ -93,6 +105,11 @@ class HeliosSliceAdapter:
                         if gpus > self.quotas[tenant]:
                             raise ValueError(f"Job {job_id} exceeds tenant GPU quota")
                     seen.add(job_id)
+                    estimate = (
+                        None
+                        if history is None
+                        else self._estimate(history, job_id, service_ms, carry_over, submit_ms)
+                    )
                     result.append(
                         JobSpec(
                             job_id=job_id,
@@ -118,8 +135,32 @@ class HeliosSliceAdapter:
                             ),
                             active_power_frac_permille=job_power_permille(job_id, root_seed),
                             priority_tier=tenant_priority(tenant, root_seed),
+                            scheduler_estimate_ms=estimate,
                         )
                     )
                 except (TypeError, ValueError) as exc:
                     raise ValueError(f"Invalid slice row {row_number}: {exc}") from exc
+        if history is not None and set(history) != seen:
+            raise ValueError("The history file must list exactly the slice's jobs")
         return tuple(result)
+
+    def _estimate(
+        self,
+        history: dict[int, JobHistory],
+        job_id: int,
+        service_ms: int,
+        carry_over: str,
+        submit_ms: int,
+    ) -> int:
+        entry = history.get(job_id)
+        if entry is None:
+            raise ValueError(f"Job {job_id} is missing from the history file")
+        running = carry_over == "true" and submit_ms == 0
+        if (entry.elapsed_ms > 0) != running:
+            raise ValueError("Exactly the jobs running at the window start have elapsed time")
+        return scheduler_estimate_ms(
+            self.workload.scheduler_estimate,
+            service_ms=service_ms,
+            elapsed_ms=entry.elapsed_ms,
+            user_history_ms=entry.user_history_ms,
+        )

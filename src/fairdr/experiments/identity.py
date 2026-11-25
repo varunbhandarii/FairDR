@@ -11,9 +11,16 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def canonical_config(config: RunConfig) -> bytes:
-    """Tenants sort by name and events by ID, so listing order never changes identity."""
+    """Tenants sort by name and events by ID, so listing order never changes identity.
+
+    Strict FIFO dispatch never reads the scheduler estimates, so the estimate rule stays out
+    of the identity, and runs that differ only in it are one run. A dispatch rule that reads
+    the estimates must add the rule here.
+    """
     document = config.model_dump(mode="json")
-    if config.workload == WorkloadConfig():
+    document["workload"].pop("scheduler_estimate")
+    unused = WorkloadConfig().scheduler_estimate
+    if config.workload.model_copy(update={"scheduler_estimate": unused}) == WorkloadConfig():
         document.pop("workload")
     if config.sweep_sha256 is None:
         document.pop("sweep_sha256")

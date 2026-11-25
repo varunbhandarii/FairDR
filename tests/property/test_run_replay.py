@@ -19,5 +19,5 @@ def test_same_materialized_configuration_replays_records_observations_and_digest
     assert engine.observe_jobs(first) == engine.observe_jobs(second)
     assert engine.digest(first) == engine.digest(second)
     assert engine.digest(first).hex() == (
-        "0773c5164cdc10cdcf38efb89512d7ab4cbdce987c488b3bb5a8d00331466f23"
+        "e67ca7490a57f6a8169b38ac5263a43577c4c134edb644badb62ef237fa18014"
     )

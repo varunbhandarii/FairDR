@@ -41,6 +41,8 @@ def build_engine_inputs(
             _require_int(name, getattr(job, name))
         if job.ckpt_interval_ms is not None:
             _require_int("ckpt_interval_ms", job.ckpt_interval_ms, minimum=1)
+        if job.scheduler_estimate_ms is not None:
+            _require_int("scheduler_estimate_ms", job.scheduler_estimate_ms, minimum=1)
         _require_int("active_power_frac_permille", job.active_power_frac_permille, minimum=1)
         if job.gpus > quotas[job.tenant] or job.active_power_frac_permille > 1000:
             raise ValueError("Job GPU demand or active power exceeds its model limit")
