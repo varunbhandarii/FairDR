@@ -205,12 +205,13 @@ def evaluate(task: Task) -> Outcome:
     events = calendar(task.seed)
     quiet = build_engine_inputs(config, jobs, ())
     reference = engine.run_until(
-        engine.create_sim(quiet, build_policy(config, quiet.tenants, task.seed)), quiet.horizon_ms
+        engine.create_sim(quiet, build_policy(config, quiet.tenants, task.seed, quiet.events)),
+        quiet.horizon_ms,
     )
     if task.recalibrate:
         events = recalibrated(events, reference, quiet)
     inputs = build_engine_inputs(config, jobs, events)
-    result = run_attribution(inputs, build_policy(config, inputs.tenants, task.seed))
+    result = run_attribution(inputs, build_policy(config, inputs.tenants, task.seed, inputs.events))
     delays: dict[int, int] = {}
     for row in result.attributions:
         delays[row.job_id] = (
@@ -345,7 +346,8 @@ def dispatcher_check(dispatch: str) -> list[dict[str, Any]]:
         jobs = load_jobs(config)
         inputs = build_engine_inputs(config, jobs, ())
         sim = engine.run_until(
-            engine.create_sim(inputs, build_policy(config, inputs.tenants, 0)), inputs.horizon_ms
+            engine.create_sim(inputs, build_policy(config, inputs.tenants, 0, inputs.events)),
+            inputs.horizon_ms,
         )
         engine_s = time.perf_counter() - started
         observed = {o.job_id: o for o in engine.observe_jobs(sim)}
@@ -404,7 +406,7 @@ def hold_anomalies(seed: int, policy: str, holds: Sequence[int]) -> dict[str, An
         "nonlinear": 0,
         "bound_violations": 0,
     }
-    sim = engine.create_sim(inputs, build_policy(config, inputs.tenants, seed))
+    sim = engine.create_sim(inputs, build_policy(config, inputs.tenants, seed, inputs.events))
     ordered = sorted(inputs.events, key=lambda e: e.notice_ms)
     for index, event in enumerate(ordered):
         end = min(
