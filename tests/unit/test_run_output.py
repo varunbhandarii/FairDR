@@ -72,9 +72,9 @@ def test_an_undefined_bounded_slowdown_mean_exports_as_an_empty_cell(tmp_path: P
     )
     folder = write_result(result(), tmp_path, metrics=rows)
     assert (folder / "metrics.csv").read_text(encoding="utf-8").splitlines() == [
-        "tenant,direct_gpu_ms,mean_bounded_slowdown,attributed_slowdown",
-        "A,0,1/1,0/1",
-        "C,0,,0/1",
+        "tenant,direct_gpu_ms,mean_bounded_slowdown,attributed_slowdown,fair_share_slowdown",
+        "A,0,1/1,0/1,",
+        "C,0,,0/1,",
     ]
 
 
