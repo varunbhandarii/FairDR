@@ -16,3 +16,17 @@ ignored by Git.
 - Profile: `notebooks/01_helios_profile.ipynb`, run with the `analysis` dependency group.
   It writes its tables to `interim/`.
 - Drop and merge lists for Venus come from HeliosArtifact (MIT licence).
+
+## Alibaba flexibility statistics
+
+- Source: release v1.1.0 (commit `bc39574d2c3c33d9d356c590a48db2e8dd2f96e1`) of
+  https://github.com/meiyilutaustin/asi-trace-power, the artifact of Li, "Beyond Scalar
+  Flexibility" (arXiv 2609.05406). Its `pod_hourly_agg.parquet` (50,769,491 bytes, SHA-256
+  `46e99955d9c3db8cb2ad5c8ae8296a9fc00932f99a7ef4f5ab72212f966b85f7`) holds sufficient
+  statistics of the Alibaba `cluster-trace-gpu-v2026` pod table (Li et al., OSDI '26). Code is
+  MIT; derived data is CC BY-NC 4.0 under the trace's research-or-study terms. Cite both papers.
+- Fetch and verify: `uv run python scripts/fetch_flexibility.py` writes the table, the server
+  inventory aggregate, the power-model configuration and the published results used for
+  validation to `raw/alibaba-flexibility/`, each pinned by size and SHA-256.
+- Calibrate: `uv run --group analysis python scripts/calibrate_flexibility.py` (pyarrow reads
+  the parquet files). It also reads the Helios archive above for the in-domain ceiling.

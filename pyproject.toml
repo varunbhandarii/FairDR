@@ -16,6 +16,7 @@ analysis = [
     "matplotlib>=3.9,<4",
     "nbconvert>=7.16,<8",
     "pandas>=2.2,<3",
+    "pyarrow>=21,<23",
 ]
 dev = [
   "hypothesis>=6.130,<7", "nbstripout>=0.8,<1", "pre-commit>=4.2,<5",

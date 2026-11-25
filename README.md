@@ -72,6 +72,16 @@ uv run python scripts/fetch_helios.py
 uv run --group analysis jupyter nbconvert --to notebook --execute notebooks/01_helios_profile.ipynb --output-dir data/interim
 ```
 
+Event depth and duration are positioned against the Alibaba 2026 GPU trace through the
+sufficient statistics published with Beyond Scalar Flexibility, also pinned in
+`data/README.md`. The calibration recomputes the paper's figures as a check, then reports
+dependable relief and feasible depth by duration under that paper's power model and ours:
+
+```console
+uv run python scripts/fetch_flexibility.py
+uv run --group analysis python scripts/calibrate_flexibility.py --out data/results/flexibility-calibration
+```
+
 ## Configuration
 
 `configs/base.yaml` is a starter configuration with illustrative two-tenant topology.
