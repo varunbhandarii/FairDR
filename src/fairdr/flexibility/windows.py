@@ -7,7 +7,10 @@ For an event of ``h`` hours starting at hour ``t``, with IT power ``P`` and remo
   hours is the dependable relief ``K_{alpha,h}`` of Beyond Scalar Flexibility (Eq. 2);
 * the feasible depth ``d*(t, h) = 1 - max_j (P[t + j] - R[t + j]) / P[t]`` is the deepest firm
   cap ``(1 - d) * P[t]``, fixed at the start as our events fix ``target_w``, that pausing all
-  removable work would hold through the event, including growth of the remaining load.
+  removable work would hold through the event, including growth of the remaining load;
+* the window-mean feasible depth ``1 - max_j (P[t + j] - R[t + j]) / mean_j P[t + j]`` sets the
+  cap from the mean load over the event window instead, the reference that the event
+  specification names as a sensitivity.
 
 A window touching a missing hour (NaN) is dropped, as in the paper.
 """
@@ -44,12 +47,15 @@ def relief_floor(relief: FloatArray, hours: int) -> FloatArray:
     return window_min(relief, hours)
 
 
-def _per_start(numerator: FloatArray, power: FloatArray, hours: int) -> FloatArray:
-    start = power[..., : power.shape[-1] - hours + 1]
-    usable = np.isfinite(start) & (start > 0) & np.isfinite(numerator)
+def _divide(numerator: FloatArray, reference: FloatArray) -> FloatArray:
+    usable = np.isfinite(reference) & (reference > 0) & np.isfinite(numerator)
     out = np.full(numerator.shape, np.nan)
-    np.divide(numerator, start, out=out, where=usable)
+    np.divide(numerator, reference, out=out, where=usable)
     return out
+
+
+def _per_start(numerator: FloatArray, power: FloatArray, hours: int) -> FloatArray:
+    return _divide(numerator, power[..., : power.shape[-1] - hours + 1])
 
 
 def relief_share(power: FloatArray, relief: FloatArray, hours: int) -> FloatArray:
@@ -57,12 +63,23 @@ def relief_share(power: FloatArray, relief: FloatArray, hours: int) -> FloatArra
     return _per_start(relief_floor(relief, hours), power, hours)
 
 
-def feasible_depth(power: FloatArray, relief: FloatArray, hours: int) -> FloatArray:
-    """``d*(t, hours)`` for every start; NaN where the window is incomplete."""
+def feasible_depth(
+    power: FloatArray, relief: FloatArray, hours: int, reference: str = "start"
+) -> FloatArray:
+    """``d*(t, hours)`` for every start; NaN where the window is incomplete.
+
+    ``reference`` is ``"start"`` for a cap set from the load at the start (our events) or
+    ``"mean"`` for a cap set from the mean load over the event window.
+    """
     if power.shape != relief.shape:
         raise ValueError("Power and relief must align")
     remaining = window_max(power - relief, hours)
-    share = _per_start(remaining, power, hours)
+    if reference == "start":
+        share = _per_start(remaining, power, hours)
+    elif reference == "mean":
+        share = _divide(remaining, _windows(power, hours).mean(axis=-1))
+    else:
+        raise ValueError("reference is 'start' or 'mean'")
     return 1.0 - share
 
 

@@ -5,7 +5,9 @@ by ``scripts/fetch_flexibility.py``) and the raw Helios archive, and writes to `
 
 * ``summary.csv``: dependable relief (MW and share of IT power), feasible depth quantiles and
   Pr[d* >= depth] for every model, eligibility set, scope, start restriction, duration and
-  level, with the central value and the Monte Carlo and block-bootstrap band;
+  level, with the central value and the Monte Carlo and block-bootstrap band. ``depth`` and
+  ``exceed`` hold a cap set from the load at the start (our events); ``depth_mean`` and
+  ``exceed_mean`` hold a cap set from the mean load over the event window;
 * ``duration_factor.csv``: relief and depth at each duration relative to one hour;
 * ``clusters.csv``: cluster sizes and workload mix;
 * ``validation.json``: the paper's published figures recomputed from the same statistics;
@@ -239,6 +241,7 @@ def evaluate(
                         relief_floor(relief, hours) * MW,
                         relief_share(power, relief, hours),
                         feasible_depth(power, relief, hours),
+                        feasible_depth(power, relief, hours, reference="mean"),
                     )
                     for name, (power, relief) in units.items()
                 }
@@ -253,7 +256,7 @@ def evaluate(
                     for group, members in scopes.groups.items():
                         pooled = [
                             np.concatenate([chosen[f"cluster:{code}"][part] for code in members])
-                            for part in range(3)
+                            for part in range(4)
                         ]
                         _collect(
                             out, (*head[:2], f"pooled:{group}", *head[3:]), pooled, with_mw=False
@@ -269,7 +272,7 @@ def _collect(
     with_mw: bool,
 ) -> None:
     model, eligibility, scope, restriction, hours = head
-    floor_mw, share, depth = arrays
+    floor_mw, share, depth, depth_mean = arrays
     for alpha in ALPHAS:
         if with_mw:
             out[("relief_mw", model, eligibility, scope, restriction, hours, alpha)] = (
@@ -278,13 +281,16 @@ def _collect(
         out[("relief_share", model, eligibility, scope, restriction, hours, alpha)] = (
             lower_quantile(share, alpha)
         )
-        out[("depth", model, eligibility, scope, restriction, hours, alpha)] = lower_quantile(
-            depth, alpha
-        )
-    for percent, probability in zip(
-        DEPTH_PERCENT, exceedance(depth, [p / 100 for p in DEPTH_PERCENT]), strict=True
-    ):
-        out[("exceed", model, eligibility, scope, restriction, hours, float(percent))] = probability
+        for quantity, values in (("depth", depth), ("depth_mean", depth_mean)):
+            out[(quantity, model, eligibility, scope, restriction, hours, alpha)] = lower_quantile(
+                values, alpha
+            )
+    thresholds = [p / 100 for p in DEPTH_PERCENT]
+    for quantity, values in (("exceed", depth), ("exceed_mean", depth_mean)):
+        for percent, probability in zip(DEPTH_PERCENT, exceedance(values, thresholds), strict=True):
+            out[(quantity, model, eligibility, scope, restriction, hours, float(percent))] = (
+                probability
+            )
 
 
 def model_series(prep: Prepared, models: tuple[Any, Any]) -> dict[str, ClusterSeries]:
@@ -309,7 +315,7 @@ def duration_factors(keys: list[Key], base: FloatArray, draws: FloatArray) -> li
     rows = []
     for key in keys:
         quantity, model, eligibility, scope, restriction, hours, level = key
-        if quantity not in ("relief_mw", "relief_share", "depth") or hours == 1:
+        if quantity not in ("relief_mw", "relief_share", "depth", "depth_mean") or hours == 1:
             continue
         one = position.get((quantity, model, eligibility, scope, restriction, 1, level))
         if one is None:
@@ -476,18 +482,22 @@ def helios_ceiling(
         it, relief = cluster_power(occupancy, power)
         out: dict[Key, float] = {}
         for hours in durations:
-            depth = feasible_depth(it, relief, hours)
+            depths = {
+                ("depth", "exceed"): feasible_depth(it, relief, hours),
+                ("depth_mean", "exceed_mean"): feasible_depth(it, relief, hours, "mean"),
+            }
             for restriction, hours_of_day in RESTRICTIONS.items():
-                chosen = select_starts(depth, index, hours_of_day)
                 head = ("venus", "all_jobs", "cluster", restriction, hours)
-                for alpha in ALPHAS:
-                    out[("depth", *head, alpha)] = lower_quantile(chosen, alpha)
-                for percent, probability in zip(
-                    DEPTH_PERCENT,
-                    exceedance(chosen, [p / 100 for p in DEPTH_PERCENT]),
-                    strict=True,
-                ):
-                    out[("exceed", *head, float(percent))] = probability
+                for (quantile_name, exceed_name), depth in depths.items():
+                    chosen = select_starts(depth, index, hours_of_day)
+                    for alpha in ALPHAS:
+                        out[(quantile_name, *head, alpha)] = lower_quantile(chosen, alpha)
+                    for percent, probability in zip(
+                        DEPTH_PERCENT,
+                        exceedance(chosen, [p / 100 for p in DEPTH_PERCENT]),
+                        strict=True,
+                    ):
+                        out[(exceed_name, *head, float(percent))] = probability
                 for percent in DEPTH_PERCENT:
                     need = select_starts(
                         required_pause_share(it, relief, hours, percent / 100),

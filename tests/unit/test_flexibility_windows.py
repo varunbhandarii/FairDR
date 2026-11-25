@@ -54,6 +54,46 @@ def test_feasible_depth_is_missing_for_incomplete_or_empty_windows() -> None:
         feasible_depth(power, relief[:3], 1)
 
 
+def test_window_mean_reference_sets_the_cap_from_the_mean_load() -> None:
+    power = np.array([100.0, 100.0, 120.0, 100.0])
+    relief = np.full(4, 20.0)
+    # Start 0: remaining load peaks at 80 W against a 100 W mean; starts 1 and 2: 100 W
+    # against a 110 W mean.
+    np.testing.assert_allclose(
+        feasible_depth(power, relief, 2, "mean"), [0.2, 1 - 100 / 110, 1 - 100 / 110]
+    )
+    np.testing.assert_allclose(
+        feasible_depth(power, relief, 1, "mean"), feasible_depth(power, relief, 1)
+    )
+
+
+def test_window_mean_reference_is_missing_for_incomplete_or_empty_windows() -> None:
+    power = np.array([0.0, 0.0, 100.0, NAN, 100.0])
+    relief = np.array([0.0, 0.0, 10.0, 10.0, 10.0])
+    depth = feasible_depth(power, relief, 2, "mean")
+    assert np.isnan(depth[[0, 2, 3]]).all()
+    assert depth[1] == pytest.approx(1 - 90 / 50)
+    with pytest.raises(ValueError, match="reference"):
+        feasible_depth(power, relief, 1, "end")
+
+
+@given(
+    st.lists(st.floats(10.0, 1000.0), min_size=6, max_size=6),
+    st.lists(st.floats(0.0, 0.99), min_size=6, max_size=6),
+    st.integers(1, 6),
+)
+def test_window_mean_depth_exceeds_start_depth_when_load_grows(power, fractions, hours) -> None:
+    p = np.array(power)
+    r = p * np.array(fractions)
+    start = feasible_depth(p, r, hours)
+    mean = feasible_depth(p, r, hours, "mean")
+    window_mean = np.lib.stride_tricks.sliding_window_view(p, hours).mean(axis=-1)
+    gap = window_mean - p[: p.size - hours + 1]
+    decided = np.abs(gap) > 1e-9 * window_mean
+    np.testing.assert_array_equal((mean > start)[decided], (gap > 0)[decided])
+    np.testing.assert_allclose(mean[~decided], start[~decided], rtol=1e-6, atol=1e-6)
+
+
 @given(
     st.lists(st.floats(1.0, 1e4), min_size=6, max_size=6),
     st.lists(st.floats(0.0, 1.0), min_size=6, max_size=6),
@@ -62,9 +102,9 @@ def test_feasible_depth_is_missing_for_incomplete_or_empty_windows() -> None:
 def test_constant_power_makes_depth_equal_relief_share(level, fractions, hours) -> None:
     power = np.full(6, level[0])
     relief = power * np.array(fractions)
-    np.testing.assert_allclose(
-        feasible_depth(power, relief, hours), relief_share(power, relief, hours), atol=1e-12
-    )
+    share = relief_share(power, relief, hours)
+    np.testing.assert_allclose(feasible_depth(power, relief, hours), share, atol=1e-12)
+    np.testing.assert_allclose(feasible_depth(power, relief, hours, "mean"), share, atol=1e-12)
 
 
 @given(
