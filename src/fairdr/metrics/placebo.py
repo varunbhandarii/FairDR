@@ -14,14 +14,23 @@ and each hold ends by the window end. With ``m`` distinct placebos and
 - the pair is testable only with at least ``K`` placebos, and its indirect harm is gated
   in only if it is testable and ``|I| > F``, which is then a one-sided ``1/(K+1)`` level.
 
+The shaken-pair gate is the default. Each of up to ``K`` shakes holds one job per tenant
+for ``SHAKE_MS`` identically in a curtailed fork (event kept) and in a counterfactual fork
+and gives the tenant's indirect harm ``I_k`` between them. With ``m`` shakes and ``c`` of
+them sharing the sign of ``I(u,e)``, the exact two-sided sign-test p-value is
+``min(1, 2 P(Bin(m, 1/2) >= c))``; ``I(u,e)`` is gated in when it is nonzero and that
+p-value is at most ``SIGN_LEVEL``: 15 of 19 shakes, p = 0.019. A pair is testable when
+``m`` allows such a p-value at all (``m >= 6``). The floor gate stays as a diagnostic.
+
 Direct harm and the residual are never gated: ``A*(j,e) = Ddir + R + G(u,e) * I``.
 """
 
+import math
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, ShakeRecord
 from fairdr.metrics.attribution import Window
 from fairdr.model.inputs import JobSpec, TenantSpec
 
@@ -33,6 +42,14 @@ HOLD_OFFSET_STEP_MS = 300_000
 """Hold start offsets are multiples of 5 minutes after the notice."""
 HOLD_OFFSET_MAX_MS = 5_400_000
 """The latest hold start offset, 90 minutes after the notice."""
+SHAKE_K = 19
+"""Shaken pairs per event and tenant."""
+SHAKE_MS = 60_000
+"""Length of every shake's execution hold."""
+SIGN_LEVEL = Fraction(1, 20)
+"""Two-sided level of the shaken-pair sign test."""
+GATES = ("shaken", "floor")
+"""The shaken-pair gate (default) and the 1 s placebo floor gate."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +197,7 @@ def tenant_tests(
 def gated_delay_ms(
     jobs: Sequence[JobSpec],
     attributions: Iterable[AttributionRecord],
-    tests: Iterable[TenantTest],
+    tests: Iterable["TenantTest | ShakenTest"],
 ) -> dict[int, int]:
     """Per job, ``sum over e of A*(j,e) = Ddir + R + G(u,e) * I``; 0 without rows."""
     specs = _jobs(jobs)
@@ -234,9 +251,110 @@ def pooled_ranks(tests: Sequence[TenantTest]) -> tuple[PooledRank, ...]:
     return tuple(result)
 
 
-def gated_out_share(tests: Sequence[TenantTest]) -> Fraction | None:
+def gated_out_share(tests: Sequence["TenantTest | ShakenTest"]) -> Fraction | None:
     """The share of (tenant, event) pairs with nonzero indirect harm that were gated out."""
     harmed = [test for test in tests if test.indirect_gpu_ms != 0]
     if not harmed:
         return None
     return Fraction(sum(1 for test in harmed if not test.gated_in), len(harmed))
+
+
+@dataclass(frozen=True, slots=True)
+class ShakenTest:
+    """The shaken-pair sign test of one tenant's indirect harm at one event.
+
+    ``same_sign`` counts the shakes whose ``I_k`` has the sign of ``I`` (0 counts as its
+    own sign). ``p_value`` is ``None`` when ``I`` is 0 or there are no shakes.
+    """
+
+    event_id: int
+    tenant: str
+    indirect_gpu_ms: int
+    shake_count: int
+    same_sign: int
+    p_value: Fraction | None
+    testable: bool
+    gated_in: bool
+
+
+def sign_test_p(same: int, count: int) -> Fraction:
+    """Exact two-sided sign-test p-value: ``min(1, 2 P(Bin(count, 1/2) >= same))``."""
+    if not 0 <= same <= count:
+        raise ValueError("Need 0 <= same <= count")
+    tail = sum(math.comb(count, k) for k in range(same, count + 1))
+    return min(Fraction(1), Fraction(2 * tail, 2**count))
+
+
+def _sign(value: int) -> int:
+    return (value > 0) - (value < 0)
+
+
+def shaken_tests(
+    jobs: Sequence[JobSpec],
+    tenants: Sequence[TenantSpec],
+    windows: Sequence[Window],
+    attributions: Iterable[AttributionRecord],
+    shakes: Iterable[ShakeRecord],
+    *,
+    level: Fraction = SIGN_LEVEL,
+) -> tuple[ShakenTest, ...]:
+    """One shaken-pair test per (event, configured tenant), in event-ID then tenant order.
+
+    Each shake must be a distinct (held job, hold start) of its event and tenant, holding a
+    job of that tenant inside the window, with an integer statistic and a branch index
+    unique within the event and tenant.
+    """
+    specs = _jobs(jobs)
+    names = _tenants(tenants)
+    by_event = {window.event_id: window for window in windows}
+    if len(by_event) != len(windows):
+        raise ValueError("Event IDs must be unique")
+    indirect = {(event_id, name): 0 for event_id in sorted(by_event) for name in names}
+    for record in _attributions(attributions, specs).values():
+        window = by_event.get(record.event_id)
+        if window is None:
+            raise ValueError(f"Attribution row names unknown event {record.event_id}")
+        indirect[(record.event_id, record.tenant)] += specs[record.job_id].gpus * record.indirect_ms
+    values: dict[tuple[int, str], dict[tuple[int, int], int]] = {key: {} for key in indirect}
+    branches: set[tuple[int, str, int]] = set()
+    for shake in shakes:
+        key = (shake.event_id, shake.tenant)
+        if key not in values:
+            raise ValueError(f"Shake names unknown event or tenant {key}")
+        held = specs.get(shake.held_job_id)
+        if held is None or held.tenant != shake.tenant:
+            raise ValueError(f"Shake holds job {shake.held_job_id} of another tenant")
+        if type(shake.indirect_gpu_ms) is not int or type(shake.hold_start_ms) is not int:
+            raise ValueError(f"Shake statistic and start must be integers {key}")
+        window = by_event[shake.event_id]
+        if not window.cut_ms <= shake.hold_start_ms <= window.end_ms - SHAKE_MS:
+            raise ValueError(f"Shake at {shake.hold_start_ms} is outside its window {key}")
+        branch = (shake.event_id, shake.tenant, shake.branch)
+        if branch in branches:
+            raise ValueError(f"Repeated shake branch {branch}")
+        branches.add(branch)
+        pair = (shake.held_job_id, shake.hold_start_ms)
+        if pair in values[key]:
+            raise ValueError(f"Repeated shake pair (job, start) {pair} for {key}")
+        values[key][pair] = shake.indirect_gpu_ms
+    smallest = next((m for m in range(1, 64) if sign_test_p(m, m) <= level), None)
+    result: list[ShakenTest] = []
+    for (event_id, name), observed in indirect.items():
+        shaken = list(values[(event_id, name)].values())
+        count = len(shaken)
+        same = sum(1 for value in shaken if _sign(value) == _sign(observed))
+        p_value = sign_test_p(same, count) if observed != 0 and count else None
+        testable = smallest is not None and count >= smallest
+        result.append(
+            ShakenTest(
+                event_id=event_id,
+                tenant=name,
+                indirect_gpu_ms=observed,
+                shake_count=count,
+                same_sign=same,
+                p_value=p_value,
+                testable=testable,
+                gated_in=testable and p_value is not None and p_value <= level,
+            )
+        )
+    return tuple(result)

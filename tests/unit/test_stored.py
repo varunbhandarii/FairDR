@@ -192,3 +192,37 @@ def test_attribution_files_must_exist_when_the_manifest_says_so(tmp_path: Path) 
     (folder / "placebos.csv").unlink()
     with pytest.raises(FileNotFoundError):
         load_run(folder)
+
+
+SHAKEN_WINDOWS = (
+    "event_id,cut_ms,window_end_ms,clipped,after_window_gpu_ms,counterfactual_digest,"
+    "eligible_pairs,placebo_digests,shaken_pairs,shake_digests\n"
+    f'1,2400000,7260000,true,120000,{"ab" * 32},"{{""B"":19}}","[""{"cd" * 32}""]",'
+    f'"{{""B"":13}}","[[""{"ef" * 32}"",""{"01" * 32}""]]"\n'
+)
+SHAKES = (
+    "event_id,tenant,branch,held_job_id,hold_start_ms,indirect_gpu_ms\n1,B,0,3,6900000,1440000\n"
+)
+
+
+def test_shaken_pair_exports_read_back(tmp_path: Path) -> None:
+    folder = _with_attribution(tmp_path / "run", **{"windows.csv": SHAKEN_WINDOWS})
+    (folder / "shakes.csv").write_text(SHAKES, encoding="utf-8", newline="")
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["attribution"]["shake_k"] = 19
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    run = load_run(folder)
+    assert run.attribution is not None and run.attribution.shake_k == 19
+    (window,) = run.attribution.windows
+    assert window.shaken_pairs == (("B", 13),)
+    assert window.shake_digests == (("ef" * 32, "01" * 32),)
+    (shake,) = run.attribution.shakes
+    assert (shake.held_job_id, shake.hold_start_ms, shake.indirect_gpu_ms) == (
+        3,
+        6_900_000,
+        1_440_000,
+    )
+    # An export from before shaken pairs has neither the file nor the columns.
+    older = load_run(_with_attribution(tmp_path / "older"))
+    assert older.attribution is not None
+    assert (older.attribution.shake_k, older.attribution.shakes) == (0, ())

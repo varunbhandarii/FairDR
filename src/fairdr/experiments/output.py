@@ -14,7 +14,14 @@ from typing import Any
 
 from fairdr.experiments.attribution import AttributionResult
 from fairdr.experiments.single import RunResult
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, TenantMetrics, WaitingRecord
+from fairdr.metrics.api import (
+    AttributionRecord,
+    PlaceboRecord,
+    ShakeRecord,
+    TenantMetrics,
+    WaitingRecord,
+)
+from fairdr.metrics.placebo import HOLD_MS
 from fairdr.model.records import CapViolation, DirectCharge, JobObservation, TransitionRecord
 from fairdr.rng import BIT_GENERATOR, ENCODING_VERSION
 from fairdr.workload.attributes import prediction_accuracy
@@ -81,6 +88,8 @@ def _windows(path: Path, attribution: AttributionResult) -> None:
                 "counterfactual_digest",
                 "eligible_pairs",
                 "placebo_digests",
+                "shaken_pairs",
+                "shake_digests",
             ]
         )
         for item in attribution.windows:
@@ -96,6 +105,11 @@ def _windows(path: Path, attribution: AttributionResult) -> None:
                     json.dumps(
                         [value.hex() for value in item.placebo_digests], separators=(",", ":")
                     ),
+                    json.dumps(dict(item.shaken_pairs), sort_keys=True, separators=(",", ":")),
+                    json.dumps(
+                        [[left.hex(), right.hex()] for left, right in item.shake_digests],
+                        separators=(",", ":"),
+                    ),
                 ]
             )
 
@@ -110,7 +124,8 @@ def write_result(
     """Commit a complete export under the first 16 identity characters; never repair a run.
 
     With ``attribution``, which must come from the same run, the export adds per-event
-    attribution rows, placebo statistics and window rows with every branch digest.
+    attribution rows, placebo statistics, shaken-pair statistics and window rows with
+    every branch digest.
     """
     if attribution is not None and (
         attribution.final_digest != result.final_digest
@@ -118,6 +133,8 @@ def write_result(
         or attribution.observations != result.observations
     ):
         raise ValueError("The attribution belongs to a different run")
+    if attribution is not None and attribution.placebo_hold_ms != HOLD_MS:
+        raise ValueError("Only placebos with the standard 1 s hold are exported")
     root = output_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     destination = root / result.identity.run_id[:16]
@@ -148,6 +165,7 @@ def write_result(
                 "status": "provided",
                 "window_ms": attribution.window_ms,
                 "placebo_k": attribution.placebo_k,
+                "shake_k": attribution.shake_k,
             }
         ),
     }
@@ -164,6 +182,7 @@ def write_result(
         if attribution is not None:
             _csv(staging / "attributions.csv", AttributionRecord, attribution.attributions)
             _csv(staging / "placebos.csv", PlaceboRecord, attribution.placebos)
+            _csv(staging / "shakes.csv", ShakeRecord, attribution.shakes)
             _windows(staging / "windows.csv", attribution)
             _csv(staging / "waiting.csv", WaitingRecord, attribution.waiting)
         (staging / "manifest.json").write_text(

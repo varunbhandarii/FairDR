@@ -24,15 +24,32 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--data-root", type=Path, default=Path("."))
     parser.add_argument("--out", type=Path, required=True, help="New folder for the outputs")
     parser.add_argument("--baseline", default="throughput-greedy", help="Label paired against")
+    parser.add_argument(
+        "--gate",
+        choices=("shaken", "floor"),
+        default="shaken",
+        help="Gate indirect harm by the shaken-pair sign test (default) or the 1 s floor",
+    )
     args = parser.parse_args(argv)
     try:
         runs = load_folder(args.results)
         references = load_folder(args.references) if args.references else runs
-        headlines = analyze_runs(runs, references, args.data_root)
+        headlines = analyze_runs(runs, references, args.data_root, gate=args.gate)
         write_headline(headlines, args.out, baseline=args.baseline)
     except (ValueError, OSError) as error:
         parser.exit(2, f"Analysis unavailable: {error}\n")
     print(f"{len(headlines)} runs: wrote {args.out}")
+    unshaken = sum(
+        1
+        for headline in headlines
+        if headline.run.attribution is not None and headline.run.attribution.shake_k == 0
+    )
+    if args.gate == "shaken" and unshaken:
+        print(
+            f"Warning: {unshaken} runs were exported without shakes, so the shaken gate "
+            "gates out all their indirect harm; rerun them with shakes or use --gate floor",
+            file=sys.stderr,
+        )
 
 
 if __name__ == "__main__":

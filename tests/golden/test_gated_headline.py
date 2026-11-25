@@ -5,9 +5,12 @@ reference as stored runs, reads them back, and evaluates the gated metrics throu
 analysis pipeline. The expected values in ``headline/*.csv`` are worked by hand from the
 toy instances (A* = Ddir + R + G * I per job and event); none is output of the code:
 
-- Toy 1 with 19 placebos: B's indirect harm (J4, 3 min) is gated in at p = 1/20, so
-  x_B = (63/180 + 63/30) / 2 = 49/40, as the global difference gives;
-- Toy 1 without placebos: nothing is testable, so J4 keeps only its 60 min of direct time
+- Toy 1 with 19 placebos and 19 shakes: B's indirect harm (J4, 3 min) is gated in, by the
+  shaken-pair gate (J3 is held for 60 s in both branches at 13 offsets from the event's
+  end, each shake keeps I(B) = 1,440,000 > 0: p = 2 / 2^13 = 1/4096) and by the floor
+  (p = 1/20), so x_B = (63/180 + 63/30) / 2 = 49/40, as the global difference gives;
+- Toy 1 without placebos or shakes: nothing is testable, so J4 keeps only its 60 min of
+  direct time
   and x_B = (63/180 + 60/30) / 2 = 47/40, below the global 49/40;
 - Toy 3: E1's 3 min of restore after its window is E1's residual, so J1's headline is
   63 + 3 + 65 = 131 min and x_A = 131/600, not the 16/75 of attributed delay alone.
@@ -129,7 +132,12 @@ def _export(
         write_result(result, root)
         return
     forked = run_attribution(
-        inputs, _policy(policy, eta), window_ms=720 * MINUTE_MS, placebos=placebos, root_seed=seed
+        inputs,
+        _policy(policy, eta),
+        window_ms=720 * MINUTE_MS,
+        placebos=placebos,
+        shakes=placebos,
+        root_seed=seed,
     )
     result = RunResult(
         config, inputs, identity, forked.records, forked.observations, forked.final_digest, 0
@@ -165,6 +173,13 @@ def _values(metrics: ForkedMetrics) -> dict[tuple[str, str], str]:
         values[("floor", key)] = "" if test.floor_gpu_ms is None else test.floor_gpu_ms
         values[("testable", key)] = str(test.testable).lower()
         values[("gated_in", key)] = str(test.gated_in).lower()
+    for test in metrics.shaken:
+        key = f"{test.event_id}:{test.tenant}"
+        values[("S_m", key)] = test.shake_count
+        values[("S_same", key)] = test.same_sign
+        values[("S_p", key)] = "" if test.p_value is None else test.p_value
+        values[("S_testable", key)] = str(test.testable).lower()
+        values[("S_gated_in", key)] = str(test.gated_in).lower()
     return {key: str(value) for key, value in values.items() if value is not None}
 
 

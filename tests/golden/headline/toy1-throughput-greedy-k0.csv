@@ -27,3 +27,13 @@ m,1:B,0
 floor,1:B,
 testable,1:B,false
 gated_in,1:B,false
+S_m,1:A,0
+S_same,1:A,0
+S_p,1:A,
+S_testable,1:A,false
+S_gated_in,1:A,false
+S_m,1:B,0
+S_same,1:B,0
+S_p,1:B,
+S_testable,1:B,false
+S_gated_in,1:B,false

@@ -7,7 +7,7 @@ from pathlib import Path
 from fairdr.config import load_sweep
 from fairdr.experiments.sweep import Attribution, SweepFailedError, load_calendar, run_sweep
 from fairdr.metrics.core import WINDOW_MS
-from fairdr.metrics.placebo import PLACEBO_K
+from fairdr.metrics.placebo import PLACEBO_K, SHAKE_K
 
 
 def main() -> None:
@@ -22,6 +22,7 @@ def main() -> None:
         "--attribution", action="store_true", help="Add forked attribution and placebos"
     )
     parser.add_argument("--placebos", type=int, default=PLACEBO_K)
+    parser.add_argument("--shakes", type=int, default=SHAKE_K, help="Shaken pairs per event")
     parser.add_argument("--window-ms", type=int, default=WINDOW_MS)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--output-root", type=Path, default=Path("data/results"))
@@ -35,7 +36,11 @@ def main() -> None:
             workers=args.workers,
             calendar=load_calendar(args.events) if args.events else None,
             reference=args.reference,
-            attribution=(Attribution(args.window_ms, args.placebos) if args.attribution else None),
+            attribution=(
+                Attribution(args.window_ms, args.placebos, args.shakes)
+                if args.attribution
+                else None
+            ),
         )
     except SweepFailedError as error:
         print(error.index)

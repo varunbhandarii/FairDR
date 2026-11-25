@@ -59,3 +59,17 @@ def test_the_command_writes_the_gated_tables(
         _script().main(
             [str(references), "--data-root", str(tmp_path), "--out", str(tmp_path / "x")]
         )
+
+
+def test_the_shaken_gate_warns_about_runs_exported_without_shakes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
+    results = tmp_path / "results"
+    _export(results, toy1(), "throughput-greedy", "0", 0)
+    _export(results, toy1(events=False), "throughput-greedy", "0", None)
+    arguments = [str(results), "--data-root", str(tmp_path), "--out"]
+    _script().main([*arguments, str(tmp_path / "shaken")])
+    assert "1 runs were exported without shakes" in capsys.readouterr().err
+    _script().main([*arguments, str(tmp_path / "floor"), "--gate", "floor"])
+    assert capsys.readouterr().err == ""

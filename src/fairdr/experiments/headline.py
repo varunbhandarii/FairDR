@@ -31,6 +31,7 @@ from fairdr.metrics.inference import (
     PairedComparison,
     compare_family,
 )
+from fairdr.metrics.placebo import ShakenTest, TenantTest
 from fairdr.metrics.stored import StoredRun, load_run, load_runs
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import JobObservation
@@ -44,9 +45,18 @@ GPU_HOUR_MS = 3_600_000
 
 
 def gated_metrics(
-    inputs: EngineInputs, reference: Sequence[JobObservation], run: StoredRun
+    inputs: EngineInputs,
+    reference: Sequence[JobObservation],
+    run: StoredRun,
+    *,
+    gate: str = "shaken",
 ) -> ForkedMetrics:
-    """The gated metrics of one stored run with attribution, against its reference."""
+    """The gated metrics of one stored run with attribution, against its reference.
+
+    ``gate`` is ``shaken`` (the shaken-pair sign test, default) or ``floor`` (the 1 s
+    placebo floor). A run without the selected gate's statistics has every pair untestable,
+    so only direct time and the residual count.
+    """
     if run.attribution is None:
         raise ValueError(f"{run.path}: the run was exported without attribution")
     calculator = ForkedMetricsCalculator(
@@ -55,6 +65,7 @@ def gated_metrics(
         inputs.events,
         inputs.horizon_ms,
         window_ms=run.attribution.window_ms,
+        gate=gate,
     )
     return calculator.evaluate(
         reference,
@@ -62,6 +73,7 @@ def gated_metrics(
         run.observations,
         run.attribution.attributions,
         run.attribution.placebos,
+        run.attribution.shakes,
     )
 
 
@@ -143,7 +155,11 @@ class RunHeadline:
 
 
 def analyze_runs(
-    runs: Sequence[StoredRun], references: Sequence[StoredRun], data_root: Path
+    runs: Sequence[StoredRun],
+    references: Sequence[StoredRun],
+    data_root: Path,
+    *,
+    gate: str = "shaken",
 ) -> tuple[RunHeadline, ...]:
     """Gated metrics for every run with attribution, in run-identity order."""
     analysed: list[RunHeadline] = []
@@ -152,7 +168,7 @@ def analyze_runs(
             continue
         inputs = rebuild_inputs(run, data_root)
         reference = find_reference(run, references)
-        metrics = gated_metrics(inputs, reference.observations, run)
+        metrics = gated_metrics(inputs, reference.observations, run, gate=gate)
         check = validity(inputs.jobs, run.records, run.observations, inputs.horizon_ms)
         analysed.append(RunHeadline(run, reference, metrics, check))
     if not analysed:
@@ -192,6 +208,8 @@ RUN_COLUMNS = (
     "cap_violations",
     "window_ms",
     "placebo_k",
+    "shake_k",
+    "gate",
     "worst_tenant",
     "M1",
     "M2",
@@ -213,9 +231,15 @@ RUN_COLUMNS = (
 )
 
 
+def _gating(headline: RunHeadline) -> Sequence[TenantTest | ShakenTest]:
+    """The tests of the gate the metrics used."""
+    metrics = headline.metrics
+    return metrics.shaken if metrics.gate == "shaken" else metrics.tests
+
+
 def run_row(headline: RunHeadline) -> dict[str, str]:
     run = headline.metrics.run
-    tests = headline.metrics.tests
+    tests = _gating(headline)
     attribution = headline.run.attribution
     assert attribution is not None
     values: dict[str, object] = {
@@ -228,6 +252,8 @@ def run_row(headline: RunHeadline) -> dict[str, str]:
         "cap_violations": headline.validity.violation_count,
         "window_ms": attribution.window_ms,
         "placebo_k": attribution.placebo_k,
+        "shake_k": attribution.shake_k,
+        "gate": headline.metrics.gate,
         "worst_tenant": run.worst_tenant,
         "M1": run.worst_slowdown,
         "M2": run.mean_slowdown,
@@ -294,10 +320,17 @@ TEST_COLUMNS = (
     "percentile_rank",
     "testable",
     "gated_in",
+    "shake_count",
+    "same_sign",
+    "sign_p",
+    "shaken_testable",
+    "shaken_gated_in",
 )
 
 
 def placebo_test_rows(headline: RunHeadline) -> list[dict[str, str]]:
+    """Both gates' tests per event and tenant: the floor columns, then the shaken ones."""
+    shaken = {(test.event_id, test.tenant): test for test in headline.metrics.shaken}
     return [
         {
             "run_id": headline.run_id,
@@ -310,9 +343,24 @@ def placebo_test_rows(headline: RunHeadline) -> list[dict[str, str]]:
             "percentile_rank": _text(test.percentile_rank),
             "testable": _text(test.testable),
             "gated_in": _text(test.gated_in),
+            **_shaken_cells(shaken.get((test.event_id, test.tenant))),
         }
         for test in headline.metrics.tests
     ]
+
+
+def _shaken_cells(test: ShakenTest | None) -> dict[str, str]:
+    if test is None:
+        return dict.fromkeys(
+            ("shake_count", "same_sign", "sign_p", "shaken_testable", "shaken_gated_in"), ""
+        )
+    return {
+        "shake_count": _text(test.shake_count),
+        "same_sign": _text(test.same_sign),
+        "sign_p": _text(test.p_value),
+        "shaken_testable": _text(test.testable),
+        "shaken_gated_in": _text(test.gated_in),
+    }
 
 
 def _write_csv(path: Path, columns: Sequence[str], rows: Iterable[dict[str, str]]) -> None:
@@ -362,9 +410,9 @@ def summarize(
             "mean_M2": sum((run.mean_slowdown for run in runs), Fraction(0)) / len(runs),
             "mean_jain": sum(jains, Fraction(0)) / len(jains) if jains else None,
             "jain_defined": len(jains),
-            "pairs": sum(len(item.metrics.tests) for item in items),
-            "testable": sum(sum(t.testable for t in item.metrics.tests) for item in items),
-            "gated_in": sum(sum(t.gated_in for t in item.metrics.tests) for item in items),
+            "pairs": sum(len(_gating(item)) for item in items),
+            "testable": sum(sum(t.testable for t in _gating(item)) for item in items),
+            "gated_in": sum(sum(t.gated_in for t in _gating(item)) for item in items),
             "mean_x": {
                 tenant: sum((run.tenant_slowdown[tenant] for run in runs), Fraction(0)) / len(runs)
                 for tenant in tenants
