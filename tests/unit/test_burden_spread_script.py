@@ -127,6 +127,16 @@ def test_analysis_of_exported_toy_runs(tmp_path: Path) -> None:
     summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
     assert summary["decision"]["outcome"] == "GO"
     assert summary["decision"]["mean_ratio"] == "2/1"
+    # Both policies pause J3 in Toy 1, so M1 ties in every seed: no test is run.
+    inference = summary["indicator_m1_inference"]
+    assert inference["identical"] is True and inference["permutation"] is None
+    assert analysis["indicator_m1_inference"].zeros == 2
+    # S = 2 in both seeds: both resampling intervals collapse onto it.
+    bca, boot_t = analysis["ratio_intervals"]
+    assert (bca.lower, bca.upper) == (boot_t.lower, boot_t.upper) == (2.0, 2.0)
+    text = (out / "summary.md").read_text(encoding="utf-8")
+    assert "identical on M1, and no test or interval is computed" in text
+    assert "| bootstrap-t 95% interval (sensitivity) | [2.000000, 2.000000] |" in text
     with pytest.raises(FileExistsError):
         script.write_outputs(analysis, out)
 

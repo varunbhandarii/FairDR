@@ -4,6 +4,10 @@ Reads every exported run under RESULTS: one zero-event reference, one throughput
 run and one FairDR run per seed, all on the same hashed workload slice. Computes each
 seed's ratio S = max_u x_u / mean_u x_u and every secondary measure, applies the decision
 rule, and writes seeds.csv, tenants.csv, summary.json and summary.md to a new OUT folder.
+Beside the decision it reports BCa and bootstrap-t intervals of the mean ratio and, for
+the paired M1 comparison, the sign-flip permutation test, Holm, the interval set and the
+Wilcoxon signed-rank (Pratt) test with the Hodges-Lehmann estimate, or "identical" when
+every seed's difference is zero.
 Stored runs are never modified; an incomplete or inconsistent set of runs is an error.
 """
 
@@ -12,6 +16,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 import subprocess
 import sys
 from collections.abc import Sequence
@@ -23,6 +28,7 @@ from typing import Any
 
 from fairdr.metrics.core import validity
 from fairdr.metrics.feasibility import (
+    COMPARISON_ID,
     EVALUATED_POLICY,
     INDICATOR_POLICY,
     REQUIRED_SEEDS,
@@ -32,6 +38,13 @@ from fairdr.metrics.feasibility import (
     SeedResult,
     decide,
     seed_result,
+)
+from fairdr.metrics.inference import Interval as InferenceInterval
+from fairdr.metrics.inference import (
+    PairedComparison,
+    bca_interval,
+    bootstrap_t_interval,
+    compare_family,
 )
 from fairdr.metrics.stats import Interval, mean, paired_bootstrap, sign_test
 from fairdr.metrics.stored import StoredRun, load_runs
@@ -203,6 +216,9 @@ def analyze(
             results[EVALUATED_POLICY], results[INDICATOR_POLICY], strict=True
         )
     ]
+    m1_id = f"feasibility.M1.{EVALUATED_POLICY}-{INDICATOR_POLICY}"
+    ratios = [result.ratio for result in results[EVALUATED_POLICY] if result.ratio is not None]
+    keyed = {"comparison_id": COMPARISON_ID, "analysis_seed": analysis_seed}
     return {
         "results": results,
         "decision": decision,
@@ -217,6 +233,14 @@ def analyze(
             analysis_seed=analysis_seed,
         ),
         "indicator_m1_sign_test": sign_test(m1_diff),
+        "indicator_m1_inference": compare_family({m1_id: m1_diff}, analysis_seed=analysis_seed)[
+            m1_id
+        ],
+        "ratio_intervals": (
+            (bca_interval(ratios, **keyed), bootstrap_t_interval(ratios, **keyed))
+            if len(ratios) >= 2
+            else ()
+        ),
         "cancelled_jobs": len(cancelled),
         "slice_sha256": digest,
         "analysis_seed": analysis_seed,
@@ -253,6 +277,8 @@ def _json(value: Any) -> Any:
         return [_json(item) for item in value]
     if hasattr(value, "__dataclass_fields__"):
         return _json(asdict(value))
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     return value
 
 
@@ -389,6 +415,47 @@ def _interval(interval: Interval | None) -> str:
     return f"[{interval.lower:.6f}, {interval.upper:.6f}]"
 
 
+def _bounds(interval: InferenceInterval) -> str:
+    if interval.lower is None or interval.upper is None:
+        return "undefined"
+    return f"[{interval.lower:.6f}, {interval.upper:.6f}]"
+
+
+def _inference_lines(comparison: PairedComparison) -> list[str]:
+    """The paired-inference paragraph for one comparison, or its ties-rule verdict."""
+    if comparison.identical:
+        return [
+            f"Every one of the {comparison.n} seeds has a difference of 0: the policies are "
+            "identical on M1, and no test or interval is computed.",
+        ]
+    lines = [
+        f"Seeds positive / negative / zero: {comparison.positive} / {comparison.negative} / "
+        f"{comparison.zeros}.",
+    ]
+    test = comparison.permutation
+    if test is not None:
+        kind = "exact over all sign patterns" if test.exact else f"{test.flips:,} keyed flips"
+        lines.append(
+            f"Sign-flip permutation test (studentized, two-sided, {kind}): t = "
+            f"{test.statistic:.6f}, p = {_decimal(test.p_value)}; Holm-adjusted p = "
+            f"{_decimal(comparison.holm_p)}."
+        )
+    for interval in comparison.intervals:
+        lines.append(
+            f"{interval.method} {100 - 100 * float(interval.alpha):g}% interval: "
+            f"{_bounds(interval)}"
+            + (f" ({interval.resamples:,} resamples)." if interval.resamples else ".")
+        )
+    wilcoxon = comparison.wilcoxon
+    if wilcoxon is not None:
+        lines.append(
+            f"Wilcoxon signed-rank (Pratt, {wilcoxon.method}): R+ = {_decimal(wilcoxon.r_plus)}, "
+            f"R- = {_decimal(wilcoxon.r_minus)}, p = {wilcoxon.p_value:.6f}; Hodges-Lehmann "
+            f"estimate {_decimal(wilcoxon.hodges_lehmann)}."
+        )
+    return lines
+
+
 def markdown(analysis: dict[str, Any]) -> str:
     decision: Decision = analysis["decision"]
     results = analysis["results"]
@@ -407,6 +474,10 @@ def markdown(analysis: dict[str, Any]) -> str:
         f"| Bootstrap percentile 95% interval | {_interval(decision.bootstrap_interval)} |",
         f"| Lower end used | {_decimal(decision.lower)} (threshold {_decimal(THRESHOLD)}) |",
         f"| Monte Carlo standard error | {_decimal(decision.monte_carlo_se)} |",
+        *(
+            f"| {interval.method} 95% interval (sensitivity) | {_bounds(interval)} |"
+            for interval in analysis["ratio_intervals"]
+        ),
         f"| Mean M1 / M2 | {_decimal(evaluated['m1'])} / {_decimal(evaluated['m2'])} |",
         f"| Concentrated but small | {str(decision.concentrated_but_small).lower()} |",
         f"| Invalid runs | {len(analysis['invalid_runs'])} |",
@@ -452,6 +523,10 @@ def markdown(analysis: dict[str, Any]) -> str:
         f"95% bootstrap {_interval(diff)}; sign test {test.positive} positive, "
         f"{test.negative} negative, {test.ties} ties, p = {_decimal(test.p_value)}.",
         "",
+        "## Paired inference on the indicator (descriptive)",
+        "",
+        *(f"- {line}" for line in _inference_lines(analysis["indicator_m1_inference"])),
+        "",
     ]
     return "\n".join(lines)
 
@@ -480,6 +555,8 @@ def write_outputs(analysis: dict[str, Any], out: Path) -> None:
         "secondary": {policy: secondary(seeds) for policy, seeds in results.items()},
         "indicator_m1_difference": analysis["indicator_m1_difference"],
         "indicator_m1_sign_test": analysis["indicator_m1_sign_test"],
+        "indicator_m1_inference": analysis["indicator_m1_inference"],
+        "ratio_intervals": analysis["ratio_intervals"],
         "invalid_runs": analysis["invalid_runs"],
         "validity": analysis["validity"],
         "cancelled_jobs": analysis["cancelled_jobs"],
