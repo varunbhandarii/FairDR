@@ -140,6 +140,7 @@ def engine_instances(draw: st.DrawFn) -> EngineInputs:
                 restore_ms=draw(st.integers(0, 3)) * MINUTE,
                 active_power_frac_permille=draw(st.integers(0, 1000)),
                 priority_tier=0,
+                scheduler_estimate_ms=draw(st.sampled_from((None, service, minutes(1, 480)))),
             )
         )
     peak_w = sum(power.host_w + GPUS_PER_NODE * power.gpu_tdp_w for _ in nodes)
@@ -153,7 +154,8 @@ def engine_instances(draw: st.DrawFn) -> EngineInputs:
         end = start + draw(st.integers(1, 120)) * MINUTE
         events.append(CurtailmentEvent(event_id, notice, start, end, draw(st.integers(0, peak_w))))
         cursor = end
-    return EngineInputs(tuple(jobs), specs, nodes, power, tuple(events), 0, HORIZON_MS)
+    dispatch = draw(st.sampled_from(("fifo", "easy")))
+    return EngineInputs(tuple(jobs), specs, nodes, power, tuple(events), 0, HORIZON_MS, dispatch)
 
 
 def _trajectory(sim: Sim) -> tuple[object, ...]:

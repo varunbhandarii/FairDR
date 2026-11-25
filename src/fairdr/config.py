@@ -149,6 +149,7 @@ class EngineConfig(FrozenModel):
     """Engine behavior that must be identical under every policy."""
 
     resume_ramp_ms: NonnegativeInt = 0
+    dispatch: Literal["fifo", "easy"] = "fifo"
 
 
 PREDICTION_ERROR_LEVELS = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))

@@ -63,6 +63,7 @@ def build_engine_inputs(
         tuple(sorted(events, key=lambda event: (event.notice_ms, event.event_id))),
         config.engine.resume_ramp_ms,
         config.horizon_ms,
+        config.engine.dispatch,
     )
 
 
