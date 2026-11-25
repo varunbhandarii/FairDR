@@ -31,6 +31,7 @@ type PolicyName = Literal[
     "fixed-priority",
     "round-robin-burden",
 ]
+type SchedulerEstimate = Literal["user-history", "recorded", "limit"]
 
 
 class FrozenModel(BaseModel):
@@ -154,16 +155,21 @@ PREDICTION_ERROR_LEVELS = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))
 
 
 class WorkloadConfig(FrozenModel):
-    """Seeded prediction settings. The adapter materializes these before simulation.
+    """Seeded prediction settings and the dispatcher's estimate rule. The adapter
+    materializes both before simulation.
 
     ``prediction_error`` is the relative RMSE of the log-normal predictions. The heavy-tail
     mixture sets its own two error levels, so it requires ``prediction_error`` 0. Early
     termination replaces the predictions of CANCELLED and FAILED jobs.
+    ``scheduler_estimate`` picks the dispatcher's runtime estimate, separate from those
+    predictions: the user's recent history, the recorded duration (an oracle) or the 14-day
+    limit; see ``fairdr.workload.estimates``.
     """
 
     prediction_error: NonnegativeDecimal = Decimal(0)
     heavy_tail: StrictBool = False
     early_termination: StrictBool = False
+    scheduler_estimate: SchedulerEstimate = "user-history"
 
     @field_validator("prediction_error", mode="before")
     @classmethod

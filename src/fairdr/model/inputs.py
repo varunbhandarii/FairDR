@@ -18,6 +18,10 @@ class JobSpec:
     restore_ms: int
     active_power_frac_permille: int
     priority_tier: int
+    scheduler_estimate_ms: int | None = None
+    """The dispatcher's runtime estimate in ms: of the whole job, or for a job already running
+    at time zero, of its remaining time. Separate from ``predicted_service_ms``, which the
+    curtailment policies see. ``None`` means the 14-day time limit."""
 
 
 @dataclass(frozen=True, slots=True)

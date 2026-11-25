@@ -16,6 +16,11 @@ ignored by Git.
 - Profile: `notebooks/01_helios_profile.ipynb`, run with the `analysis` dependency group.
   It writes its tables to `interim/`.
 - Drop and merge lists for Venus come from HeliosArtifact (MIT licence).
+- Slices: `uv run python scripts/materialize_helios.py [--full]` writes the slice CSV, a
+  `.json` metadata file and a `.scheduler.csv` history file with each job's elapsed time
+  at the window start and its user-history runtime estimate (`fairdr.workload.estimates`).
+  The slice CSV and its hash do not depend on the history file; rematerialize a slice
+  written before the history file existed to give its jobs scheduler estimates.
 
 ## Alibaba flexibility statistics
 
