@@ -93,6 +93,7 @@ def test_builder_preserves_model_options_for_engine_capability_validation() -> N
         "round-robin-burden",
         "equal-cap",
         "random-victim",
+        "themis-style",
     ],
 )
 def test_policy_factory_selects_existing_configured_class(name: str) -> None:

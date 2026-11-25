@@ -28,6 +28,7 @@ BASELINES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "round-robin-burden": baselines.RoundRobinBurden,
     "equal-cap": lambda: baselines.EqualCapByEntitlement(SCORING),
     "random-victim": lambda: baselines.RandomVictim(event_tenant_orders(0, ("A", "B", "b"), ())),
+    "themis-style": lambda: baselines.ThemisStyle(SCORING),
 }
 
 

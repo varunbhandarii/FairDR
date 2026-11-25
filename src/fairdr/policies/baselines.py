@@ -15,6 +15,7 @@ from fairdr.policies.api import (
     Action,
     ClusterView,
     CompletionObservation,
+    JobView,
     Pause,
 )
 
@@ -1134,6 +1135,179 @@ class RandomVictim:
     ) -> tuple[list[Action], ChargeCursorState]:
         return common.headroom_actions(
             view, select=self._select, resume=_default_resume_order
+        ), state
+
+    def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class ThemisStyle:
+    """Themis's finish-time fairness (Mahajan et al., NSDI 2020), tenant level, as a shed.
+
+    Each tenant is a Themis app. Its projected finish-time ratio is
+    ``rho_u = sum_j g_j * T_sh_j / sum_j g_j * T_id_j`` over its live jobs, where
+    ``T_sh_j`` is the wall time since submission plus the predicted remaining service, plus
+    the job's estimated pause delay if it is paused for the event (or already planned to
+    be), and ``T_id_j`` is Themis's ideal finish time on a 1/N share of the tenant's
+    partition: ``max(predicted service, floor) * max(1, g_j * N_u / quota_u)``. N_u is the
+    tenant's live job count, the online stand-in for the average contention Themis uses;
+    the 1/N-share reference in the metrics needs the whole workload and is not visible to
+    a policy.
+
+    Selection is greedy min-max: each pick is the positive-relief candidate whose pause
+    leaves the smallest maximum ratio over tenants, then the smallest ratio for its own
+    tenant, larger relief, tenant bytes and job_id. As Themis offers resources only to
+    the 1 - f fraction of apps worst off (Pseudocode 1, line 17), the floor((1 - f) * N)
+    tenants with the highest current ratio are protected: victims come from the others
+    first, and from the protected tenants only if the others cannot meet the target.
+    FairDR's prune follows. The auction and its hidden payments have no counterpart here:
+    the operator, not the tenant, holds the predictions. The worst-off tenant resumes first.
+    """
+
+    config: FairDRConfig
+    fair_fraction: Fraction = Fraction(4, 5)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.fair_fraction, Fraction) or not 0 <= self.fair_fraction <= 1:
+            raise ValueError("The fairness knob f must be a Fraction in [0, 1]")
+
+    @property
+    def name(self) -> str:
+        return "themis-style"
+
+    def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
+        return ChargeCursorState(_tenant_table(tenants), None)
+
+    def _ratios(
+        self,
+        view: ClusterView,
+        quotas: Mapping[str, int],
+        delays: Mapping[int, int],
+    ) -> tuple[dict[str, tuple[int, int]], dict[str, Fraction]]:
+        """Each tenant's (sum g * T_sh, sum g * T_id) without further pauses, as an exact
+        numerator and denominator over a common factor, and its ratio. ``delays`` holds the
+        jobs already planned to pause, with their estimated delays."""
+        floor = self.config.slowdown_floor_ms
+        live: dict[str, list[JobView]] = {}
+        for job in view.jobs:
+            live.setdefault(job.tenant, []).append(job)
+        parts: dict[str, tuple[int, int]] = {}
+        for tenant, jobs in live.items():
+            count, quota = len(jobs), quotas[tenant]
+            shared = sum(
+                job.gpus
+                * (view.now_ms - job.submit_ms + job.est_remaining_ms + delays.get(job.job_id, 0))
+                for job in jobs
+            )
+            # T_id carries the factor max(quota, g * N) / quota; scale both sides by quota.
+            ideal = sum(
+                job.gpus * max(job.predicted_service_ms, floor) * max(quota, job.gpus * count)
+                for job in jobs
+            )
+            parts[tenant] = (shared * quota, ideal)
+        return parts, {tenant: Fraction(*parts[tenant]) for tenant in parts}
+
+    def _select(
+        self, view: ClusterView, state: ChargeCursorState, target_w: int, deadline_ms: int
+    ) -> tuple[int, ...]:
+        """Greedy min-max on projected finish-time ratios, unprotected tenants first."""
+        event = view.active_event
+        if event is None:
+            raise ValueError("Selection requires an announced or active event")
+        quotas = _quotas(state.tenants)
+        jobs = {job.job_id: job for job in view.jobs}
+        planned = {
+            plan.job_id: common._estimated_cost(
+                jobs[plan.job_id], view, max(view.now_ms, plan.deadline_ms), fallback=False
+            )[0]
+            for plan in view.pause_plans
+            if plan.cause_event_id == event.event_id
+            and plan.job_id in jobs
+            and jobs[plan.job_id].state in _ALLOCATED
+        }
+        parts, base = self._ratios(view, quotas, planned)
+        ranked = sorted(base, key=lambda tenant: (-base[tenant], tenant.encode("utf-8")))
+        protected = set(ranked[: int((1 - self.fair_fraction) * len(ranked))])
+        pool = _candidates(view)
+        projection = common.ReservedProjection(view, deadline_ms)
+        delay = {
+            job_id: common._estimated_cost(jobs[job_id], view, deadline_ms, fallback=False)[0]
+            for job_id in pool
+        }
+        shared = {tenant: numerator for tenant, (numerator, _) in parts.items()}
+        selected: list[int] = []
+        for allowed in (lambda tenant: tenant not in protected, lambda tenant: True):
+            while projection.projected(selected) > target_w:
+                taken = set(selected)
+                options = [
+                    job_id
+                    for job_id in pool
+                    if job_id not in taken and allowed(jobs[job_id].tenant)
+                ]
+                current = {tenant: Fraction(shared[tenant], parts[tenant][1]) for tenant in parts}
+                best: tuple[tuple[Fraction, Fraction, int, bytes, int], int] | None = None
+                for job_id, relief in _positive(projection, selected, options):
+                    job = jobs[job_id]
+                    mine = Fraction(
+                        shared[job.tenant] + job.gpus * delay[job_id] * quotas[job.tenant],
+                        parts[job.tenant][1],
+                    )
+                    others = max(
+                        (ratio for tenant, ratio in current.items() if tenant != job.tenant),
+                        default=Fraction(0),
+                    )
+                    key = (max(mine, others), mine, -relief, job.tenant.encode("utf-8"), job_id)
+                    if best is None or key < best[0]:
+                        best = (key, job_id)
+                if best is None:
+                    break
+                chosen = jobs[best[1]]
+                selected.append(chosen.job_id)
+                shared[chosen.tenant] += chosen.gpus * delay[chosen.job_id] * quotas[chosen.tenant]
+        return common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
+
+    def _resume_order(self, view: ClusterView, state: ChargeCursorState) -> tuple[int, ...]:
+        """Highest current finish-time ratio first, then (state_enter_ms, tenant bytes,
+        job_id)."""
+        _, ratios = self._ratios(view, _quotas(state.tenants), {})
+        planned = {plan.job_id for plan in view.pause_plans}
+        eligible = [
+            job for job in view.jobs if job.state is JobState.PAUSED and job.job_id not in planned
+        ]
+        eligible.sort(
+            key=lambda job: (
+                -ratios[job.tenant],
+                job.state_enter_ms,
+                job.tenant.encode("utf-8"),
+                job.job_id,
+            )
+        )
+        return tuple(job.job_id for job in eligible)
+
+    def on_signal(
+        self, view: ClusterView, event: CurtailmentEvent, state: ChargeCursorState
+    ) -> tuple[list[Action], ChargeCursorState]:
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        selected = self._select(view, state, event.target_w, event.start_ms)
+        return [Pause(job_id) for job_id in selected], state
+
+    def on_headroom(
+        self, view: ClusterView, state: ChargeCursorState
+    ) -> tuple[list[Action], ChargeCursorState]:
+        return common.headroom_actions(
+            view,
+            select=lambda current, target_w, deadline_ms: self._select(
+                current, state, target_w, deadline_ms
+            ),
+            resume=lambda current: self._resume_order(current, state),
         ), state
 
     def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:

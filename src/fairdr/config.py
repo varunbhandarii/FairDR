@@ -32,6 +32,7 @@ type PolicyName = Literal[
     "round-robin-burden",
     "equal-cap",
     "random-victim",
+    "themis-style",
 ]
 type SchedulerEstimate = Literal["user-history", "recorded", "limit"]
 
