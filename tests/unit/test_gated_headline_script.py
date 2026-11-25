@@ -1,5 +1,6 @@
 """The gated headline command on exported Toy 1 runs, read back from disk."""
 
+import csv
 import importlib.util
 from pathlib import Path
 from types import ModuleType
@@ -46,7 +47,14 @@ def test_the_command_writes_the_gated_tables(
     # Both policies pause J3: x_B = 49/40 = 1.225 for each, and their M1 difference is 0.
     assert "| throughput-greedy | 2 | 0 | 1.2250 | 0.6125 |" in summary
     assert "| fairdr eta=1 | 2 | 0 | 1.2250 | 0.6125 |" in summary
-    assert "| fairdr eta=1 | 2 | 0.0000 | [0.0000, 0.0000] | 0 / 0 / 2 | 1.0000 |" in summary
+    # Tied in both seeds: the ties rule reports the pair as identical and runs no test.
+    assert "| fairdr eta=1 | 2 | 0.0000 | 0 / 0 / 2 | identical |" in summary
+    # Fair-share slowdown of B in Toy 1 (toy instances): J3 27/40, J4 49/10, mean 223/80.
+    with (out / "tenants.csv").open(encoding="utf-8", newline="") as stream:
+        rows = {(row["run_id"][:4], row["tenant"]): row for row in csv.DictReader(stream)}
+    assert {row["fair_share_slowdown"] for (_, tenant), row in rows.items() if tenant == "B"} == {
+        "223/80"
+    }
     with pytest.raises(SystemExit):
         _script().main(
             [str(references), "--data-root", str(tmp_path), "--out", str(tmp_path / "x")]

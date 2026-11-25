@@ -10,6 +10,7 @@ the number of placebo branches come from the run's own manifest.
 import csv
 import hashlib
 import json
+import math
 import re
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
@@ -23,7 +24,13 @@ from fairdr.core.engine import EngineInputs
 from fairdr.experiments.inputs import build_engine_inputs
 from fairdr.metrics.core import Validity, validity
 from fairdr.metrics.forked import ForkedMetrics, ForkedMetricsCalculator
-from fairdr.metrics.stats import paired_bootstrap, sign_test
+from fairdr.metrics.inference import (
+    FLIPS,
+    RESAMPLES_95,
+    RESAMPLES_ADJUSTED,
+    PairedComparison,
+    compare_family,
+)
 from fairdr.metrics.stored import StoredRun, load_run, load_runs
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import JobObservation
@@ -243,6 +250,7 @@ TENANT_COLUMNS = (
     "direct_share",
     "bsd_mean",
     "bsd_p95",
+    "fair_share_slowdown",
 )
 
 
@@ -259,6 +267,7 @@ def tenant_rows(headline: RunHeadline) -> list[dict[str, str]]:
             "direct_share": _text(run.direct_share[tenant]),
             "bsd_mean": _text(run.tenant_bsd_mean[tenant]),
             "bsd_p95": _text(run.tenant_bsd_p95[tenant]),
+            "fair_share_slowdown": _text(run.tenant_fair_share_slowdown[tenant]),
         }
         for tenant in run.tenant_slowdown
     ]
@@ -310,9 +319,21 @@ def _key(name: str) -> str:
 
 
 def summarize(
-    headlines: Sequence[RunHeadline], *, baseline: str = "throughput-greedy", analysis_seed: int = 0
+    headlines: Sequence[RunHeadline],
+    *,
+    baseline: str = "throughput-greedy",
+    analysis_seed: int = 0,
+    flips: int = FLIPS,
+    resamples: int = RESAMPLES_95,
+    adjusted_resamples: int = RESAMPLES_ADJUSTED,
 ) -> dict[str, Any]:
-    """Per-label seed means and each label's paired M1 difference against ``baseline``."""
+    """Per-label seed means and each label's paired M1 comparison against ``baseline``.
+
+    The comparisons form one family: each gets the sign-flip permutation test with Holm's
+    adjustment over the family, t, BCa and bootstrap-t intervals (also at the adjusted
+    level), and the Wilcoxon signed-rank test; a label tied with the baseline in every
+    seed is reported as identical and not tested.
+    """
     by_label: dict[str, list[RunHeadline]] = defaultdict(list)
     for headline in headlines:
         by_label[headline.label].append(headline)
@@ -339,7 +360,8 @@ def summarize(
                 for tenant in tenants
             },
         }
-    comparisons: dict[str, Any] = {}
+    family: dict[str, list[Fraction]] = {}
+    names: dict[str, str] = {}
     reference = {item.run.root_seed: item for item in by_label.get(baseline, [])}
     for name, items in sorted(by_label.items()):
         if name == baseline:
@@ -353,14 +375,16 @@ def summarize(
         if len(diffs) < 2:
             continue
         comparison_id = f"headline.M1.{_key(baseline)}-{_key(name)}"
-        comparisons[name] = {
-            "seeds": len(diffs),
-            "mean_difference": sum(diffs, Fraction(0)) / len(diffs),
-            "bootstrap": paired_bootstrap(
-                diffs, comparison_id=comparison_id, analysis_seed=analysis_seed
-            ),
-            "sign_test": sign_test(diffs),
-        }
+        family[comparison_id] = diffs
+        names[comparison_id] = name
+    results = compare_family(
+        family,
+        analysis_seed=analysis_seed,
+        flips=flips,
+        resamples=resamples,
+        adjusted_resamples=adjusted_resamples,
+    )
+    comparisons = {names[key]: result for key, result in results.items()}
     return {"baseline": baseline, "labels": labels, "paired_M1": comparisons}
 
 
@@ -392,20 +416,38 @@ def markdown(summary: dict[str, Any]) -> str:
     if summary["paired_M1"]:
         lines += [
             "",
-            f"Paired M1, {summary['baseline']} minus each policy (descriptive):",
+            f"Paired M1, {summary['baseline']} minus each policy, one family with Holm's "
+            "adjustment:",
             "",
-            "| Policy | Seeds | Mean difference | 95% percentile bootstrap "
-            "| + / - / ties | Sign p |",
-            "|---|---|---|---|---|---|",
+            "| Policy | Seeds | Mean difference | + / - / 0 | Permutation p | Holm p "
+            "| t 95% | BCa 95% | Bootstrap-t 95% | BCa adjusted | Wilcoxon p | Hodges-Lehmann |",
+            "|---|---|---|---|---|---|---|---|---|---|---|---|",
         ]
         for name, row in summary["paired_M1"].items():
-            boot, test = row["bootstrap"], row["sign_test"]
-            lines.append(
-                f"| {name} | {row['seeds']} | {_decimal(row['mean_difference'])} "
-                f"| [{boot.lower:.4f}, {boot.upper:.4f}] "
-                f"| {test.positive} / {test.negative} / {test.ties} | {_decimal(test.p_value)} |"
-            )
+            lines.append(_comparison_row(name, row))
     return "\n".join(lines) + "\n"
+
+
+def _bounds(lower: float | None, upper: float | None) -> str:
+    if lower is None or upper is None:
+        return "undefined"
+    return f"[{lower:.4f}, {upper:.4f}]"
+
+
+def _comparison_row(name: str, row: PairedComparison) -> str:
+    counts = f"{row.positive} / {row.negative} / {row.zeros}"
+    head = f"| {name} | {row.n} | {_decimal(row.estimate)} | {counts} "
+    if row.identical or row.permutation is None or row.wilcoxon is None:
+        return head + "| identical | | | | | | | |"
+    t, bca, boot_t = row.intervals
+    adjusted = _bounds(row.adjusted[1].lower, row.adjusted[1].upper) if row.adjusted else "n/a"
+    return (
+        head
+        + f"| {float(row.permutation.p_value):.5f} | {_decimal(row.holm_p, 5)} "
+        + f"| {_bounds(t.lower, t.upper)} | {_bounds(bca.lower, bca.upper)} "
+        + f"| {_bounds(boot_t.lower, boot_t.upper)} | {adjusted} "
+        + f"| {row.wilcoxon.p_value:.5f} | {_decimal(row.wilcoxon.hodges_lehmann)} |"
+    )
 
 
 def _json(value: Any) -> Any:
@@ -417,6 +459,8 @@ def _json(value: Any) -> Any:
         return [_json(item) for item in value]
     if hasattr(value, "__dataclass_fields__"):
         return {name: _json(getattr(value, name)) for name in value.__dataclass_fields__}
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
     return value
 
 
