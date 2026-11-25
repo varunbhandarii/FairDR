@@ -22,6 +22,7 @@ from fairdr.model.records import DirectCharge, JobObservation, SimRecords
 from fairdr.policies import baselines
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
 from fairdr.policies.fairdr import FairDR
+from fairdr.workload.attributes import event_tenant_orders
 from tests.fixtures.toys import MINUTE_MS, toy1, toy2
 
 SCORING = FairDRConfig(eta=Decimal(1))
@@ -35,6 +36,9 @@ POLICIES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "fixed-priority": lambda: baselines.FixedPriority(TIERS),
     "round-robin-burden": baselines.RoundRobinBurden,
     "equal-cap": lambda: baselines.EqualCapByEntitlement(SCORING),
+    "random-victim": lambda: baselines.RandomVictim(
+        event_tenant_orders(0, ("A", "B"), range(1, 4))
+    ),
 }
 
 

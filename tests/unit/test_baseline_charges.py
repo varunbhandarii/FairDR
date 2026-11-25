@@ -13,6 +13,7 @@ from fairdr.model.records import DirectCharge
 from fairdr.policies import baselines
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.fairdr import FairDR
+from fairdr.workload.attributes import event_tenant_orders
 from tests.unit.test_fairdr_ledger import charge
 
 SCORING = FairDRConfig(eta=Decimal(0))
@@ -26,6 +27,7 @@ BASELINES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "fixed-priority": lambda: baselines.FixedPriority(TIERS),
     "round-robin-burden": baselines.RoundRobinBurden,
     "equal-cap": lambda: baselines.EqualCapByEntitlement(SCORING),
+    "random-victim": lambda: baselines.RandomVictim(event_tenant_orders(0, ("A", "B", "b"), ())),
 }
 
 

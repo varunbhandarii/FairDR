@@ -1061,3 +1061,85 @@ class RoundRobinBurden:
                 charge, state.last_charge_record_id, _quotas(state.tenants)
             ),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RandomVictim:
+    """HyPP's RandR floor (Sun, Ren, Wu, IEEE TCC 2020, section 4.1): repeatedly pick a
+    random tenant and cut it as much as possible until the emergency clears.
+
+    The random tenant order is the event's seeded order (``event_orders``, stream
+    ``baseline.event_tenant_order``, materialized before time zero). Each tenant in turn
+    gives up its candidates with positive relief, largest marginal relief first, then
+    lowest job_id, until the projection is compliant; FairDR's prune follows. Extra victims
+    during the event continue in the same order. No memory, no performance model; the
+    default resume order."""
+
+    event_orders: tuple[EventOrder, ...]
+
+    def __post_init__(self) -> None:
+        _validate_event_orders(self.event_orders)
+
+    @property
+    def name(self) -> str:
+        return "random-victim"
+
+    def init_state(self, tenants: Sequence[TenantSpec]) -> ChargeCursorState:
+        table = _tenant_table(tenants)
+        _check_event_orders(self.event_orders, table)
+        return ChargeCursorState(table, None)
+
+    def _select(self, view: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+        event = view.active_event
+        if event is None:
+            raise ValueError("Selection requires an announced or active event")
+        projection = common.ReservedProjection(view, deadline_ms)
+        if projection.projected(()) <= target_w:
+            return ()
+        order = next(
+            (entry for entry in self.event_orders if entry.event_id == event.event_id), None
+        )
+        if order is None:
+            raise ValueError(f"No seeded tenant order for event {event.event_id}")
+        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        pool = _candidates(view)
+        selected: list[int] = []
+        for tenant in order.tenants:
+            own = [job_id for job_id in pool if tenant_of[job_id] == tenant]
+            while projection.projected(selected) > target_w:
+                taken = set(selected)
+                ranked = [
+                    (-relief, job_id)
+                    for job_id, relief in _positive(
+                        projection, selected, [job_id for job_id in own if job_id not in taken]
+                    )
+                ]
+                if not ranked:
+                    break
+                selected.append(min(ranked)[1])
+        return common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
+
+    def on_signal(
+        self, view: ClusterView, event: CurtailmentEvent, state: ChargeCursorState
+    ) -> tuple[list[Action], ChargeCursorState]:
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        return [
+            Pause(job_id) for job_id in self._select(view, event.target_w, event.start_ms)
+        ], state
+
+    def on_headroom(
+        self, view: ClusterView, state: ChargeCursorState
+    ) -> tuple[list[Action], ChargeCursorState]:
+        return common.headroom_actions(
+            view, select=self._select, resume=_default_resume_order
+        ), state
+
+    def on_charge(self, charge: DirectCharge, state: ChargeCursorState) -> ChargeCursorState:
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )

@@ -103,5 +103,9 @@ def build_policy(
                 scoring,
                 event_tenant_orders(root_seed, names, (event.event_id for event in events)),
             )
+        case "random-victim":
+            return baselines.RandomVictim(
+                event_tenant_orders(root_seed, names, (event.event_id for event in events))
+            )
         case "fixed-priority":
             return baselines.FixedPriority(tenant_tiers(root_seed, names))
