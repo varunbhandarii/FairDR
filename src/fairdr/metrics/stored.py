@@ -233,6 +233,7 @@ class StoredAttribution:
     waiting: tuple[WaitingRecord, ...] = ()
     shake_k: int = 0
     shakes: tuple[ShakeRecord, ...] = ()
+    shake_kind: str = "hold"
 
 
 def _read[T](
@@ -326,6 +327,7 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
         else (),
         shake_k=shake_k,
         shakes=_read(path / "shakes.csv", ShakeRecord, _SHAKE) if shaken else (),
+        shake_kind=str(settings.get("shake_kind", "hold")),
     )
 
 

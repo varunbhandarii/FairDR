@@ -98,3 +98,48 @@ def test_the_calculator_gates_with_the_shaken_test_by_default() -> None:
         replace(calculator, gate="both").evaluate(
             TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS
         )
+
+
+def test_input_shaking_moves_only_window_arrivals_and_gates_toy1() -> None:
+    from dataclasses import replace as swap
+
+    from fairdr.experiments.attribution import jittered_inputs, run_attribution
+    from tests.fixtures.toys import toy1
+    from tests.unit.test_forked_attribution import POLICIES, TOY_WINDOW_MS
+
+    inputs = toy1()
+    window = WINDOWS[0]
+    # Every Toy 1 job arrives at 0, before the cut: nothing moves.
+    assert jittered_inputs(inputs, window, 0, 3) == inputs
+    late = swap(
+        inputs, jobs=tuple(swap(job, submit_ms=job.submit_ms + 41 * M) for job in inputs.jobs)
+    )
+    moved = [
+        sum(
+            1
+            for a, b in zip(late.jobs, jittered_inputs(late, window, 0, k).jobs, strict=True)
+            if a != b
+        )
+        for k in range(40)
+    ]
+    assert any(moved) and max(moved) <= len(late.jobs)
+    for k in range(40):
+        for job in jittered_inputs(late, window, 0, k).jobs:
+            assert window.cut_ms <= job.submit_ms < window.end_ms
+    # Toy 1 with input shakes: each shake reproduces I(B) = 1,440,000 GPU-ms, 19 of 19.
+    result = run_attribution(
+        inputs,
+        POLICIES["throughput-greedy"](),
+        window_ms=TOY_WINDOW_MS,
+        shakes=19,
+        shake_kind="jitter",
+        root_seed=0,
+    )
+    assert {(s.tenant, s.held_job_id, s.indirect_gpu_ms) for s in result.shakes} == {
+        ("A", -1, 0),
+        ("B", -1, 1_440_000),
+    }
+    plan = tuple(item.window for item in result.windows)
+    a, b = shaken_tests(TOY1.jobs, TOY1.tenants, plan, result.attributions, result.shakes)
+    assert (b.shake_count, b.same_sign, b.p_value, b.gated_in) == (19, 19, Fraction(2, 2**19), True)
+    assert (a.p_value, a.gated_in) == (None, False)

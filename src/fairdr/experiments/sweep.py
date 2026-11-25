@@ -67,6 +67,7 @@ class Attribution:
     window_ms: int
     placebos: int
     shakes: int = 0
+    shake_kind: str = "hold"
 
 
 @dataclass(frozen=True, slots=True)
@@ -224,6 +225,7 @@ def _execute(run: PlannedRun, output_root: Path, attribution: Attribution | None
         window_ms=attribution.window_ms,
         placebos=attribution.placebos,
         shakes=attribution.shakes,
+        shake_kind=attribution.shake_kind,
         root_seed=prepared.config.root_seed,
     )
     result = RunResult(
@@ -260,6 +262,7 @@ def _check_done(
             "window_ms": attribution.window_ms,
             "placebo_k": attribution.placebos,
             "shake_k": attribution.shakes,
+            "shake_kind": attribution.shake_kind,
         }
     )
     if stored != wanted:

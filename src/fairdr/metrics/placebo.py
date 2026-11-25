@@ -48,6 +48,8 @@ SHAKE_MS = 60_000
 """Length of every shake's execution hold."""
 SIGN_LEVEL = Fraction(1, 20)
 """Two-sided level of the shaken-pair sign test."""
+INPUT_SHAKE = -1
+"""``held_job_id`` of an input shake (arrival jitter), which holds no job."""
 GATES = ("shaken", "floor")
 """The shaken-pair gate (default) and the 1 s placebo floor gate."""
 
@@ -321,19 +323,27 @@ def shaken_tests(
         key = (shake.event_id, shake.tenant)
         if key not in values:
             raise ValueError(f"Shake names unknown event or tenant {key}")
-        held = specs.get(shake.held_job_id)
-        if held is None or held.tenant != shake.tenant:
-            raise ValueError(f"Shake holds job {shake.held_job_id} of another tenant")
         if type(shake.indirect_gpu_ms) is not int or type(shake.hold_start_ms) is not int:
             raise ValueError(f"Shake statistic and start must be integers {key}")
         window = by_event[shake.event_id]
-        if not window.cut_ms <= shake.hold_start_ms <= window.end_ms - SHAKE_MS:
-            raise ValueError(f"Shake at {shake.hold_start_ms} is outside its window {key}")
+        if shake.held_job_id == INPUT_SHAKE:
+            if shake.hold_start_ms != window.cut_ms:
+                raise ValueError(f"An input shake must start at its window's cut {key}")
+        else:
+            held = specs.get(shake.held_job_id)
+            if held is None or held.tenant != shake.tenant:
+                raise ValueError(f"Shake holds job {shake.held_job_id} of another tenant")
+            if not window.cut_ms <= shake.hold_start_ms <= window.end_ms - SHAKE_MS:
+                raise ValueError(f"Shake at {shake.hold_start_ms} is outside its window {key}")
         branch = (shake.event_id, shake.tenant, shake.branch)
         if branch in branches:
             raise ValueError(f"Repeated shake branch {branch}")
         branches.add(branch)
-        pair = (shake.held_job_id, shake.hold_start_ms)
+        pair = (
+            (shake.held_job_id, shake.branch)
+            if shake.held_job_id == INPUT_SHAKE
+            else (shake.held_job_id, shake.hold_start_ms)
+        )
         if pair in values[key]:
             raise ValueError(f"Repeated shake pair (job, start) {pair} for {key}")
         values[key][pair] = shake.indirect_gpu_ms

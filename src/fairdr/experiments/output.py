@@ -166,6 +166,7 @@ def write_result(
                 "window_ms": attribution.window_ms,
                 "placebo_k": attribution.placebo_k,
                 "shake_k": attribution.shake_k,
+                "shake_kind": attribution.shake_kind,
             }
         ),
     }

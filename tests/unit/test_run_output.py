@@ -121,6 +121,7 @@ def test_attribution_exports_its_rows_windows_and_settings(tmp_path: Path) -> No
         "window_ms": 720 * 60_000,
         "placebo_k": 0,
         "shake_k": 0,
+        "shake_kind": "hold",
     }
     with (folder / "attributions.csv").open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)

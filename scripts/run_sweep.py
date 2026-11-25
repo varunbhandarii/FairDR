@@ -23,6 +23,12 @@ def main() -> None:
     )
     parser.add_argument("--placebos", type=int, default=PLACEBO_K)
     parser.add_argument("--shakes", type=int, default=SHAKE_K, help="Shaken pairs per event")
+    parser.add_argument(
+        "--shake-kind",
+        choices=("hold", "jitter"),
+        default="hold",
+        help="60 s holds from the event's end (default) or arrival jitter (sensitivity)",
+    )
     parser.add_argument("--window-ms", type=int, default=WINDOW_MS)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--output-root", type=Path, default=Path("data/results"))
@@ -37,7 +43,7 @@ def main() -> None:
             calendar=load_calendar(args.events) if args.events else None,
             reference=args.reference,
             attribution=(
-                Attribution(args.window_ms, args.placebos, args.shakes)
+                Attribution(args.window_ms, args.placebos, args.shakes, args.shake_kind)
                 if args.attribution
                 else None
             ),

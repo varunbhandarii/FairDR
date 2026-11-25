@@ -24,10 +24,16 @@ offsets of 0, 5, ..., 90 minutes whose ``SHAKE_MS`` hold ends by ``T_e``. Each t
 up to ``K`` pairs on stream ``shake.pick`` as for placebos; shake ``k`` forks both branches
 at ``d_e``, holds every tenant's ``k``-th pair, runs both to ``T_e``, and gives each tenant
 its indirect harm ``I_k = A_k - Ddir_k`` between the two shaken forks.
+
+Input shaking (``shake_kind="jitter"``, a sensitivity): shake ``k`` instead moves about
+10 percent of the window's arrivals by up to one minute either way (stream
+``shake.jitter``; arrivals stay inside ``[c_e, T_e)``), reruns the jittered inputs to the
+notice, and forks the curtailed and counterfactual branches from there. Arrivals before
+the notice are unchanged, so the prefix is the same as the evaluated run's.
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from fairdr.config import RunConfig
@@ -67,6 +73,10 @@ from fairdr.rng import DrawKey, uniform_int
 
 PLACEBO_STREAM = "placebo.pick"
 SHAKE_STREAM = "shake.pick"
+JITTER_STREAM = "shake.jitter"
+JITTER_MS = 60_000
+"""Arrival jitter of input shaking: up to one minute either way."""
+SHAKE_KINDS = ("hold", "jitter")
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,7 +105,8 @@ class AttributionResult:
     ``attributions`` is sorted by (event notice order, job ID). ``records``,
     ``observations`` and ``final_digest`` are the curtailed run's, read at ``H``.
     ``window_ms`` is ``W`` and ``placebo_k`` the most placebo branches per event;
-    ``shake_k`` the most shaken pairs, and ``placebo_hold_ms`` the placebo hold length.
+    ``shake_k`` the most shaken pairs, ``shake_kind`` their kind (60 s holds or arrival
+    jitter), and ``placebo_hold_ms`` the placebo hold length.
     ``waiting`` holds each event's per-tenant waiting-GPU step functions over its window
     in both branches (``fairdr.metrics.window``).
     """
@@ -112,6 +123,7 @@ class AttributionResult:
     shake_k: int = 0
     shakes: tuple[ShakeRecord, ...] = ()
     placebo_hold_ms: int = HOLD_MS
+    shake_kind: str = "hold"
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +317,57 @@ def _shakes(
     return counts, tuple(records), tuple(digests)
 
 
+def jittered_inputs(
+    inputs: EngineInputs, window: Window, root_seed: int, branch: int
+) -> EngineInputs:
+    """Shake ``branch``'s inputs: move about 10 percent of the window's arrivals.
+
+    For each job arriving in ``[c_e, T_e)``, draws on ``shake.jitter`` with entity
+    ``e<event_id>:k<branch>:j<job_id>`` select it when a uniform integer on ``[0, 9]`` is 0
+    (index 0) and give its shift, uniform on ``[-JITTER_MS, JITTER_MS]`` (index 1); the new
+    arrival is clipped to ``[c_e, T_e - 1]``.
+    """
+    jobs: list[JobSpec] = []
+    for job in inputs.jobs:
+        if window.cut_ms <= job.submit_ms < window.end_ms:
+            entity = f"e{window.event_id}:k{branch}:j{job.job_id}"
+            if uniform_int(DrawKey(root_seed, JITTER_STREAM, entity, 0), 0, 9) == 0:
+                shift = uniform_int(
+                    DrawKey(root_seed, JITTER_STREAM, entity, 1), -JITTER_MS, JITTER_MS
+                )
+                submit = min(max(job.submit_ms + shift, window.cut_ms), window.end_ms - 1)
+                job = replace(job, submit_ms=submit)
+        jobs.append(job)
+    return replace(inputs, jobs=tuple(sorted(jobs, key=lambda job: (job.submit_ms, job.job_id))))
+
+
+def _jitter_shakes(
+    inputs: EngineInputs,
+    policy: CurtailmentPolicy[Any],
+    window: Window,
+    k: int,
+    root_seed: int,
+) -> tuple[tuple[ShakeRecord, ...], tuple[tuple[bytes, bytes], ...]]:
+    """Input shakes: each tenant's I between jittered curtailed and counterfactual forks."""
+    records: list[ShakeRecord] = []
+    digests: list[tuple[bytes, bytes]] = []
+    for index in range(k):
+        jittered = jittered_inputs(inputs, window, root_seed, index)
+        sim = engine.run_until(engine.create_sim(jittered, policy), window.cut_ms)
+        snap = engine.snapshot(sim)
+        curtailed = engine.run_until(engine.fork(snap), window.end_ms)
+        counterfactual = engine.run_until(
+            engine.fork(snap, drop_event=window.event_id), window.end_ms
+        )
+        indirect = indirect_by_tenant(jittered, window, curtailed, counterfactual)
+        for name in _tenant_names(inputs):
+            records.append(
+                ShakeRecord(window.event_id, name, index, -1, window.cut_ms, indirect[name])
+            )
+        digests.append((engine.digest(curtailed), engine.digest(counterfactual)))
+    return tuple(records), tuple(digests)
+
+
 def run_attribution(
     inputs: EngineInputs,
     policy: CurtailmentPolicy[Any],
@@ -314,6 +377,7 @@ def run_attribution(
     shakes: int = 0,
     root_seed: int | None = None,
     placebo_hold_ms: int = HOLD_MS,
+    shake_kind: str = "hold",
 ) -> AttributionResult:
     """Run the curtailed branch to ``H`` and, per event, a counterfactual, its placebos and
     its shaken pairs.
@@ -321,8 +385,11 @@ def run_attribution(
     ``placebos`` and ``shakes`` are the most placebo branches and shaken pairs per event,
     each at most 19; 0 runs none. ``root_seed`` keys the picks, must be the run's own root
     seed, and is required whenever either runs. ``placebo_hold_ms`` is the placebo hold
-    length, 1 s unless a diagnostic varies it.
+    length, 1 s unless a diagnostic varies it. ``shake_kind`` is ``hold`` (60 s holds from
+    the event's end, the gate's default) or ``jitter`` (arrival jitter, a sensitivity).
     """
+    if shake_kind not in SHAKE_KINDS:
+        raise ValueError(f"Unknown shake kind {shake_kind!r}; use one of {SHAKE_KINDS}")
     if type(placebos) is not int or not 0 <= placebos <= PLACEBO_K:
         raise ValueError(f"The placebo count must be an integer from 0 to {PLACEBO_K}")
     if type(shakes) is not int or not 0 <= shakes <= SHAKE_K:
@@ -341,7 +408,7 @@ def run_attribution(
         anchor = min(event_ends[window.event_id], window.end_ms)
         end_snapshot: engine.Snapshot | None = None
         running: list[tuple[int, frozenset[int]]] = []
-        if shakes:
+        if shakes and shake_kind == "hold":
             engine.run_until(sim, anchor)
             end_snapshot = engine.snapshot(sim)
             for offset in _shake_offsets(anchor, window.end_ms):
@@ -377,14 +444,15 @@ def run_attribution(
             if placebos
             else set()
         )
-        shake_times = {cut.anchor_ms + offset for offset, _ in cut.running} if shakes else set()
+        holds = shakes and shake_kind == "hold"
+        shake_times = {cut.anchor_ms + offset for offset, _ in cut.running} if holds else set()
         pairs: dict[str, list[tuple[int, int]]] = {name: [] for name in _tenant_names(inputs)}
         counterfactual_running: dict[int, frozenset[int]] = {}
         counterfactual_end: engine.Snapshot | None = None
-        stops = placebo_times | shake_times | ({cut.anchor_ms} if shakes else set())
+        stops = placebo_times | shake_times | ({cut.anchor_ms} if holds else set())
         for time_ms in sorted(stops):
             engine.run_until(branch, time_ms)
-            if shakes and time_ms == cut.anchor_ms:
+            if holds and time_ms == cut.anchor_ms:
                 counterfactual_end = engine.snapshot(branch)
             if time_ms in placebo_times or time_ms in shake_times:
                 active = running_jobs(inputs, branch)
@@ -407,7 +475,14 @@ def run_attribution(
             counts[window.event_id] = tuple((name, len(pairs[name])) for name in pairs)
             placebo_digests[window.event_id] = branch_digests
             placebo_records.extend(records)
-        if shakes and root_seed is not None and counterfactual_end is not None:
+        if shakes and shake_kind == "jitter" and root_seed is not None:
+            records_jittered, jitter_digests = _jitter_shakes(
+                inputs, policy, window, shakes, root_seed
+            )
+            shaken_counts[window.event_id] = tuple((name, shakes) for name in _tenant_names(inputs))
+            shake_digests[window.event_id] = jitter_digests
+            shake_records.extend(records_jittered)
+        if holds and root_seed is not None and counterfactual_end is not None:
             found, records_shaken, pair_digests = _shakes(
                 inputs, cut, counterfactual_end, counterfactual_running, shakes, root_seed
             )
@@ -472,6 +547,7 @@ def run_attribution(
         shakes,
         tuple(shake_records),
         placebo_hold_ms,
+        shake_kind,
     )
 
 
