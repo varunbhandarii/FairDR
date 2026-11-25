@@ -88,6 +88,22 @@ uv run python scripts/fetch_flexibility.py
 uv run --group analysis python scripts/calibrate_flexibility.py --out data/results/flexibility-calibration
 ```
 
+## Validation
+
+`tests/validation` holds the exact validation tests: attribution identities, integer
+scaling and relabeling invariances, Little's law, quota and idle-floor checks, rollback
+monotonicity and hold linearity. They run with the rest of the suite. The statistical
+validation (independent dispatcher on the sample and the full window, common random
+numbers, input shaking, arrival feedback, sensitivity rankings and hold anomalies) reads
+the sample matrix and its calendars from `data/interim` and writes JSON:
+
+```console
+uv run python -m scripts.validation_report --seeds 5 --workers 4 --out data/results/validation
+```
+
+`--dispatch easy` selects EASY backfill for the engine and the independent dispatcher
+once the engine supports it.
+
 ## Configuration
 
 `configs/base.yaml` is a starter configuration with illustrative two-tenant topology.
@@ -127,6 +143,7 @@ edits are not represented by a git commit: commit changes before producing resul
 | `src/fairdr/workload` | Workload adapter contract |
 | `src/fairdr/experiments`, `metrics`, `rng.py` | Identity and typed extension points |
 | `tests/unit`, `property`, `stateful`, `golden` | Tests and future independently verified oracles |
+| `tests/validation` | Exact validation identities and an independent zero-event dispatcher |
 | `configs/scenarios`, `sweeps` | Complete scenario configurations and sweep definitions |
 | `data/raw`, `interim`, `results` | Ignored local data; see `data/README.md` |
 | `scripts`, `notebooks` | Command entry points and output-free analysis |

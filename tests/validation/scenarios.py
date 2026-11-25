@@ -1,0 +1,230 @@
+"""Random curtailment scenarios, the policy roster and record-derived step functions.
+
+Shared by the exact validation tests. Instances are small multi-tenant clusters of
+eight-GPU nodes on the parameter-sheet power model, with one or two events whose targets
+lie between the idle floor and full draw, so caps sometimes bind, sometimes not, and are
+sometimes infeasible. Every quantity is an integer.
+"""
+
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, replace
+from decimal import Decimal
+from typing import Any
+
+from hypothesis import strategies as st
+
+from fairdr.config import FairDRConfig
+from fairdr.core import engine
+from fairdr.core.engine import EngineInputs
+from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
+from fairdr.model.records import (
+    DirectCharge,
+    JobState,
+    NodeSpec,
+    PowerModelSpec,
+    SimRecords,
+    TransitionKind,
+)
+from fairdr.policies import baselines
+from fairdr.policies.api import CurtailmentPolicy
+from fairdr.policies.fairdr import FairDR
+from fairdr.workload.attributes import tenant_tiers
+
+MINUTE = 60_000
+HOUR = 60 * MINUTE
+GPUS_PER_NODE = 8
+
+POWER = PowerModelSpec(
+    gpu_tdp_w=300,
+    bare_idle_w=30,
+    allocated_idle_w=60,
+    host_w=560,
+    waking_node_w=800,
+    wake_ms=5 * MINUTE,
+    drain_empty_nodes=False,
+)
+"""Parameter-sheet draws; draining is switched on per test where it is allowed."""
+
+SCORING = FairDRConfig(eta=Decimal(1))
+SCORING_ETA_0 = FairDRConfig(eta=Decimal(0))
+
+PolicyFactory = Callable[[Sequence[TenantSpec], FairDRConfig], CurtailmentPolicy[Any]]
+
+POLICIES: dict[str, PolicyFactory] = {
+    "fairdr": lambda tenants, scoring: FairDR(scoring),
+    "throughput-greedy": lambda tenants, scoring: baselines.ThroughputGreedy(scoring),
+    "per-event-proportional": lambda tenants, scoring: baselines.PerEventProportional(scoring),
+    "hypp-cumulative-watts": lambda tenants, scoring: baselines.HyPPCumulativeWatts(scoring),
+    "astraea-style": lambda tenants, scoring: baselines.AstraeaStyle(),
+    "fixed-priority": lambda tenants, scoring: baselines.FixedPriority(
+        tenant_tiers(0, (tenant.tenant for tenant in tenants))
+    ),
+    "round-robin-burden": lambda tenants, scoring: baselines.RoundRobinBurden(),
+}
+"""Every principled policy on the sweep grid, built from the scenario's tenants."""
+
+
+def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING) -> Any:
+    return POLICIES[name](inputs.tenants, scoring)
+
+
+def idle_floor_w(inputs: EngineInputs) -> int:
+    """Draw of the cluster with every node on and every GPU idle."""
+    power = inputs.power
+    return sum(power.host_w + node.gpu_count * power.bare_idle_w for node in inputs.nodes)
+
+
+def full_draw_w(inputs: EngineInputs) -> int:
+    power = inputs.power
+    return sum(power.host_w + node.gpu_count * power.gpu_tdp_w for node in inputs.nodes)
+
+
+@dataclass(frozen=True, slots=True)
+class Shape:
+    """Instance options. ``tenant_gpu_cap`` bounds each tenant's total job GPUs (a value
+    of at most one node's GPUs makes the cluster uncongested); ``periodic`` enables
+    periodic checkpoints; ``events`` is the inclusive range of event counts."""
+
+    tenants: tuple[tuple[str, int], ...] = (("A", 2), ("B", 1), ("C", 1))
+    max_jobs: int = 10
+    max_gpus: int = 8
+    tenant_gpu_cap: int | None = None
+    periodic: bool = False
+    drain: bool = False
+    events: tuple[int, int] = (1, 2)
+    permille_step: int = 1
+
+
+@st.composite
+def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
+    """A random workload and calendar on ``shape``'s cluster."""
+    shape = Shape() if shape is None else shape
+    tenants: list[TenantSpec] = []
+    nodes: list[NodeSpec] = []
+    next_node = 0
+    for name, count in shape.tenants:
+        ids = tuple(range(next_node, next_node + count))
+        next_node += count
+        tenants.append(TenantSpec(name, GPUS_PER_NODE * count, ids))
+        nodes.extend(NodeSpec(node_id, name, GPUS_PER_NODE) for node_id in ids)
+    used = dict.fromkeys((name for name, _ in shape.tenants), 0)
+    jobs: list[JobSpec] = []
+    for job_id in range(1, draw(st.integers(1, shape.max_jobs)) + 1):
+        tenant = draw(st.sampled_from(tenants))
+        limit = min(shape.max_gpus, tenant.quota_gpus)
+        if shape.tenant_gpu_cap is not None:
+            limit = min(limit, shape.tenant_gpu_cap - used[tenant.tenant])
+            if limit < 1:
+                continue
+        gpus = draw(st.integers(1, limit))
+        used[tenant.tenant] += gpus
+        service = draw(st.integers(1, 240)) * MINUTE + draw(st.integers(0, 59)) * 1_000
+        interval = draw(st.sampled_from((20, 30, 45))) * MINUTE if shape.periodic else None
+        permille = draw(st.integers(70, 100)) * 10 if shape.permille_step == 10 else None
+        jobs.append(
+            JobSpec(
+                job_id=job_id,
+                tenant=tenant.tenant,
+                user=f"u{job_id % 3}",
+                submit_ms=draw(st.integers(0, 180)) * MINUTE,
+                service_ms=service,
+                predicted_service_ms=max(1, service + draw(st.integers(-30, 30)) * MINUTE),
+                gpus=gpus,
+                nodes=-(-gpus // GPUS_PER_NODE),
+                ckpt_interval_ms=interval,
+                ckpt_stall_ms=draw(st.sampled_from((0, 3_600, 2 * MINUTE))),
+                restore_ms=draw(st.sampled_from((0, 40_000, 60_000))),
+                active_power_frac_permille=permille or draw(st.integers(700, 870)),
+                priority_tier=0,
+            )
+        )
+    if not jobs:
+        jobs.append(JobSpec(1, tenants[0].tenant, "u0", 0, HOUR, HOUR, 1, 1, None, 0, 0, 800, 0))
+    inputs = EngineInputs(
+        tuple(sorted(jobs, key=lambda job: (job.submit_ms, job.job_id))),
+        tuple(tenants),
+        tuple(nodes),
+        replace(POWER, drain_empty_nodes=shape.drain),
+        (),
+        0,
+        20 * HOUR,
+    )
+    floor, full = idle_floor_w(inputs), full_draw_w(inputs)
+    events: list[CurtailmentEvent] = []
+    time = draw(st.integers(10, 150))
+    for event_id in range(1, draw(st.integers(*shape.events)) + 1):
+        notice = time * MINUTE
+        start = notice + draw(st.sampled_from((0, 1, 10, 30))) * MINUTE
+        end = start + draw(st.integers(10, 240)) * MINUTE
+        target = draw(st.integers(floor - floor // 10, full))
+        events.append(CurtailmentEvent(event_id, notice, start, end, target))
+        time = end // MINUTE + draw(st.integers(0, 120))
+    return replace(inputs, events=tuple(events))
+
+
+# ---------------------------------------------------------------------------- step functions
+
+
+WAITING = frozenset(
+    (
+        JobState.QUEUED,
+        JobState.DEFERRED,
+        JobState.PAUSED,
+        JobState.CHECKPOINTING,
+        JobState.RESTORING,
+    )
+)
+"""Arrived, unfinished and making no progress: the states in which ``C_j`` grows."""
+
+ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
+
+
+def state_spans(records: SimRecords, end_ms: int) -> dict[int, list[tuple[int, int, JobState]]]:
+    """Per job, the half-open spans ``[start, end)`` in each state, up to ``end_ms``.
+
+    Built from the job-state transitions in record order; a job's state before its first
+    transition is NOT_ARRIVED. Zero-length spans from same-instant changes are dropped.
+    """
+    current: dict[int, tuple[int, JobState]] = {}
+    spans: dict[int, list[tuple[int, int, JobState]]] = {}
+    for record in records.transitions:
+        if record.kind is not TransitionKind.JOB_STATE or record.job_id is None:
+            continue
+        assert record.state_after is not None
+        since, state = current.get(record.job_id, (record.time_ms, JobState.NOT_ARRIVED))
+        if record.time_ms > since:
+            spans.setdefault(record.job_id, []).append((since, record.time_ms, state))
+        current[record.job_id] = (record.time_ms, record.state_after)
+    for job_id, (since, state) in current.items():
+        if end_ms > since:
+            spans.setdefault(job_id, []).append((since, end_ms, state))
+    return spans
+
+
+def time_in(
+    spans: Iterable[tuple[int, int, JobState]],
+    states: frozenset[JobState],
+    start_ms: int,
+    end_ms: int,
+) -> int:
+    """Total time inside ``[start_ms, end_ms)`` spent in any of ``states``."""
+    return sum(
+        max(0, min(high, end_ms) - max(low, start_ms))
+        for low, high, state in spans
+        if state in states
+    )
+
+
+def rollback_ms(charges: Iterable[DirectCharge], start_ms: int, end_ms: int) -> dict[int, int]:
+    """Per job, the service lost to rollbacks whose loss time lies in ``[start_ms, end_ms)``."""
+    lost: dict[int, int] = {}
+    for charge in charges:
+        if charge.kind == "rollback" and start_ms <= charge.interval_start_ms < end_ms:
+            lost[charge.job_id] = lost.get(charge.job_id, 0) + charge.duration_ms
+    return lost
+
+
+def run(inputs: EngineInputs, name: str, t_ms: int | None = None, **kwargs: Any) -> engine.Sim:
+    """A fresh run of the named policy, advanced to ``t_ms`` (the horizon by default)."""
+    sim = engine.create_sim(inputs, policy(name, inputs, **kwargs))
+    return engine.run_until(sim, inputs.horizon_ms if t_ms is None else t_ms)
