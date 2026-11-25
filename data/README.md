@@ -21,6 +21,8 @@ ignored by Git.
   at the window start and its user-history runtime estimate (`fairdr.workload.estimates`).
   The slice CSV and its hash do not depend on the history file; rematerialize a slice
   written before the history file existed to give its jobs scheduler estimates.
+- Replay fidelity: `uv run python scripts/replay_fidelity_report.py <run>` compares a run
+  with the recorded queue in `raw/helios/data.zip`, using the run's slice in `interim/`.
 
 ## Alibaba flexibility statistics
 

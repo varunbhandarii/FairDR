@@ -51,11 +51,14 @@ per seed from `data/results` and writes each event's target as 75 percent of the
 draw just before the event starts. The analysis reads every run under `data/results`, which
 must hold run folders only, and needs `--identity` to state the outcome of
 `tests/property/test_identity_runs.py` at the analysed commit. `uv run python
-scripts/replay_fidelity.py data/results/<reference run>` compares a reference replay's queue
-times with the recorded trace, per tenant. `uv run python scripts/replay_fidelity_report.py
-<run> --slice <slice>` adds the 11 to 22 September window, zero-wait shares, mean JCT error and
-hourly utilization against the same jobs' recorded busy GPUs; with `--against <run>` it
-measures the distance between two runs, such as an input-shaking noise floor.
+scripts/replay_fidelity_report.py data/results/<reference run>` compares a zero-event
+replay with the recorded trace, per tenant and pooled, on the whole window and on submissions
+from 11 to 22 September. It leads with the Wasserstein distance of queue times and the
+zero-wait shares, then gives quantile and mean JCT errors, the exact-start share, the KS
+distance with a sensitivity that counts waits under 60 s as zero, and hourly utilization
+against the same jobs' recorded busy GPUs. It reads the run's own slice unless `--slice`
+names another; with `--against <run>` it compares two runs, such as for an input-shaking
+noise floor.
 
 The supported model requires draining disabled, periodic checkpoint interval `null` and zero
 resume ramp; the driver rejects other options. It binds the supplied calendar into the
