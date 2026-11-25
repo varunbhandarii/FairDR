@@ -147,6 +147,22 @@ def test_workloads_horizons_and_derived_slices(tmp_path: Path) -> None:
     assert all(b"\r\n" not in path.read_bytes() for path in (root / "configs/scenarios").iterdir())
 
 
+def test_full_window_scenarios_carry_the_main_model_and_the_sample_its_registered_one(
+    tmp_path: Path,
+) -> None:
+    configs = {name: load_config(path) for name, path in run(repository(tmp_path)).items()}
+    model = {
+        name: (config.power.drain_empty_nodes, config.checkpoint.interval_ms)
+        for name, config in configs.items()
+    }
+    assert model == {
+        "venus_full_all15": (True, 1_800_000),
+        "venus_full_top5": (True, 1_800_000),
+        "venus_full_no_cancelled": (True, 1_800_000),
+        "venus_top5_2day": (False, None),
+    }
+
+
 def test_inputs_outside_the_repository_and_fractional_quotas_are_rejected(
     tmp_path: Path,
 ) -> None:
