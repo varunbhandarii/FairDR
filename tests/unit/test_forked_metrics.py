@@ -153,10 +153,12 @@ def test_summarize_reports_zero_slowdown_for_a_tenant_without_exposure_jobs() ->
     tenants = (*TOY1.tenants, TenantSpec("C", 8, (2,)))
     calculator = replace(_calculator(), tenants=tenants)
     rows = calculator.summarize(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS)
+    # Fair-share slowdown (toy instances, Toy 1): A's jobs meet their ideals (1); B's
+    # J3 and J4 have 27/40 and 49/10, mean 223/80; C has no exposure job.
     assert rows == (
-        TenantMetrics("A", 0, Fraction(1), Fraction(0)),
-        TenantMetrics("B", 59_040_000, Fraction(209, 40), Fraction(49, 40)),
-        TenantMetrics("C", 0, None, Fraction(0)),
+        TenantMetrics("A", 0, Fraction(1), Fraction(0), Fraction(1)),
+        TenantMetrics("B", 59_040_000, Fraction(209, 40), Fraction(49, 40), Fraction(223, 80)),
+        TenantMetrics("C", 0, None, Fraction(0), None),
     )
 
 

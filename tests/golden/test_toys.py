@@ -131,6 +131,7 @@ def _metric_values(metrics: RunMetrics) -> dict[tuple[str, str], Fraction]:
         ("jain", ""): metrics.jain,
         ("jain_total", ""): metrics.jain_total,
         ("energy_mj", ""): metrics.energy_mj,
+        ("rho_max", ""): metrics.worst_fair_share_slowdown,
     }
     for name, table in (
         ("AS", metrics.attributed_slowdown),
@@ -138,6 +139,9 @@ def _metric_values(metrics: RunMetrics) -> dict[tuple[str, str], Fraction]:
         ("x", metrics.tenant_slowdown),
         ("Gq", metrics.attributed_gpu_per_quota_ms),
         ("direct_share", metrics.direct_share),
+        ("ideal", metrics.fair_share_ideal_ms),
+        ("rho", metrics.fair_share_slowdown),
+        ("rho_tenant", metrics.tenant_fair_share_slowdown),
     ):
         for key, value in table.items():
             values[(name, str(key))] = value

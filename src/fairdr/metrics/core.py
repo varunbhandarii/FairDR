@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 
 from fairdr.metrics.api import TenantMetrics
+from fairdr.metrics.fairshare import fair_share_ideals
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import DirectCharge, JobObservation, JobState, SimRecords
 
@@ -391,6 +392,10 @@ class RunMetrics:
     tenant_bsd_mean: dict[str, Fraction | None]
     tenant_bsd_p95: dict[str, Fraction | None]
     gq_jain: Fraction | None
+    fair_share_ideal_ms: dict[int, Fraction]
+    fair_share_slowdown: dict[int, Fraction]
+    tenant_fair_share_slowdown: dict[str, Fraction | None]
+    worst_fair_share_slowdown: Fraction | None
 
 
 def run_metrics(
@@ -417,6 +422,11 @@ def run_metrics(
 
     The secondary ``Gq_u`` Jain index uses the same clipping at zero as the slowdown
     indices and is undefined only when the clipped total is 0, since ``Gq_u`` is in ms.
+
+    The scheduler-independent reference: for each exposure job, its fair-share ideal
+    duration ``T_id - a_j`` (``fairdr.metrics.fairshare``) and its fair-share slowdown
+    ``(C_j(H) - a_j) / max(T_id - a_j, tau)``; per tenant their mean over the exposure
+    jobs (``None`` without one), and the worst job's value.
     """
     ordered = tuple(sorted(tenants, key=lambda tenant: tenant.tenant.encode("utf-8")))
     quotas = _quotas(ordered)
@@ -450,11 +460,31 @@ def run_metrics(
         if (finish := curtailed[job_id].finish_ms) is not None
     }
 
+    # Scheduler-independent reference: projected completion against the 1/N-share ideal.
+    ideals = fair_share_ideals(
+        jobs,
+        ordered,
+        reference,
+        horizon_ms,
+        runtime_ms={job.job_id: isolated_runtime_ms(job) for job in jobs},
+    )
+    ideal_ms = {job_id: ideals[job_id].ideal_ms for job_id in exposed}
+    fair_share = {
+        job_id: Fraction(
+            _projected(specs[job_id], curtailed[job_id], horizon_ms) - specs[job_id].submit_ms
+        )
+        / max(ideal_ms[job_id], Fraction(tau_ms))
+        for job_id in exposed
+    }
+    tenant_fair_share: dict[str, Fraction | None] = {}
+
     tenant_slowdown: dict[str, Fraction] = {}
     attributed_gpu: dict[str, Fraction] = {}
     bsd_mean: dict[str, Fraction | None] = {}
     bsd_p95: dict[str, Fraction | None] = {}
     for tenant in quotas:
+        shares = [value for job_id, value in fair_share.items() if specs[job_id].tenant == tenant]
+        tenant_fair_share[tenant] = sum(shares, Fraction(0)) / len(shares) if shares else None
         finished = [value for job_id, value in bsd.items() if specs[job_id].tenant == tenant]
         bsd_mean[tenant] = sum(finished, Fraction(0)) / len(finished) if finished else None
         bsd_p95[tenant] = nearest_rank(finished, 95) if finished else None
@@ -518,11 +548,23 @@ def run_metrics(
         gq_jain=jain(
             [max(value, Fraction(0)) for value in attributed_gpu.values()], min_total=Fraction(0)
         ),
+        fair_share_ideal_ms=ideal_ms,
+        fair_share_slowdown=fair_share,
+        tenant_fair_share_slowdown=tenant_fair_share,
+        worst_fair_share_slowdown=max(fair_share.values()) if fair_share else None,
     )
 
 
+def _projected(job: JobSpec, observation: JobObservation, horizon_ms: int) -> int:
+    """``C_j(H)``: the finish time, or ``H`` plus the service still to run."""
+    if observation.finish_ms is not None:
+        return observation.finish_ms
+    return horizon_ms + job.service_ms - observation.progress_ms
+
+
 def tenant_metrics(metrics: RunMetrics) -> tuple[TenantMetrics, ...]:
-    """The exported per-tenant rows: direct GPU-ms, mean bounded slowdown and ``x_u``.
+    """The exported per-tenant rows: direct GPU-ms, mean bounded slowdown, ``x_u`` and the
+    mean fair-share slowdown over the tenant's exposure jobs (``None`` without one).
 
     Every configured tenant gets a row. The bounded-slowdown mean is over the tenant's
     finished exposure jobs and is ``None`` without one; ``x_u`` is 0 for an empty
@@ -534,6 +576,7 @@ def tenant_metrics(metrics: RunMetrics) -> tuple[TenantMetrics, ...]:
             direct_gpu_ms=metrics.direct_gpu_ms[tenant],
             mean_bounded_slowdown=metrics.tenant_bsd_mean[tenant],
             attributed_slowdown=slowdown,
+            fair_share_slowdown=metrics.tenant_fair_share_slowdown[tenant],
         )
         for tenant, slowdown in metrics.tenant_slowdown.items()
     )

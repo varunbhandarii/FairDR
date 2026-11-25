@@ -27,3 +27,14 @@ M6_wasted_gpu_h,,2/5
 jain,,1/2
 jain_total,,49/40
 energy_mj,,59040000000
+ideal,1,7200000
+ideal,2,3600000
+ideal,3,21600000
+ideal,4,23400000/7
+rho,1,1
+rho,2,1
+rho,3,27/40
+rho,4,49/10
+rho_tenant,A,1
+rho_tenant,B,223/80
+rho_max,,49/10

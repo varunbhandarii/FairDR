@@ -46,12 +46,15 @@ class TenantMetrics:
     ``mean_bounded_slowdown`` is the mean over the tenant's finished exposure jobs and is
     ``None`` when it has none, for example with an empty exposure set or an empty
     calendar. ``attributed_slowdown`` is ``x_u``, which is 0 for an empty exposure set.
+    ``fair_share_slowdown`` is the mean over the exposure jobs of the finish-time ratio
+    against the 1/N-share ideal (``None`` without an exposure job).
     """
 
     tenant: str
     direct_gpu_ms: int
     mean_bounded_slowdown: Fraction | None
     attributed_slowdown: Fraction | None
+    fair_share_slowdown: Fraction | None = None
 
 
 class MetricsCalculator(Protocol):
