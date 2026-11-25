@@ -115,5 +115,9 @@ def build_policy(
             return baselines.HyPPCumulativeWatts(scoring, "day")
         case "hypp-decayed":
             return baselines.HyPPCumulativeWatts(scoring, "decay")
+        case "horizon-planner":
+            return baselines.HorizonPlanner(scoring, True, tuple(events))
+        case "horizon-planner-no-forecast":
+            return baselines.HorizonPlanner(scoring, False)
         case "fixed-priority":
             return baselines.FixedPriority(tenant_tiers(root_seed, names))

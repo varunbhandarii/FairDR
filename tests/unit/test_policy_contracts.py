@@ -12,6 +12,7 @@ from fairdr.policies.baselines import (
     EqualCapByEntitlement,
     FixedPriority,
     GreedyState,
+    HorizonPlanner,
     HyPPCumulativeWatts,
     HyPPState,
     PerEventProportional,
@@ -50,6 +51,10 @@ def test_every_policy_satisfies_the_protocol_and_has_a_config_name() -> None:
     policies.append(hypp_daily_reset)
     hypp_decayed: CurtailmentPolicy[HyPPState] = HyPPCumulativeWatts(scoring, "decay")
     policies.append(hypp_decayed)
+    horizon_planner: CurtailmentPolicy[GreedyState] = HorizonPlanner(scoring, True)
+    policies.append(horizon_planner)
+    horizon_planner_no_forecast: CurtailmentPolicy[GreedyState] = HorizonPlanner(scoring, False)
+    policies.append(horizon_planner_no_forecast)
     names = [p.name for p in policies]
     assert sorted(names) == sorted(get_args(PolicyName.__value__))
 

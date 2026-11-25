@@ -1387,3 +1387,212 @@ class ThemisStyle:
                 charge, state.last_charge_record_id, _quotas(state.tenants)
             ),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class HorizonPlanner:
+    """A receding-horizon planner in the greedy rank's currency, with and without a forecast.
+
+    Each decision commits only the current event's pause set, chosen by the shared rescored
+    greedy loop with Reprieve's harm at weight one, ``delta_j + lambda * c_j``, plus the
+    cost the pause induces at later events in the look-ahead window: a pause that pushes a
+    job's predicted finish past a later event's start adds that job's freeable watts to
+    the later event's need, priced at the event's shadow price, the harm per watt of its
+    cheapest relief (the greedy's first pick there). Finish times come from the predicted
+    remaining service; only live allocated jobs are projected (no arrivals, admissions or
+    resumes), and later events treat relief as additive. Reprieve's prune follows.
+
+    ``forecast`` with ``calendar`` (the run's event calendar, known before time zero) plans
+    over the events that start once the current one ends and before ``now + horizon_ms``;
+    without a forecast, or with no such event, the planner takes throughput-greedy's own
+    code path and returns exactly its actions. The completion window and fallback flag are
+    kept as throughput-greedy keeps them; finish-time projections use the predictions even
+    in fallback mode, so prediction error degrades the forecast."""
+
+    config: FairDRConfig
+    forecast: bool
+    calendar: tuple[CurtailmentEvent, ...] = ()
+    horizon_ms: int = DAY_MS
+
+    def __post_init__(self) -> None:
+        common._require_int("horizon_ms", self.horizon_ms, minimum=1)
+        if not self.forecast and self.calendar:
+            raise ValueError("The no-forecast arm is given no calendar")
+        ids = [event.event_id for event in self.calendar]
+        if len(set(ids)) != len(ids):
+            raise ValueError("Calendar event IDs must be unique")
+
+    @property
+    def name(self) -> str:
+        return "horizon-planner" if self.forecast else "horizon-planner-no-forecast"
+
+    def init_state(self, tenants: Sequence[TenantSpec]) -> GreedyState:
+        return GreedyState(_tenant_table(tenants), None, (), False)
+
+    def _future(self, view: ClusterView, event: CurtailmentEvent) -> tuple[CurtailmentEvent, ...]:
+        """Calendar events starting once ``event`` ends and before the window closes."""
+        horizon = view.now_ms + self.horizon_ms
+        return tuple(
+            sorted(
+                (
+                    entry
+                    for entry in self.calendar
+                    if entry.event_id != event.event_id and event.end_ms <= entry.start_ms < horizon
+                ),
+                key=lambda entry: (entry.start_ms, entry.event_id),
+            )
+        )
+
+    def _future_cost(self, job: JobView, hold_ms: int, *, fallback: bool) -> Decimal:
+        """The greedy rank's denominator for pausing ``job`` at a later event with a full
+        notice: hold, then its checkpoint stall and restore."""
+        overhead = job.ckpt_stall_ms + job.restore_ms
+        with localcontext(common._CONTEXT):
+            cost = Decimal(job.gpus * overhead)
+            if fallback:
+                return Decimal(job.gpus * hold_ms) + cost
+            delta = Decimal(hold_ms + overhead) / Decimal(
+                max(job.predicted_service_ms, self.config.slowdown_floor_ms)
+            )
+            return delta + self.config.lambda_per_gpu_ms * cost
+
+    def _induced(
+        self,
+        view: ClusterView,
+        future: tuple[CurtailmentEvent, ...],
+        deadline_ms: int,
+        fallback: bool,
+    ) -> common.ExtraCost:
+        """Each candidate's induced cost at the future events, given a selection: the
+        shadow price times the watts its pause adds to each later event's need."""
+        event = view.active_event
+        assert event is not None
+        jobs = {job.job_id: job for job in view.jobs}
+        allocated = [job for job in view.jobs if job.state in _ALLOCATED]
+        finish = {job.job_id: view.now_ms + job.est_remaining_ms for job in allocated}
+        for plan in view.pause_plans:
+            if plan.cause_event_id == event.event_id and plan.job_id in finish:
+                job = jobs[plan.job_id]
+                hold = max(0, event.end_ms - max(view.now_ms, plan.deadline_ms))
+                finish[plan.job_id] += hold + job.ckpt_stall_ms + job.restore_ms
+        base: list[int] = []
+        prices: list[Decimal] = []
+        with localcontext(common._CONTEXT):
+            for later in future:
+                hold = later.end_ms - later.start_ms
+                running = [job for job in allocated if finish[job.job_id] > later.start_ms]
+                base.append(
+                    view.reserved_power_w
+                    - sum(job.freeable_w for job in allocated if job not in running)
+                )
+                prices.append(
+                    min(
+                        (
+                            self._future_cost(job, hold, fallback=fallback)
+                            / Decimal(job.freeable_w)
+                            for job in running
+                            if job.freeable_w > 0
+                        ),
+                        default=Decimal(0),
+                    )
+                )
+        spills: dict[int, tuple[bool, ...]] = {}
+
+        def spill(job_id: int) -> tuple[bool, ...]:
+            """Whether pausing the job now moves its finish past each later event's start."""
+            if job_id not in spills:
+                delay = common._estimated_cost(jobs[job_id], view, deadline_ms, fallback=fallback)[
+                    0
+                ]
+                spills[job_id] = tuple(
+                    finish[job_id] <= later.start_ms < finish[job_id] + delay for later in future
+                )
+            return spills[job_id]
+
+        def induced(job_id: int, selection: tuple[int, ...]) -> Decimal:
+            if not any(spill(job_id)):
+                return Decimal(0)
+            total = Decimal(0)
+            with localcontext(common._CONTEXT):
+                for index, later in enumerate(future):
+                    if not spill(job_id)[index]:
+                        continue
+                    draw = base[index] + sum(
+                        jobs[other].freeable_w for other in selection if spill(other)[index]
+                    )
+                    before = max(0, draw - later.target_w)
+                    after = max(0, draw + jobs[job_id].freeable_w - later.target_w)
+                    total += prices[index] * (after - before)
+            return total
+
+        return induced
+
+    def _plan(
+        self,
+        view: ClusterView,
+        target_w: int,
+        deadline_ms: int,
+        future: tuple[CurtailmentEvent, ...],
+        fallback: bool,
+    ) -> tuple[int, ...]:
+        projection = common.ReservedProjection(view, deadline_ms)
+        selected = common.select_greedy(
+            view,
+            target_w=target_w,
+            deadline_ms=deadline_ms,
+            weights=_unit_weights(view),
+            candidates=_candidates(view),
+            config=self.config,
+            fallback=fallback,
+            projection=projection,
+            extra=self._induced(view, future, deadline_ms, fallback),
+        )
+        return common.prune(
+            view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
+        )
+
+    def on_signal(
+        self, view: ClusterView, event: CurtailmentEvent, state: GreedyState
+    ) -> tuple[list[Action], GreedyState]:
+        state = _observe(view, state, self.config)
+        weights = _unit_weights(view)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        future = self._future(view, event)
+        if not future:
+            return common.signal_actions(
+                view, event, weights=weights, config=self.config, fallback=state.prediction_fallback
+            ), state
+        selected = self._plan(
+            view, event.target_w, event.start_ms, future, state.prediction_fallback
+        )
+        return [Pause(job_id) for job_id in selected], state
+
+    def on_headroom(
+        self, view: ClusterView, state: GreedyState
+    ) -> tuple[list[Action], GreedyState]:
+        state = _observe(view, state, self.config)
+        weights = _unit_weights(view)
+        fallback = state.prediction_fallback
+        event = view.active_event
+        future = () if event is None else self._future(view, event)
+        if not future:
+            return common.greedy_headroom_actions(
+                view, weights=weights, config=self.config, fallback=fallback
+            ), state
+
+        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+            return self._plan(current, target_w, deadline_ms, future, fallback)
+
+        return common.headroom_actions(
+            view,
+            select=select,
+            resume=lambda current: common.resume_order(current, weights=weights),
+        ), state
+
+    def on_charge(self, charge: DirectCharge, state: GreedyState) -> GreedyState:
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )

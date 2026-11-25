@@ -7,7 +7,7 @@ resume ramp. Pausing a g-GPU job therefore frees exactly 210 * g W, and a full n
 """
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from fairdr.core.engine import EngineInputs, Sim, create_sim, records, run_until
@@ -298,4 +298,18 @@ def hm(windows: Sequence[tuple[int, int]]) -> EngineInputs:
         (job(1, "A", 8, 30_000), job(2, "B", 8, 30_000)),
         tuple(event(n, start, end, 2_160) for n, (start, end) in enumerate(windows, 1)),
         windows[-1][1] + 60,
+    )
+
+
+def pl(j2_predicted_min: int = 3_000) -> EngineInputs:
+    """Planner PL1 (PL2 with J2 mispredicted): J1 (2,500 min) from 1,000 and J2 (3,000
+    min) from 0 both run at E1 (2,950 to 3,010); E2 (3,040 to 3,100) needs one gang only
+    if J2 is still running."""
+    j2 = job(2, "B", 8, 3_000)
+    j2 = JobSpec(**{**asdict(j2), "predicted_service_ms": j2_predicted_min * MINUTE})
+    return instance(
+        TWO_NODES,
+        (job(1, "A", 8, 2_500, submit_min=1_000), j2),
+        (event(1, 2_950, 3_010, 2_160), event(2, 3_040, 3_100, 2_160)),
+        3_700,
     )
