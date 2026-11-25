@@ -39,10 +39,13 @@ class HeliosSliceAdapter:
         quotas: dict[str, int] | None = None,
         checkpoint: CheckpointConfig | None = None,
         workload: WorkloadConfig | None = None,
+        *,
+        require_history: bool = False,
     ) -> None:
         if quotas is not None and any(v <= 0 for v in quotas.values()):
             raise ValueError("Tenant GPU quotas must be positive")
         self.workload = workload if workload is not None else WorkloadConfig()
+        self.require_history = require_history
         self.quotas = dict(quotas) if quotas is not None else None
         self.checkpoint = (
             checkpoint if checkpoint is not None else CheckpointConfig(interval_ms=None)
@@ -52,7 +55,12 @@ class HeliosSliceAdapter:
     def for_config(cls, config: RunConfig) -> "HeliosSliceAdapter":
         """The adapter for one run: its quotas, checkpoint defaults and prediction scenario."""
         quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
-        return cls(quotas, config.checkpoint, config.workload)
+        return cls(
+            quotas,
+            config.checkpoint,
+            config.workload,
+            require_history=config.reads_scheduler_history,
+        )
 
     def load(self, path: Path, *, root_seed: int) -> tuple[JobSpec, ...]:
         if isinstance(root_seed, bool) or not isinstance(root_seed, int) or root_seed < 0:
@@ -60,6 +68,11 @@ class HeliosSliceAdapter:
         result: list[JobSpec] = []
         seen: set[int] = set()
         histories = history_path(path)
+        if self.require_history and not histories.is_file():
+            raise ValueError(
+                f"EASY dispatch with {self.workload.scheduler_estimate} estimates needs the "
+                f"scheduler history file {histories.name} beside the slice"
+            )
         history = read_history(histories) if histories.is_file() else None
         with Path(path).open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)

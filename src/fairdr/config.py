@@ -219,6 +219,15 @@ class RunConfig(FrozenModel):
     events: tuple[EventConfig, ...] = ()
     horizon_ms: PositiveInt = 2_246_400_000
 
+    @property
+    def reads_scheduler_history(self) -> bool:
+        """Whether dispatch reads estimates derived from the slice's scheduler history file.
+
+        EASY backfill does under every rule: user-history and recorded estimates come from
+        it, and even the 14-day limit of a job running at the window start is reduced by
+        the elapsed time the file records. FIFO dispatch reads no estimate."""
+        return self.engine.dispatch == "easy"
+
     @field_validator("workload_path")
     @classmethod
     def validate_relative_path(cls, value: str) -> str:

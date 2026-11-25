@@ -125,7 +125,11 @@ def write_result(
         raise FileExistsError(f"Stored run already exists: {destination}")
     materialized = json.dumps(_json(result.inputs), sort_keys=True, separators=(",", ":")).encode()
     manifest = {
-        "identity": asdict(result.identity),
+        "identity": {
+            key: value
+            for key, value in asdict(result.identity).items()
+            if key != "history_sha256" or value is not None
+        },
         "configuration": result.config.model_dump(mode="json"),
         "final_digest": result.final_digest.hex(),
         "wall_time_ns": result.wall_time_ns,

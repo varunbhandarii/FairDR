@@ -19,6 +19,7 @@ from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobObservation, SimRecords
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.workload.attributes import scenario_predicted_service_ms
+from fairdr.workload.estimates import history_path
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,6 +46,7 @@ class Provenance:
     git_commit: str
     lockfile: bytes
     workload: bytes
+    history: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,9 +76,23 @@ def checkout() -> tuple[Path, str, bytes]:
     return root, git("rev-parse", "HEAD"), (root / "uv.lock").read_bytes()
 
 
-def _provenance(config: RunConfig) -> tuple[str, bytes, bytes]:
+def history_bytes(data_root: Path, config: RunConfig) -> bytes | None:
+    """The scheduler history file's bytes when the run's dispatch reads it, else None."""
+    if not config.reads_scheduler_history:
+        return None
+    path = history_path(data_root / config.workload_path)
+    if not path.is_file():
+        raise ValueError(
+            f"EASY dispatch with {config.workload.scheduler_estimate} estimates needs the "
+            f"scheduler history file {path.name} beside the slice"
+        )
+    return path.read_bytes()
+
+
+def _provenance(config: RunConfig) -> tuple[str, bytes, bytes, bytes | None]:
     root, commit, lockfile = checkout()
-    return commit, lockfile, (root / config.workload_path).read_bytes()
+    workload = (root / config.workload_path).read_bytes()
+    return commit, lockfile, workload, history_bytes(root, config)
 
 
 def _slice_rows(raw: bytes) -> dict[int, dict[str, str]]:
@@ -172,11 +188,15 @@ def prepare(
         provenance = Provenance(*_provenance(effective))
     _validate_slice(provenance.workload, inputs.jobs)
     _validate_predictions(provenance.workload, inputs.jobs, effective)
+    history = provenance.history if effective.reads_scheduler_history else None
+    if effective.reads_scheduler_history and history is None:
+        raise ValueError("EASY dispatch needs the scheduler history file")
     identity = make_run_identity(
         effective,
         git_commit=provenance.git_commit,
         lockfile=provenance.lockfile,
         inputs_sha256=hashlib.sha256(provenance.workload).hexdigest(),
+        history_sha256=None if history is None else hashlib.sha256(history).hexdigest(),
     )
     policy = build_policy(effective, inputs.tenants, effective.root_seed)
     return PreparedRun(effective, inputs, identity, policy)

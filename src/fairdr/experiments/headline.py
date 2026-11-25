@@ -35,6 +35,7 @@ from fairdr.metrics.stored import StoredRun, load_run, load_runs
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import JobObservation
 from fairdr.workload.adapter import HeliosSliceAdapter
+from fairdr.workload.estimates import history_path
 
 SHARED_CONFIGURATION = ("topology", "power", "checkpoint", "engine", "horizon_ms", "workload_path")
 """Configuration a run and its zero-event reference must share. Policy, calendar and the
@@ -70,6 +71,12 @@ def rebuild_inputs(run: StoredRun, data_root: Path) -> EngineInputs:
     path = data_root / config.workload_path
     if hashlib.sha256(path.read_bytes()).hexdigest() != run.inputs_sha256:
         raise ValueError(f"{run.path}: {path} is not the workload the run used")
+    history = history_path(path)
+    if run.history_sha256 is not None and (
+        not history.is_file()
+        or hashlib.sha256(history.read_bytes()).hexdigest() != run.history_sha256
+    ):
+        raise ValueError(f"{run.path}: {history} is not the scheduler history the run used")
     jobs = HeliosSliceAdapter.for_config(config).load(path, root_seed=config.root_seed)
     events = tuple(CurtailmentEvent(**event.model_dump()) for event in config.events)
     return build_engine_inputs(config, jobs, events)
@@ -77,9 +84,12 @@ def rebuild_inputs(run: StoredRun, data_root: Path) -> EngineInputs:
 
 def _shared(run: StoredRun) -> str:
     configuration = run.configuration
-    return json.dumps(
-        {name: configuration.get(name) for name in SHARED_CONFIGURATION}, sort_keys=True
-    )
+    shared = {name: configuration.get(name) for name in SHARED_CONFIGURATION}
+    # EASY dispatch reads the scheduler's estimates, so they shape the zero-event schedule.
+    if (configuration.get("engine") or {}).get("dispatch") == "easy":
+        shared["scheduler_estimate"] = configuration["workload"]["scheduler_estimate"]
+        shared["history_sha256"] = run.history_sha256
+    return json.dumps(shared, sort_keys=True)
 
 
 def find_reference(run: StoredRun, references: Iterable[StoredRun]) -> StoredRun:

@@ -65,31 +65,46 @@ class RunIdentity:
     git_commit: str
     lockfile_sha256: str
     inputs_sha256: str
+    history_sha256: str | None = None
 
 
 def make_run_identity(
-    config: RunConfig, *, git_commit: str, lockfile: bytes, inputs_sha256: str
+    config: RunConfig,
+    *,
+    git_commit: str,
+    lockfile: bytes,
+    inputs_sha256: str,
+    history_sha256: str | None = None,
 ) -> RunIdentity:
-    """Identify the configuration, committed code, locked dependencies and materialized inputs."""
+    """Identify the configuration, committed code, locked dependencies and materialized inputs.
+
+    ``history_sha256`` is the scheduler history file's hash. It is required exactly when
+    dispatch reads the estimates derived from it, and enters the run ID only then, so every
+    other run keeps its identity."""
     if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", git_commit) is None:
         raise ValueError("git_commit must be a full lowercase hexadecimal commit ID")
     if not lockfile.strip():
         raise ValueError("The lockfile must not be empty")
     if _SHA256.fullmatch(inputs_sha256) is None:
         raise ValueError("inputs_sha256 must be a lowercase hexadecimal SHA-256")
+    if config.reads_scheduler_history != (history_sha256 is not None):
+        raise ValueError(
+            "history_sha256 is required exactly when dispatch reads the scheduler history"
+        )
+    if history_sha256 is not None and _SHA256.fullmatch(history_sha256) is None:
+        raise ValueError("history_sha256 must be a lowercase hexadecimal SHA-256")
     config_sha256 = hashlib.sha256(canonical_config(config)).hexdigest()
     lockfile_sha256 = hashlib.sha256(lockfile).hexdigest()
-    payload = json.dumps(
-        {
-            "schema_version": 1,
-            "config_sha256": config_sha256,
-            "git_commit": git_commit,
-            "lockfile_sha256": lockfile_sha256,
-            "inputs_sha256": inputs_sha256,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    document = {
+        "schema_version": 1,
+        "config_sha256": config_sha256,
+        "git_commit": git_commit,
+        "lockfile_sha256": lockfile_sha256,
+        "inputs_sha256": inputs_sha256,
+    }
+    if history_sha256 is not None:
+        document["history_sha256"] = history_sha256
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return RunIdentity(
         1,
         hashlib.sha256(payload).hexdigest(),
@@ -97,4 +112,5 @@ def make_run_identity(
         git_commit,
         lockfile_sha256,
         inputs_sha256,
+        history_sha256,
     )

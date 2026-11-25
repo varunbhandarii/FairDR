@@ -253,6 +253,11 @@ class StoredRun:
     def inputs_sha256(self) -> str:
         return self.manifest["identity"]["inputs_sha256"]
 
+    @property
+    def history_sha256(self) -> str | None:
+        """The scheduler history file's hash when the run's dispatch read it, else None."""
+        return self.manifest["identity"].get("history_sha256")
+
 
 def load_run(path: Path) -> StoredRun:
     manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
