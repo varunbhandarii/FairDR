@@ -8,10 +8,13 @@ re-pruning during notice, resume order) and the observation window come from a w
 throughput-greedy's own run is one of the scripted runs, and an exhaustive search over the
 indices can never do worse than throughput-greedy.
 
-With ``holds``, every set is offered twice: as above (released), and held, which keeps
+By default every set is offered twice: as above (released), and held, which keeps
 throughput-greedy's headroom but drops its plan cancellations and resumes until the event
 ends, as per-event proportional does. Holding lets a queued job use the power the victims
-free, and with one-job supersets it reaches plans that releasing cannot.
+free, and with one-job supersets it reaches plans that releasing cannot. Per-event
+proportional beats the irredundant, released-only space on Toy 1 and on sample instances,
+so supersets and holds are the default; ``supersets=False, holds=False`` keeps the
+irredundant-only space.
 
 The search chooses a branch by writing ``Sim.policy_state`` of a fresh fork before the
 notice is processed (``with_choice``); the state is part of the digest, and the choice is
@@ -136,8 +139,8 @@ class ScriptedPolicy:
     """
 
     base: ThroughputGreedy = field(default_factory=lambda: ThroughputGreedy(FairDRConfig()))
-    supersets: bool = False
-    holds: bool = False
+    supersets: bool = True
+    holds: bool = True
     max_candidates: int = DEFAULT_MAX_CANDIDATES
 
     @property

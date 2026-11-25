@@ -31,7 +31,7 @@ def test_toy1_irredundant_optimum_is_the_alternative_plan() -> None:
     # Shedding 1,152 W at 210 W per GPU: {J3} (1,680 W) and {J1, J2} (1,680 W) are the
     # irredundant sets; {J3} gives B 49/40 (toy notes), {J1, J2} gives A
     # (63/120 + 63/60) / 2 = 63/80 and B 0 (toy notes, "Alternative plan").
-    result = search(toy1(), window_ms=TOY_WINDOW_MS)
+    result = search(toy1(), window_ms=TOY_WINDOW_MS, supersets=False, holds=False)
 
     assert result.leaves == 2
     assert result.best_forked is not None
@@ -45,7 +45,7 @@ def test_toy1_irredundant_optimum_is_the_alternative_plan() -> None:
 
 
 def test_toy1_throughput_greedy_is_one_of_the_leaves() -> None:
-    result = search(toy1(), window_ms=TOY_WINDOW_MS)
+    result = search(toy1(), window_ms=TOY_WINDOW_MS, supersets=False, holds=False)
     greedy = evaluate_policy(toy1(), ThroughputGreedy(SCORING), window_ms=TOY_WINDOW_MS)
     leaf = next(leaf for leaf in result.forked_front if leaf.plan == ((1, (3,), False),))
 
@@ -57,7 +57,7 @@ def test_toy1_a_held_superset_beats_every_irredundant_plan() -> None:
     # during the cap: J4 finishes at 90 instead of 210 (AS -120/30 = -4), J3 at
     # 112 + 131 = 243 instead of 180 (AS 63/180), J1 is delayed 63 of 120 minutes.
     # So x_A = (63/120 + 0) / 2 = 21/80 and x_B = (63/180 - 4) / 2 = -73/40.
-    result = search(toy1(), window_ms=TOY_WINDOW_MS, supersets=True, holds=True)
+    result = search(toy1(), window_ms=TOY_WINDOW_MS)
     proportional = evaluate_policy(toy1(), PerEventProportional(SCORING), window_ms=TOY_WINDOW_MS)
 
     assert result.best_forked is not None
@@ -72,7 +72,7 @@ def test_toy2_optimum_pauses_the_smaller_job_twice() -> None:
     # minutes) at two events and J1 (600 minutes) at one gives x_B = 120/1,000 = 3/25 and
     # x_A = 60/600 = 1/10, better than every listed policy (worst 1/5 at best). Three
     # orders tie; the search keeps the first in option order: J1, then J2 twice.
-    result = search(toy2(), window_ms=TOY_WINDOW_MS)
+    result = search(toy2(), window_ms=TOY_WINDOW_MS, supersets=False, holds=False)
 
     assert result.leaves == 8
     assert result.best_forked is not None
@@ -84,7 +84,7 @@ def test_toy2_optimum_pauses_the_smaller_job_twice() -> None:
 def test_toy3_has_one_compliant_plan() -> None:
     # Every compliant plan contains J1 (toy notes); its headline is 131 minutes over a
     # 300-minute job, halved over A's two exposure jobs.
-    result = search(toy3(), window_ms=TOY_WINDOW_MS)
+    result = search(toy3(), window_ms=TOY_WINDOW_MS, supersets=False, holds=False)
 
     assert result.leaves == 1
     assert result.best_forked is not None
@@ -95,7 +95,7 @@ def test_toy3_has_one_compliant_plan() -> None:
 @pytest.mark.parametrize("name", POLICIES)
 @pytest.mark.parametrize("toy", [toy1, toy2, toy3], ids=["toy1", "toy2", "toy3"])
 def test_no_policy_beats_the_search_on_the_toys(toy, name: str) -> None:
-    result = search(toy(), window_ms=TOY_WINDOW_MS, supersets=True, holds=True)
+    result = search(toy(), window_ms=TOY_WINDOW_MS)
     outcome = evaluate_policy(toy(), POLICIES[name](), window_ms=TOY_WINDOW_MS)
 
     assert outcome.valid
@@ -123,8 +123,8 @@ def test_the_search_never_loses_to_throughput_greedy(inputs: EngineInputs) -> No
 
 
 def test_the_search_is_deterministic() -> None:
-    first = search(toy2(), window_ms=TOY_WINDOW_MS, supersets=True)
-    second = search(toy2(), window_ms=TOY_WINDOW_MS, supersets=True)
+    first = search(toy2(), window_ms=TOY_WINDOW_MS)
+    second = search(toy2(), window_ms=TOY_WINDOW_MS)
 
     assert replace(first, wall_time_ns=0) == replace(second, wall_time_ns=0)
 
