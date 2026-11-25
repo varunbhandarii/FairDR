@@ -182,15 +182,18 @@ def run_attribution(
     *,
     window_ms: int = WINDOW_MS,
     placebos: int = 0,
-    root_seed: int = 0,
+    root_seed: int | None = None,
 ) -> AttributionResult:
     """Run the curtailed branch to ``H`` and, per event, a counterfactual and its placebos.
 
-    ``placebos`` is ``K``, the most placebo branches per event; 0 runs none. ``root_seed``
-    keys the placebo picks and must be the run's own root seed.
+    ``placebos`` is ``K``, the most placebo branches per event, at most 19; 0 runs none.
+    ``root_seed`` keys the placebo picks, must be the run's own root seed, and is required
+    whenever placebos run.
     """
-    if type(placebos) is not int or placebos < 0:
-        raise ValueError("The placebo count must be a nonnegative integer")
+    if type(placebos) is not int or not 0 <= placebos <= PLACEBO_K:
+        raise ValueError(f"The placebo count must be an integer from 0 to {PLACEBO_K}")
+    if placebos and root_seed is None:
+        raise ValueError("Placebo picks need the run's root seed")
     plan = windows(inputs.events, inputs.horizon_ms, window_ms)
     sim = engine.create_sim(inputs, policy)
     cuts: list[_Cut] = []
@@ -217,7 +220,7 @@ def run_attribution(
         branch = engine.fork(cut.snapshot, drop_event=window.event_id)
         counts[window.event_id] = ()
         placebo_digests[window.event_id] = ()
-        if placebos:
+        if placebos and root_seed is not None:
             found, records, branch_digests = _placebos(inputs, cut, branch, placebos, root_seed)
             counts[window.event_id] = found
             placebo_digests[window.event_id] = branch_digests
