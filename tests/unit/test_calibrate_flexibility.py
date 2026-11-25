@@ -52,6 +52,30 @@ def test_evaluate_reports_fleet_clusters_and_pooled_groups() -> None:
     )
 
 
+def test_evaluate_reports_the_window_mean_reference_beside_the_start() -> None:
+    constant = evaluate({"ratio": series()}, Scopes((0, 1), {"clusters": (0, 1)}), (4,))
+    for scope in ("fleet", "cluster:0", "pooled:clusters"):
+        for level in (0.5, 0.95):
+            head = ("ratio", SPOT, scope, "all", 4, level)
+            assert constant[("depth_mean", *head)] == pytest.approx(constant[("depth", *head)])
+        for percent in (5.0, 40.0):
+            head = ("ratio", BATCH, scope, "start_14_16", 4, percent)
+            assert constant[("exceed_mean", *head)] == constant[("exceed", *head)]
+    growing = np.linspace(100.0, 147.0, HOURS)[None, :]
+    rising = ClusterSeries(
+        growing,
+        growing * 0.5,
+        {SPOT: np.full((1, HOURS), 20.0), BATCH: np.full((1, HOURS), 30.0)},
+        np.ones(HOURS, dtype=bool),
+    )
+    out = evaluate({"ratio": rising}, Scopes((0,), {"clusters": (0,)}), (4,))
+    # Load grows 1 W an hour: the start cap must absorb 3 W of growth, the mean cap only 1.5 W.
+    start = out[("depth", "ratio", SPOT, "cluster:0", "all", 4, 0.5)]
+    mean = out[("depth_mean", "ratio", SPOT, "cluster:0", "all", 4, 0.5)]
+    assert mean > start
+    assert out[("depth_mean", "ratio", SPOT, "fleet", "all", 4, 0.5)] == pytest.approx(mean)
+
+
 def test_evaluate_with_a_bootstrap_index_uses_only_resampled_starts() -> None:
     scopes = Scopes((0,), {"clusters": (0,)})
     index = np.arange(HOURS, dtype=np.intp)[::-1].copy()
@@ -105,7 +129,8 @@ def test_helios_ceiling_on_a_constant_cluster(tmp_path: Path) -> None:
     result = helios_ceiling(tmp_path / "helios", scenario, 2, 0, (1, 4))
     assert result["jobs"] == 1 and result["gpus"] == 16
     expected = 1 - (2 * 560 + 16 * 30) / (2 * 560 + 16 * 30 + 8 * 210)
-    depths = [r for r in result["statistics"] if r["quantity"] == "depth"]
+    depths = [r for r in result["statistics"] if r["quantity"] in ("depth", "depth_mean")]
+    assert len(depths) == 2 * 2 * 2 * 4
     assert all(r["central"] == pytest.approx(expected) for r in depths)
     assert all(row["depth_4h"] == pytest.approx(expected) for row in result["anchor_days"])
     assert result["median_cohort_persistence"]["4"]["all"] == pytest.approx(1.0)
