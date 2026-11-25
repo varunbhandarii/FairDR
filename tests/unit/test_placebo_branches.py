@@ -186,3 +186,12 @@ def test_placebos_leave_the_attribution_and_the_counterfactual_unchanged(
         w.after_window_gpu_ms for w in plain.windows
     ]
     assert with_placebos.final_digest == plain.final_digest
+
+
+def test_placebos_need_the_run_seed_and_at_most_nineteen_branches() -> None:
+    inputs = toy1()
+    with pytest.raises(ValueError, match="root seed"):
+        run_attribution(inputs, ThroughputGreedy(_scoring("0")), placebos=19)
+    with pytest.raises(ValueError, match="from 0 to 19"):
+        run_attribution(inputs, ThroughputGreedy(_scoring("0")), placebos=20, root_seed=0)
+    run_attribution(inputs, ThroughputGreedy(_scoring("0")), window_ms=TOY_WINDOW_MS)
