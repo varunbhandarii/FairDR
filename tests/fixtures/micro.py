@@ -232,3 +232,16 @@ def ti1() -> EngineInputs:
         tuple(event(k + 1, 300 + 200 * k, 360 + 200 * k, 2_160) for k in range(5)),
         1_300,
     )
+
+
+def ec2() -> EngineInputs:
+    """Equal-cap EC2: equal draws, unequal utilization. A (quota 16) runs four 2-GPU jobs
+    on one of its two nodes, B (quota 8) four on its only node; the event needs 840 W."""
+    a_jobs = tuple(job(n, "A", 2, 4_000 - 100 * (n - 1)) for n in range(1, 5))
+    b_jobs = tuple(job(n, "B", 2, 3_950 - 100 * (n - 5)) for n in range(5, 9))
+    return instance(
+        (TenantSpec("A", 16, (0, 1)), TenantSpec("B", 8, (2,))),
+        (*a_jobs, *b_jobs),
+        (event(1, 60, 120, 3_240),),
+        300,
+    )

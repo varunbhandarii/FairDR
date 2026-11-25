@@ -30,6 +30,7 @@ type PolicyName = Literal[
     "astraea-style",
     "fixed-priority",
     "round-robin-burden",
+    "equal-cap",
 ]
 type SchedulerEstimate = Literal["user-history", "recorded", "limit"]
 

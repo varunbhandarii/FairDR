@@ -44,12 +44,20 @@ from fairdr.policies.admission import AdmissionAwareFairDR
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
 from fairdr.policies.common import projected_admission_w
 from fairdr.policies.fairdr import FairDR
+from fairdr.workload.attributes import event_tenant_orders
 from tests.fixtures.engine_cases import assert_reservations_match
 from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
 
 MINUTE = 60_000
 HORIZON_MS = 3_000 * MINUTE
 CONFIG = FairDRConfig(eta=Decimal(0))
+
+
+def _orders(inputs: EngineInputs) -> tuple[baselines.EventOrder, ...]:
+    """Seeded per-event tenant orders for the calendar, as the experiment runner builds them."""
+    return event_tenant_orders(
+        0, (spec.tenant for spec in inputs.tenants), (event.event_id for event in inputs.events)
+    )
 
 
 def _tiers(inputs: EngineInputs) -> baselines.FixedPriority:
@@ -62,12 +70,15 @@ def _tiers(inputs: EngineInputs) -> baselines.FixedPriority:
 
 BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "throughput-greedy": lambda inputs: baselines.ThroughputGreedy(CONFIG),
-    "per-event-proportional": lambda inputs: baselines.PerEventProportional(CONFIG),
+    "per-event-proportional": lambda inputs: baselines.PerEventProportional(
+        CONFIG, _orders(inputs)
+    ),
     "hypp-cumulative-watts": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG),
     "astraea-style": lambda inputs: baselines.AstraeaStyle(),
     "round-robin-burden": lambda inputs: baselines.RoundRobinBurden(),
     "fixed-priority": _tiers,
     "fairdr-admission-aware": lambda inputs: AdmissionAwareFairDR(FairDRConfig(eta=Decimal(1))),
+    "equal-cap": lambda inputs: baselines.EqualCapByEntitlement(CONFIG, _orders(inputs)),
 }
 
 

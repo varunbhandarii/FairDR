@@ -34,6 +34,7 @@ POLICIES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "astraea-style": baselines.AstraeaStyle,
     "fixed-priority": lambda: baselines.FixedPriority(TIERS),
     "round-robin-burden": baselines.RoundRobinBurden,
+    "equal-cap": lambda: baselines.EqualCapByEntitlement(SCORING),
 }
 
 

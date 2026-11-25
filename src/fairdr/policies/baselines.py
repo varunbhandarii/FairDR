@@ -315,6 +315,103 @@ class ThroughputGreedy:
         )
 
 
+def _tenant_draws(view: ClusterView) -> dict[str, int]:
+    """Per-tenant gpus x active watts over the tenant's candidates, positive draws only."""
+    allocations = {allocation.job_id: allocation for allocation in view.allocations}
+    jobs = {job.job_id: job for job in view.jobs}
+    totals: dict[str, int] = {}
+    for job_id in _candidates(view):
+        job = jobs[job_id]
+        totals[job.tenant] = totals.get(job.tenant, 0) + job.gpus * allocations[job_id].active_gpu_w
+    return {tenant: draw for tenant, draw in totals.items() if draw > 0}
+
+
+type ShareRule = Callable[[int], Mapping[str, Fraction]]
+"""The event's need in watts to each tenant's share of it, for the tenants in the split."""
+
+
+def _share_split(
+    config: FairDRConfig,
+    view: ClusterView,
+    draws: tuple[TenantDraw, ...],
+    shares_of: ShareRule,
+    pool: tuple[int, ...],
+    target_w: int,
+    deadline_ms: int,
+    fallback: bool,
+) -> tuple[int, ...]:
+    """Shares in ``draws`` order with signed carry, tenant-local prune and the unpruned tail
+    sweep over ``pool``: the per-event split both share baselines run."""
+    projection = common.ReservedProjection(view, deadline_ms)
+    project = projection.projected
+
+    def pick(selection: Sequence[int], options: Sequence[int]) -> int | None:
+        return _greedy_pick(
+            view, projection, selection, options, deadline_ms, config=config, fallback=fallback
+        )
+
+    need_w = project(()) - target_w
+    if need_w <= 0:
+        return ()
+    tenant_of = {job.job_id: job.tenant for job in view.jobs}
+    shares = shares_of(need_w)
+    selected: list[int] = []
+    carry = Fraction(0)
+    for row in draws:
+        need = shares[row.tenant] - carry
+        own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
+        before = project(selected)
+        mine: list[int] = []
+        while before - project((*selected, *mine)) < need:
+            chosen = pick((*selected, *mine), own)
+            if chosen is None:
+                break
+            mine.append(chosen)
+        changed = True
+        while changed:  # tenant-local prune, in reverse selection order
+            changed = False
+            for job_id in tuple(reversed(mine)):
+                reduced = [entry for entry in mine if entry != job_id]
+                if before - project((*selected, *reduced)) >= need:
+                    mine = reduced
+                    changed = True
+        carry = before - project((*selected, *mine)) - need
+        selected.extend(mine)
+    while project(selected) > target_w:  # tail sweep, never pruned
+        chosen = pick(selected, pool)
+        if chosen is None:
+            break
+        selected.append(chosen)
+    return tuple(selected)
+
+
+type SplitSelection = Callable[[ClusterView, tuple[int, ...], int, int], tuple[int, ...]]
+"""``(view, pool, target_w, deadline_ms)`` to the event's own split over ``pool``."""
+
+
+def _held_headroom(view: ClusterView, select: SplitSelection) -> list[Action]:
+    """The shared skeleton with the event's own split for extra victims and for the
+    notice-time re-prune, holding the active event's victims PAUSED until it ends."""
+    event = view.active_event
+
+    def resume_order(current: ClusterView) -> tuple[int, ...]:
+        held = frozenset(
+            job.job_id
+            for job in current.jobs
+            if event is not None
+            and current.now_ms < event.end_ms
+            and job.state is JobState.PAUSED
+            and job.pause_cause_event_id == event.event_id
+        )
+        return _default_resume_order(current, held)
+
+    def extra(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
+        return select(current, _candidates(current), target_w, deadline_ms)
+
+    # The re-prune is the event's own split over the plans that can still be withdrawn.
+    return common.headroom_actions(view, select=extra, resume=resume_order, reprune=select)
+
+
 @dataclass(frozen=True, slots=True)
 class PerEventProportional:
     """Each tenant sheds a share of the event's need proportional to its draw, with the
@@ -345,17 +442,9 @@ class PerEventProportional:
         return ProportionalState(table, None, (), False, None, ())
 
     def _draws(self, view: ClusterView, event_id: int) -> tuple[TenantDraw, ...]:
-        """Per-tenant gpus x active watts over the tenant's candidates, positive draws only,
-        larger draw first, then the event's tie order."""
-        allocations = {allocation.job_id: allocation for allocation in view.allocations}
-        jobs = {job.job_id: job for job in view.jobs}
-        totals: dict[str, int] = {}
-        for job_id in _candidates(view):
-            job = jobs[job_id]
-            draw = job.gpus * allocations[job_id].active_gpu_w
-            totals[job.tenant] = totals.get(job.tenant, 0) + draw
-        rows = [TenantDraw(tenant, draw) for tenant, draw in totals.items() if draw > 0]
+        """Tenants with positive draw, larger draw first, then the event's tie order."""
         tie = _tie_rank(self.event_orders, event_id)
+        rows = [TenantDraw(tenant, draw) for tenant, draw in _tenant_draws(view).items()]
         rows.sort(key=lambda row: (-row.draw_w, tie(row.tenant)))
         return tuple(rows)
 
@@ -368,54 +457,15 @@ class PerEventProportional:
         deadline_ms: int,
         fallback: bool,
     ) -> tuple[int, ...]:
-        """Shares, carry, tenant-local prune and the unpruned tail sweep over ``pool``."""
-        projection = common.ReservedProjection(view, deadline_ms)
-        project = projection.projected
-
-        def pick(selection: Sequence[int], options: Sequence[int]) -> int | None:
-            return _greedy_pick(
-                view,
-                projection,
-                selection,
-                options,
-                deadline_ms,
-                config=self.config,
-                fallback=fallback,
-            )
-
-        need_w = project(()) - target_w
-        if need_w <= 0:
-            return ()
-        tenant_of = {job.job_id: job.tenant for job in view.jobs}
+        """Shares by draw, carry, tenant-local prune and the tail sweep over ``pool``."""
         total = sum(row.draw_w for row in draws)
-        selected: list[int] = []
-        carry = Fraction(0)
-        for row in draws:
-            need = Fraction(need_w * row.draw_w, total) - carry
-            own = tuple(job_id for job_id in pool if tenant_of[job_id] == row.tenant)
-            before = project(selected)
-            mine: list[int] = []
-            while before - project((*selected, *mine)) < need:
-                chosen = pick((*selected, *mine), own)
-                if chosen is None:
-                    break
-                mine.append(chosen)
-            changed = True
-            while changed:  # tenant-local prune, in reverse selection order
-                changed = False
-                for job_id in tuple(reversed(mine)):
-                    reduced = [entry for entry in mine if entry != job_id]
-                    if before - project((*selected, *reduced)) >= need:
-                        mine = reduced
-                        changed = True
-            carry = before - project((*selected, *mine)) - need
-            selected.extend(mine)
-        while project(selected) > target_w:  # tail sweep, never pruned
-            chosen = pick(selected, pool)
-            if chosen is None:
-                break
-            selected.append(chosen)
-        return tuple(selected)
+
+        def shares_of(need_w: int) -> dict[str, Fraction]:
+            return {row.tenant: Fraction(need_w * row.draw_w, total) for row in draws}
+
+        return _share_split(
+            self.config, view, draws, shares_of, pool, target_w, deadline_ms, fallback
+        )
 
     def _event_draws(self, view: ClusterView, state: ProportionalState) -> tuple[TenantDraw, ...]:
         event = view.active_event
@@ -448,33 +498,144 @@ class PerEventProportional:
         state = _observe(view, state, self.config)
         draws = self._event_draws(view, state)
         fallback = state.prediction_fallback
-        event = view.active_event
 
-        def select(current: ClusterView, target_w: int, deadline_ms: int) -> tuple[int, ...]:
-            return self._split(
-                current, draws, _candidates(current), target_w, deadline_ms, fallback
-            )
-
-        def reprune(
-            base: ClusterView, plans: tuple[int, ...], target_w: int, deadline_ms: int
+        def select(
+            current: ClusterView, pool: tuple[int, ...], target_w: int, deadline_ms: int
         ) -> tuple[int, ...]:
-            # The event's own split over the plans that can still be withdrawn.
-            return self._split(base, draws, plans, target_w, deadline_ms, fallback)
+            return self._split(current, draws, pool, target_w, deadline_ms, fallback)
 
-        def resume_order(current: ClusterView) -> tuple[int, ...]:
-            held = frozenset(
-                job.job_id
-                for job in current.jobs
-                if event is not None
-                and current.now_ms < event.end_ms
-                and job.state is JobState.PAUSED
-                and job.pause_cause_event_id == event.event_id
-            )
-            return _default_resume_order(current, held)
+        return _held_headroom(view, select), state
 
-        return common.headroom_actions(
-            view, select=select, resume=resume_order, reprune=reprune
-        ), state
+    def on_charge(self, charge: DirectCharge, state: ProportionalState) -> ProportionalState:
+        return replace(
+            state,
+            last_charge_record_id=_charge_cursor(
+                charge, state.last_charge_record_id, _quotas(state.tenants)
+            ),
+        )
+
+
+def equal_cap_shares(
+    draws: Sequence[TenantDraw], quotas: Mapping[str, int], need_w: int
+) -> dict[str, Fraction]:
+    """Each tenant's overage above one common cap per quota GPU, ``max(draw_u - L *
+    quota_u, 0)``, at the level ``L >= 0`` where the overages sum to ``need_w``; every draw
+    when the need meets their total. Exact: the level is found over the tenants in
+    descending draw per quota GPU, the order in which they rise above it."""
+    common._require_int("need_w", need_w)
+    total = sum(row.draw_w for row in draws)
+    if need_w >= total:
+        return {row.tenant: Fraction(row.draw_w) for row in draws}
+    ranked = sorted(draws, key=lambda row: (-Fraction(row.draw_w, quotas[row.tenant]), row.tenant))
+    level = Fraction(0)
+    draw_sum = quota_sum = 0
+    for index, row in enumerate(ranked):
+        draw_sum += row.draw_w
+        quota_sum += quotas[row.tenant]
+        level = Fraction(draw_sum - need_w, quota_sum)
+        following = ranked[index + 1] if index + 1 < len(ranked) else None
+        if following is None or level >= Fraction(following.draw_w, quotas[following.tenant]):
+            break
+    return {
+        row.tenant: max(Fraction(row.draw_w) - level * quotas[row.tenant], Fraction(0))
+        for row in draws
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class EqualCapByEntitlement:
+    """Carbon Responder's B1 (Eq. 9) and HyPP's PropR1, with entitlement = quota.
+
+    Every tenant is capped at the same draw per quota GPU, at the level where the overage
+    above that cap meets the event's need, so tenant u owes ``max(draw_u - L * quota_u, 0)``
+    and a tenant drawing below the level owes nothing. The owed shares then split as in
+    per-event proportional: greedy rank within the tenant, overshoot carried to the next
+    tenant, tenant-local prune, an unpruned tail sweep and victims held until the event
+    ends. No memory across events. Tenants shed in descending draw per quota GPU, ties by
+    the event's seeded order (``event_orders``), else tenant bytes."""
+
+    config: FairDRConfig
+    event_orders: tuple[EventOrder, ...] | None = None
+
+    def __post_init__(self) -> None:
+        if self.event_orders is not None:
+            _validate_event_orders(self.event_orders)
+
+    @property
+    def name(self) -> str:
+        return "equal-cap"
+
+    def init_state(self, tenants: Sequence[TenantSpec]) -> ProportionalState:
+        table = _tenant_table(tenants)
+        if self.event_orders is not None:
+            _check_event_orders(self.event_orders, table)
+        return ProportionalState(table, None, (), False, None, ())
+
+    def _draws(
+        self, view: ClusterView, event_id: int, quotas: Mapping[str, int]
+    ) -> tuple[TenantDraw, ...]:
+        """Tenants with positive draw, highest draw per quota GPU first, then the event's
+        tie order."""
+        tie = _tie_rank(self.event_orders, event_id)
+        rows = [TenantDraw(tenant, draw) for tenant, draw in _tenant_draws(view).items()]
+        rows.sort(key=lambda row: (-Fraction(row.draw_w, quotas[row.tenant]), tie(row.tenant)))
+        return tuple(rows)
+
+    def _split(
+        self,
+        view: ClusterView,
+        state: ProportionalState,
+        draws: tuple[TenantDraw, ...],
+        pool: tuple[int, ...],
+        target_w: int,
+        deadline_ms: int,
+    ) -> tuple[int, ...]:
+        quotas = _quotas(state.tenants)
+
+        def shares_of(need_w: int) -> dict[str, Fraction]:
+            return equal_cap_shares(draws, quotas, need_w)
+
+        return _share_split(
+            self.config,
+            view,
+            draws,
+            shares_of,
+            pool,
+            target_w,
+            deadline_ms,
+            state.prediction_fallback,
+        )
+
+    def on_signal(
+        self, view: ClusterView, event: CurtailmentEvent, state: ProportionalState
+    ) -> tuple[list[Action], ProportionalState]:
+        state = _observe(view, state, self.config)
+        view = replace(view, active_event=event, announced_target_w=event.target_w)
+        draws = self._draws(view, event.event_id, _quotas(state.tenants))
+        state = replace(state, event_id=event.event_id, draws=draws)
+        selected = self._split(
+            view, state, draws, _candidates(view), event.target_w, event.start_ms
+        )
+        return [Pause(job_id) for job_id in selected], state
+
+    def on_headroom(
+        self, view: ClusterView, state: ProportionalState
+    ) -> tuple[list[Action], ProportionalState]:
+        state = _observe(view, state, self.config)
+        event = view.active_event
+        if event is None:
+            draws: tuple[TenantDraw, ...] = ()
+        elif state.event_id == event.event_id:
+            draws = state.draws
+        else:
+            draws = self._draws(view, event.event_id, _quotas(state.tenants))
+
+        def select(
+            current: ClusterView, pool: tuple[int, ...], target_w: int, deadline_ms: int
+        ) -> tuple[int, ...]:
+            return self._split(current, state, draws, pool, target_w, deadline_ms)
+
+        return _held_headroom(view, select), state
 
     def on_charge(self, charge: DirectCharge, state: ProportionalState) -> ProportionalState:
         return replace(

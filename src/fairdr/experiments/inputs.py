@@ -98,5 +98,10 @@ def build_policy(
             return baselines.AstraeaStyle()
         case "round-robin-burden":
             return baselines.RoundRobinBurden()
+        case "equal-cap":
+            return baselines.EqualCapByEntitlement(
+                scoring,
+                event_tenant_orders(root_seed, names, (event.event_id for event in events)),
+            )
         case "fixed-priority":
             return baselines.FixedPriority(tenant_tiers(root_seed, names))
