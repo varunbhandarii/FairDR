@@ -26,7 +26,7 @@ from fairdr.config import RunConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, WaitingRecord
 from fairdr.metrics.attribution import (
     Window,
     charges_after_window_gpu_ms,
@@ -38,6 +38,7 @@ from fairdr.metrics.attribution import (
 )
 from fairdr.metrics.core import WINDOW_MS, all_charges
 from fairdr.metrics.placebo import HOLD_MS, HOLD_OFFSET_MAX_MS, HOLD_OFFSET_STEP_MS, PLACEBO_K
+from fairdr.metrics.window import waiting_records
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import (
     DirectCharge,
@@ -76,6 +77,8 @@ class AttributionResult:
     ``attributions`` is sorted by (event notice order, job ID). ``records``,
     ``observations`` and ``final_digest`` are the curtailed run's, read at ``H``.
     ``window_ms`` is ``W`` and ``placebo_k`` the most placebo branches per event.
+    ``waiting`` holds each event's per-tenant waiting-GPU step functions over its window
+    in both branches (``fairdr.metrics.window``).
     """
 
     window_ms: int
@@ -86,6 +89,7 @@ class AttributionResult:
     observations: tuple[JobObservation, ...]
     final_digest: bytes
     placebos: tuple[PlaceboRecord, ...] = ()
+    waiting: tuple[WaitingRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +215,7 @@ def run_attribution(
 
     observed: dict[int, tuple[JobObservation, ...]] = {}
     carried: dict[int, tuple[DirectCharge, ...]] = {}
+    waiting: list[WaitingRecord] = []
     digests: dict[int, bytes] = {}
     counts: dict[int, tuple[tuple[str, int], ...]] = {}
     placebo_digests: dict[int, tuple[bytes, ...]] = {}
@@ -227,9 +232,24 @@ def run_attribution(
             placebo_records.extend(records)
         engine.run_until(branch, window.end_ms)
         observed[window.event_id] = engine.observe_jobs(branch)
-        carried[window.event_id] = _inside(
-            all_charges(engine.records(branch), observed[window.event_id]), window
-        )
+        branch_records = engine.records(branch)
+        branch_charges = all_charges(branch_records, observed[window.event_id])
+        carried[window.event_id] = _inside(branch_charges, window)
+        for name, transitions, ledger in (
+            ("curtailed", log.transitions, charges),
+            ("counterfactual", branch_records.transitions, branch_charges),
+        ):
+            waiting.extend(
+                waiting_records(
+                    window.event_id,
+                    name,
+                    inputs.jobs,
+                    transitions,
+                    ledger,
+                    window.cut_ms,
+                    window.end_ms,
+                )
+            )
         digests[window.event_id] = engine.digest(branch)
 
     results: list[EventWindowResult] = []
@@ -264,6 +284,7 @@ def run_attribution(
         observations,
         engine.digest(sim),
         tuple(placebo_records),
+        tuple(waiting),
     )
 
 

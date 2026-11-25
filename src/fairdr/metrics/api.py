@@ -40,6 +40,23 @@ class PlaceboRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class WaitingRecord:
+    """One step of a tenant's waiting GPUs in one branch of an event's window.
+
+    ``waiting_gpus`` holds from ``time_ms`` to the tenant's next row; ``rollback_gpu_ms`` is
+    the lost service (GPU-ms) of rollbacks at exactly ``time_ms``. ``branch`` is
+    ``curtailed`` or ``counterfactual``.
+    """
+
+    event_id: int
+    branch: str
+    tenant: str
+    time_ms: int
+    waiting_gpus: int
+    rollback_gpu_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class TenantMetrics:
     """One tenant's exported row.
 
