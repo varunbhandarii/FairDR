@@ -244,7 +244,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "numpy", specifier = ">=2.2,<3" },
-    { name = "ortools", specifier = ">=9.15.6755" },
+    { name = "ortools", specifier = ">=9.15,<10" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pyyaml", specifier = ">=6.0.2,<7" },
 ]
