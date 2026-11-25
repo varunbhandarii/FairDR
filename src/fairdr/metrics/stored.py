@@ -3,6 +3,10 @@
 A run directory holds ``manifest.json`` and the raw CSV files of the run-output record
 one column per dataclass field, integers in decimal, optional values blank, enums
 by their closed values, and nested records as compact JSON. Any deviation raises.
+
+A run exported with forked attribution (manifest ``attribution.status`` = ``provided``)
+also holds ``attributions.csv``, ``placebos.csv`` and ``windows.csv``; they are loaded
+into ``StoredRun.attribution`` and must all be present.
 """
 
 import csv
@@ -12,6 +16,8 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.metrics.attribution import Window
 from fairdr.model.records import (
     CapViolation,
     DirectCharge,
@@ -105,6 +111,96 @@ _OBSERVATION: dict[str, Parser] = {
 }
 
 
+_ATTRIBUTION: dict[str, Parser] = {
+    field.name: (str if field.name == "tenant" else _int) for field in fields(AttributionRecord)
+}
+_PLACEBO: dict[str, Parser] = {
+    field.name: (str if field.name == "tenant" else _int) for field in fields(PlaceboRecord)
+}
+
+
+def _flag(text: str) -> bool:
+    if text not in ("true", "false"):
+        raise ValueError(f"Expected true or false, got {text!r}")
+    return text == "true"
+
+
+def _digest(text: str) -> str:
+    if len(text) != 64 or any(char not in "0123456789abcdef" for char in text):
+        raise ValueError(f"Invalid digest {text!r}")
+    return text
+
+
+def _pairs(text: str) -> tuple[tuple[str, int], ...]:
+    value = json.loads(text)
+    if not isinstance(value, dict) or not all(
+        isinstance(name, str) and type(count) is int and count >= 0 for name, count in value.items()
+    ):
+        raise ValueError(f"Invalid eligible pairs {text!r}")
+    return tuple(sorted(value.items(), key=lambda item: item[0].encode("utf-8")))
+
+
+def _digests(text: str) -> tuple[str, ...]:
+    value = json.loads(text)
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ValueError(f"Invalid placebo digests {text!r}")
+    return tuple(_digest(item) for item in value)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredWindow:
+    """One exported attribution window with its checks and branch digests."""
+
+    window: Window
+    after_window_gpu_ms: int
+    counterfactual_digest: str
+    eligible_pairs: tuple[tuple[str, int], ...]
+    placebo_digests: tuple[str, ...]
+
+
+def _window(
+    *,
+    event_id: int,
+    cut_ms: int,
+    window_end_ms: int,
+    clipped: bool,
+    after_window_gpu_ms: int,
+    counterfactual_digest: str,
+    eligible_pairs: tuple[tuple[str, int], ...],
+    placebo_digests: tuple[str, ...],
+) -> StoredWindow:
+    return StoredWindow(
+        Window(event_id, cut_ms, window_end_ms, clipped),
+        after_window_gpu_ms,
+        counterfactual_digest,
+        eligible_pairs,
+        placebo_digests,
+    )
+
+
+_WINDOW: dict[str, Parser] = {
+    "event_id": _int,
+    "cut_ms": _int,
+    "window_end_ms": _int,
+    "clipped": _flag,
+    "after_window_gpu_ms": _int,
+    "counterfactual_digest": _digest,
+    "eligible_pairs": _pairs,
+    "placebo_digests": _digests,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class StoredAttribution:
+    """A run's exported forked attribution: settings, windows, rows and placebos."""
+
+    window_ms: int
+    placebo_k: int
+    windows: tuple[StoredWindow, ...]
+    attributions: tuple[AttributionRecord, ...]
+    placebos: tuple[PlaceboRecord, ...]
+
+
 def _read[T](
     path: Path, record_type: Callable[..., T], parsers: dict[str, Parser]
 ) -> tuple[T, ...]:
@@ -133,6 +229,7 @@ class StoredRun:
     manifest: dict[str, Any]
     records: SimRecords
     observations: tuple[JobObservation, ...]
+    attribution: StoredAttribution | None = None
 
     @property
     def configuration(self) -> dict[str, Any]:
@@ -163,7 +260,25 @@ def load_run(path: Path) -> StoredRun:
     if manifest.get("cap_violation_count") != len(records.violations):
         raise ValueError(f"{path}: manifest violation count disagrees with violations.csv")
     observations = _read(path / "observations.csv", JobObservation, _OBSERVATION)
-    return StoredRun(path, manifest, records, observations)
+    return StoredRun(path, manifest, records, observations, _attribution(path, manifest))
+
+
+def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | None:
+    settings = manifest.get("attribution", {"status": "not_computed"})
+    if not isinstance(settings, dict) or settings.get("status") not in ("provided", "not_computed"):
+        raise ValueError(f"{path}: invalid attribution settings in the manifest")
+    if settings["status"] == "not_computed":
+        return None
+    window_ms, placebo_k = settings.get("window_ms"), settings.get("placebo_k")
+    if type(window_ms) is not int or type(placebo_k) is not int:
+        raise ValueError(f"{path}: attribution settings need integer window_ms and placebo_k")
+    return StoredAttribution(
+        window_ms,
+        placebo_k,
+        _read(path / "windows.csv", _window, _WINDOW),
+        _read(path / "attributions.csv", AttributionRecord, _ATTRIBUTION),
+        _read(path / "placebos.csv", PlaceboRecord, _PLACEBO),
+    )
 
 
 def load_runs(root: Path) -> tuple[StoredRun, ...]:
