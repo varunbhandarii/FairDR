@@ -1,0 +1,3 @@
+tenant,quota_gpus,direct_gpu_ms,direct_per_quota_ms,ledger_gpu_ms,ledger_debt_ms
+A,16,110040000,6877500,110040000,6877500
+B,8,0,0,0,0

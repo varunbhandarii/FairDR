@@ -174,4 +174,14 @@ TOY2_POLICIES = (
 )
 """Toy 2's listed policies: eta 0 and 0.1 keep pausing A; eta 1 switches to B at E2."""
 
-TOYS = {"toy1": (toy1, TOY1_POLICIES), "toy2": (toy2, TOY2_POLICIES)}
+TOY3_POLICIES = (
+    ToyPolicy("throughput-greedy", "throughput-greedy", _scoring("0")),
+    ToyPolicy("fairdr-eta-1", "fairdr", _scoring("1")),
+)
+"""Toy 3's listed policies. Every compliant plan contains J1, so all select it at both events."""
+
+TOYS = {
+    "toy1": (toy1, TOY1_POLICIES),
+    "toy2": (toy2, TOY2_POLICIES),
+    "toy3": (toy3, TOY3_POLICIES),
+}

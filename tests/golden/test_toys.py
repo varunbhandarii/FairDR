@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from fairdr.core.engine import EngineInputs, create_sim, observe_jobs, records, run_until
+from fairdr.experiments.attribution import AttributionResult, run_attribution
 from fairdr.metrics.core import (
     RunMetrics,
     all_charges,
@@ -22,13 +23,16 @@ from fairdr.metrics.core import (
     power_changes,
     run_metrics,
 )
+from fairdr.metrics.placebo import tenant_tests
 from fairdr.model.records import DirectCharge, JobObservation, SimRecords, TransitionKind
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.baselines import ThroughputGreedy
 from fairdr.policies.fairdr import FairDR
-from tests.fixtures.toys import TOYS, ToyPolicy
+from tests.fixtures.toys import MINUTE_MS, TOYS, ToyPolicy
 
 GOLDEN = Path(__file__).parent
+TOY_WINDOW_MS = 720 * MINUTE_MS
+"""The toys' attribution window ``W``; placebo picks use root seed 0."""
 CASES = [
     pytest.param(toy, policy, id=f"{toy}/{policy.label}")
     for toy, (_, policies) in TOYS.items()
@@ -237,6 +241,89 @@ def test_toy_reproduces_the_golden_files(toy: str, policy: ToyPolicy) -> None:
     assert _metric_values(metrics) == expected
 
 
+def _attribute(
+    toy: str, policy: ToyPolicy, placebos: int
+) -> tuple[EngineInputs, AttributionResult]:
+    inputs = TOYS[toy][0]()
+    result = run_attribution(
+        inputs, _policy(policy), window_ms=TOY_WINDOW_MS, placebos=placebos, root_seed=0
+    )
+    return inputs, result
+
+
+@pytest.mark.parametrize(("toy", "policy"), CASES)
+def test_toy_reproduces_the_attribution_oracle(toy: str, policy: ToyPolicy) -> None:
+    _, result = _attribute(toy, policy, placebos=0)
+    _assert_rows(
+        GOLDEN / toy / policy.label / "attribution.csv",
+        (
+            "event_id",
+            "job_id",
+            "window_end_ms",
+            "attributed_ms",
+            "direct_ms",
+            "indirect_ms",
+            "residual_ms",
+        ),
+        [
+            tuple(
+                str(value)
+                for value in (
+                    r.event_id,
+                    r.job_id,
+                    r.window_end_ms,
+                    r.attributed_ms,
+                    r.direct_ms,
+                    r.indirect_ms,
+                    r.residual_ms,
+                )
+            )
+            for r in result.attributions
+        ],
+    )
+
+
+@pytest.mark.parametrize(("toy", "policy"), CASES)
+def test_toy_reproduces_the_placebo_floors(toy: str, policy: ToyPolicy) -> None:
+    inputs, result = _attribute(toy, policy, placebos=19)
+    pairs = {
+        (item.window.event_id, tenant): count
+        for item in result.windows
+        for tenant, count in item.eligible_pairs
+    }
+    tests = tenant_tests(
+        inputs.jobs,
+        inputs.tenants,
+        tuple(item.window for item in result.windows),
+        result.attributions,
+        result.placebos,
+    )
+    _assert_rows(
+        GOLDEN / toy / policy.label / "floors.csv",
+        (
+            "event_id",
+            "tenant",
+            "eligible_pairs",
+            "placebo_count",
+            "floor_gpu_ms",
+            "testable",
+            "gated_in",
+        ),
+        [
+            (
+                str(test.event_id),
+                test.tenant,
+                str(pairs[(test.event_id, test.tenant)]),
+                str(test.placebo_count),
+                "" if test.floor_gpu_ms is None else str(test.floor_gpu_ms),
+                str(test.testable).lower(),
+                str(test.gated_in).lower(),
+            )
+            for test in tests
+        ],
+    )
+
+
 def test_every_golden_folder_has_a_case() -> None:
     folders = {f"{path.parent.name}/{path.name}" for path in GOLDEN.glob("*/*") if path.is_dir()}
     assert folders == {case.id for case in CASES}
@@ -248,4 +335,6 @@ def test_every_golden_folder_has_a_case() -> None:
             "outcomes.csv",
             "tenants.csv",
             "metrics.csv",
+            "attribution.csv",
+            "floors.csv",
         }
