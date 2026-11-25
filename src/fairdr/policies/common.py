@@ -21,6 +21,7 @@ from fairdr.policies.api import (
     Pause,
     Resume,
 )
+from fairdr.policies.backfill import easy_reservation, scheduler_estimate
 
 RANK_DIGITS = 24
 """Significant digits kept when ranking scores; ties then break on (tenant bytes, job_id)."""
@@ -414,12 +415,57 @@ def _blocked_head(job: JobView, view: ClusterView, deadline_ms: int) -> JobView 
             head.gpus, head.job_id, nodes, selected, set(), view.drain_empty_nodes
         )
         if chosen is None:
-            return None
+            return _backfill_candidate(job, view, head, queued, nodes, selected, deadline_ms)
         placement = tuple((node.node_id, slot) for node, slots, _ in chosen for slot in slots)
     admitted = projected_admission_w(
         view, head.job_id, placement, deadline_ms=deadline_ms, selection=(job.job_id,)
     )
     return head if admitted > cap else None
+
+
+def _backfill_candidate(
+    job: JobView,
+    view: ClusterView,
+    head: JobView,
+    queued: Sequence[JobView],
+    nodes: Sequence[NodeView],
+    selected: set[int],
+    deadline_ms: int,
+) -> JobView | None:
+    """Under EASY dispatch, the first later queued job that would backfill behind a head
+    blocked for resources if power allowed: it fits on ON nodes now (with the candidate
+    paused) and does not delay the head's reservation. It is returned when its admission,
+    priced like any other, fails the cap. A DEFERRED head stops its tenant's backfill."""
+    cap = _projection_target(view, deadline_ms)
+    if view.dispatch != "easy" or head.state is not JobState.QUEUED or cap is None:
+        return None
+    reservation = easy_reservation(view, head.job_id, (job.job_id,))
+    if reservation is None:
+        return None
+    start, reserved = reservation
+    later = sorted(
+        (
+            entry
+            for entry in queued
+            if entry.job_id != head.job_id and entry.state is JobState.QUEUED
+        ),
+        key=lambda entry: (entry.submit_ms, entry.job_id),
+    )
+    for candidate in later:
+        chosen = _head_placement(candidate.gpus, candidate.job_id, nodes, selected, set(), False)
+        if chosen is None:
+            continue
+        placement = tuple((node.node_id, slot) for node, slots, _ in chosen for slot in slots)
+        estimate = scheduler_estimate(candidate.scheduler_estimate_ms)
+        if any(node_id in reserved for node_id, _ in placement) and (
+            view.now_ms + estimate > start
+        ):
+            continue
+        admitted = projected_admission_w(
+            view, candidate.job_id, placement, deadline_ms=deadline_ms, selection=(job.job_id,)
+        )
+        return candidate if admitted > cap else None
+    return None
 
 
 def _head_placement(

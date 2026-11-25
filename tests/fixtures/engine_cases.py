@@ -2,10 +2,12 @@
 
 from dataclasses import dataclass
 
-from fairdr.core.engine import EngineInputs
+from fairdr.core import engine
+from fairdr.core.engine import EngineInputs, Sim
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
 from fairdr.policies.api import Action, ClusterView, Resume
+from fairdr.policies.backfill import easy_reservation
 
 MINUTE = 60_000
 
@@ -104,3 +106,19 @@ class Scripted:
 
     def on_charge(self, charge: DirectCharge, state: frozenset[str]) -> frozenset[str]:
         return state
+
+
+def assert_reservations_match(sim: Sim) -> None:
+    """Every tenant head blocked for resources gets the same EASY reservation from the
+    engine's columns and from the policy view (the view carries no diagnostic holds)."""
+    view = engine._view(sim)
+    for tenant in sorted(sim._tenant_waiting):
+        head = engine._waiting_head(sim, tenant)
+        if (
+            head is None
+            or engine._state(sim, head) is not JobState.QUEUED
+            or engine._placement(sim, head) is not None
+            or sim._jobs[head].job_id in sim._wake_jobs
+        ):
+            continue
+        assert engine._head_reservation(sim, head) == easy_reservation(view, sim._jobs[head].job_id)

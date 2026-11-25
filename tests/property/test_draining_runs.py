@@ -26,6 +26,7 @@ from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
 from fairdr.policies.api import Action, CancelPause, ClusterView, Defer, Pause, Resume
 from fairdr.policies.common import projected_admission_w
+from tests.fixtures.engine_cases import assert_reservations_match
 
 ALLOCATED = (JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING)
 
@@ -175,3 +176,5 @@ def test_draining_runs_keep_invariants_and_the_shared_guard(
             run_until(sim, boundary)
         check(sim)
         _guard_matches_shared_preview(sim)
+        if inputs.dispatch == "easy":
+            assert_reservations_match(sim)
