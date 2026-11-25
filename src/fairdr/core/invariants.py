@@ -11,7 +11,18 @@ from collections.abc import Iterable
 
 import numpy as np
 
-from fairdr.core.engine import _ALLOCATED, Sim, _node_power_raw, _power, _state
+from fairdr.core.engine import (
+    _ALLOCATED,
+    Sim,
+    _accrue_all,
+    _compute_placement,
+    _compute_wake_reservation,
+    _node_power_raw,
+    _placement,
+    _power,
+    _state,
+    _wake_reservation,
+)
 from fairdr.model.records import (
     Allocation,
     JobState,
@@ -31,6 +42,7 @@ _NODE_AFTER = {
 
 def check(sim: Sim) -> None:
     """Assert allocation, work, clock, record, reservation and power conservation invariants."""
+    _accrue_all(sim)
     assert 0 <= sim.now_ms <= sim.inputs.horizon_ms
     assert type(sim.now_ms) is int
     arrays = [value for value in sim.__dict__.values() if isinstance(value, np.ndarray)]
@@ -82,6 +94,16 @@ def check(sim: Sim) -> None:
         (sim._live_jobs, set(JobState) - {JobState.NOT_ARRIVED, JobState.DONE}),
     ):
         assert members == {i for i in range(len(sim._jobs)) if _state(sim, i) in states}
+    allocated_gpus = dict.fromkeys(sim._allocated_gpus, 0)
+    for index in sim._allocated_jobs:
+        allocated_gpus[sim._jobs[index].tenant] += sim._jobs[index].gpus
+        assert int(sim._accrued_until[index]) == sim.now_ms
+    assert allocated_gpus == sim._allocated_gpus
+    # Memoized placements and wake reservations equal a fresh computation.
+    for index in sorted(sim._live_jobs - sim._allocated_jobs):
+        assert _placement(sim, index) == _compute_placement(sim, index)
+        if sim.inputs.power.drain_empty_nodes:
+            assert _wake_reservation(sim, index) == _compute_wake_reservation(sim, index)
     actual_nodes = [_node_power_raw(sim, index) for index in range(len(sim._nodes))]
     reserved_nodes = [_node_power_raw(sim, index, True) for index in range(len(sim._nodes))]
     assert actual_nodes == [int(value) for value in sim._node_actual_w]
