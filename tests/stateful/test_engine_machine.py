@@ -81,6 +81,9 @@ BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "equal-cap": lambda inputs: baselines.EqualCapByEntitlement(CONFIG, _orders(inputs)),
     "random-victim": lambda inputs: baselines.RandomVictim(_orders(inputs)),
     "themis-style": lambda inputs: baselines.ThemisStyle(CONFIG),
+    "hypp-no-memory": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "none", 360 * MINUTE),
+    "hypp-daily-reset": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "day", 360 * MINUTE),
+    "hypp-decayed": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "decay", 360 * MINUTE),
 }
 
 

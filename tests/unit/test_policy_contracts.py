@@ -44,6 +44,12 @@ def test_every_policy_satisfies_the_protocol_and_has_a_config_name() -> None:
     policies.append(random_victim)
     themis_style: CurtailmentPolicy[ChargeCursorState] = ThemisStyle(scoring)
     policies.append(themis_style)
+    hypp_no_memory: CurtailmentPolicy[HyPPState] = HyPPCumulativeWatts(scoring, "none")
+    policies.append(hypp_no_memory)
+    hypp_daily_reset: CurtailmentPolicy[HyPPState] = HyPPCumulativeWatts(scoring, "day")
+    policies.append(hypp_daily_reset)
+    hypp_decayed: CurtailmentPolicy[HyPPState] = HyPPCumulativeWatts(scoring, "decay")
+    policies.append(hypp_decayed)
     names = [p.name for p in policies]
     assert sorted(names) == sorted(get_args(PolicyName.__value__))
 

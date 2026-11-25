@@ -109,5 +109,11 @@ def build_policy(
             )
         case "themis-style":
             return baselines.ThemisStyle(scoring)
+        case "hypp-no-memory":
+            return baselines.HyPPCumulativeWatts(scoring, "none")
+        case "hypp-daily-reset":
+            return baselines.HyPPCumulativeWatts(scoring, "day")
+        case "hypp-decayed":
+            return baselines.HyPPCumulativeWatts(scoring, "decay")
         case "fixed-priority":
             return baselines.FixedPriority(tenant_tiers(root_seed, names))

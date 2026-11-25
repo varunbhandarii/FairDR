@@ -94,6 +94,9 @@ def test_builder_preserves_model_options_for_engine_capability_validation() -> N
         "equal-cap",
         "random-victim",
         "themis-style",
+        "hypp-no-memory",
+        "hypp-daily-reset",
+        "hypp-decayed",
     ],
 )
 def test_policy_factory_selects_existing_configured_class(name: str) -> None:

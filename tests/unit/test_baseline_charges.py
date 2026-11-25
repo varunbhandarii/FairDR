@@ -29,6 +29,9 @@ BASELINES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "equal-cap": lambda: baselines.EqualCapByEntitlement(SCORING),
     "random-victim": lambda: baselines.RandomVictim(event_tenant_orders(0, ("A", "B", "b"), ())),
     "themis-style": lambda: baselines.ThemisStyle(SCORING),
+    "hypp-no-memory": lambda: baselines.HyPPCumulativeWatts(SCORING, "none"),
+    "hypp-daily-reset": lambda: baselines.HyPPCumulativeWatts(SCORING, "day"),
+    "hypp-decayed": lambda: baselines.HyPPCumulativeWatts(SCORING, "decay"),
 }
 
 
