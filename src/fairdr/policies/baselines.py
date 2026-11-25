@@ -8,6 +8,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 from fairdr.config import FairDRConfig
+from fairdr.metrics.fairshare import ideal_finish_ms
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
 from fairdr.model.records import DirectCharge, JobState
 from fairdr.policies import common
@@ -1154,11 +1155,12 @@ class ThemisStyle:
     ``rho_u = sum_j g_j * T_sh_j / sum_j g_j * T_id_j`` over its live jobs, where
     ``T_sh_j`` is the wall time since submission plus the predicted remaining service, plus
     the job's estimated pause delay if it is paused for the event (or already planned to
-    be), and ``T_id_j`` is Themis's ideal finish time on a 1/N share of the tenant's
-    partition: ``max(predicted service, floor) * max(1, g_j * N_u / quota_u)``. N_u is the
-    tenant's live job count, the online stand-in for the average contention Themis uses;
-    the 1/N-share reference in the metrics needs the whole workload and is not visible to
-    a policy.
+    be), and ``T_id_j`` is the ideal duration on a 1/N share of the tenant's partition,
+    ``fairdr.metrics.fairshare.ideal_finish_ms(0, max(predicted service, floor), D_u /
+    quota_u)`` with D_u the GPUs demanded by the tenant's live jobs: the scheduler-
+    independent reference's own formula, with the demand at the decision standing in for
+    its time average over each job's life, which needs the whole workload. With equal job
+    sizes this is Themis's ``max(1, N * g / quota)``.
 
     Selection is greedy min-max: each pick is the positive-relief candidate whose pause
     leaves the smallest maximum ratio over tenants, then the smallest ratio for its own
@@ -1189,29 +1191,31 @@ class ThemisStyle:
         view: ClusterView,
         quotas: Mapping[str, int],
         delays: Mapping[int, int],
-    ) -> tuple[dict[str, tuple[int, int]], dict[str, Fraction]]:
-        """Each tenant's (sum g * T_sh, sum g * T_id) without further pauses, as an exact
-        numerator and denominator over a common factor, and its ratio. ``delays`` holds the
-        jobs already planned to pause, with their estimated delays."""
+    ) -> tuple[dict[str, tuple[int, Fraction]], dict[str, Fraction]]:
+        """Each tenant's sum g * T_sh (integer ms) and sum g * T_id (exact) without further
+        pauses, and its ratio. ``delays`` holds the jobs already planned to pause, with
+        their estimated delays."""
         floor = self.config.slowdown_floor_ms
         live: dict[str, list[JobView]] = {}
         for job in view.jobs:
             live.setdefault(job.tenant, []).append(job)
-        parts: dict[str, tuple[int, int]] = {}
+        parts: dict[str, tuple[int, Fraction]] = {}
         for tenant, jobs in live.items():
-            count, quota = len(jobs), quotas[tenant]
+            contention = Fraction(sum(job.gpus for job in jobs), quotas[tenant])
             shared = sum(
                 job.gpus
                 * (view.now_ms - job.submit_ms + job.est_remaining_ms + delays.get(job.job_id, 0))
                 for job in jobs
             )
-            # T_id carries the factor max(quota, g * N) / quota; scale both sides by quota.
             ideal = sum(
-                job.gpus * max(job.predicted_service_ms, floor) * max(quota, job.gpus * count)
-                for job in jobs
+                (
+                    job.gpus * ideal_finish_ms(0, max(job.predicted_service_ms, floor), contention)
+                    for job in jobs
+                ),
+                Fraction(0),
             )
-            parts[tenant] = (shared * quota, ideal)
-        return parts, {tenant: Fraction(*parts[tenant]) for tenant in parts}
+            parts[tenant] = (shared, ideal)
+        return parts, {tenant: shared / ideal for tenant, (shared, ideal) in parts.items()}
 
     def _select(
         self, view: ClusterView, state: ChargeCursorState, target_w: int, deadline_ms: int
@@ -1250,14 +1254,11 @@ class ThemisStyle:
                     for job_id in pool
                     if job_id not in taken and allowed(jobs[job_id].tenant)
                 ]
-                current = {tenant: Fraction(shared[tenant], parts[tenant][1]) for tenant in parts}
+                current = {tenant: shared[tenant] / parts[tenant][1] for tenant in parts}
                 best: tuple[tuple[Fraction, Fraction, int, bytes, int], int] | None = None
                 for job_id, relief in _positive(projection, selected, options):
                     job = jobs[job_id]
-                    mine = Fraction(
-                        shared[job.tenant] + job.gpus * delay[job_id] * quotas[job.tenant],
-                        parts[job.tenant][1],
-                    )
+                    mine = (shared[job.tenant] + job.gpus * delay[job_id]) / parts[job.tenant][1]
                     others = max(
                         (ratio for tenant, ratio in current.items() if tenant != job.tenant),
                         default=Fraction(0),
@@ -1269,7 +1270,7 @@ class ThemisStyle:
                     break
                 chosen = jobs[best[1]]
                 selected.append(chosen.job_id)
-                shared[chosen.tenant] += chosen.gpus * delay[chosen.job_id] * quotas[chosen.tenant]
+                shared[chosen.tenant] += chosen.gpus * delay[chosen.job_id]
         return common.prune(
             view, selected, target_w=target_w, deadline_ms=deadline_ms, projection=projection
         )

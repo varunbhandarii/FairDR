@@ -2,7 +2,7 @@
 
 Expected values are derived by hand: rho_u = sum g * T_sh / sum g * T_id over the tenant's
 live jobs, T_sh = now - submit + remaining (+ the pause delay), T_id = max(service, floor)
-* max(1, g * N_u / quota_u).
+* max(1, D_u / quota_u) with D_u the GPUs of the tenant's live jobs.
 """
 
 from dataclasses import replace
@@ -52,11 +52,11 @@ def test_th2_the_worst_off_tenant_is_protected_from_a_cheaper_pause() -> None:
 
 
 def test_ratios_scale_the_ideal_by_the_tenants_contention() -> None:
-    # Tenant A, quota 8, three 4-GPU jobs (one queued): N = 3, so each T_id is
-    # 120 * max(1, 4 * 3 / 8) = 180 min. At minute 40 with 20 min of progress each running
+    # Tenant A, quota 8, three 4-GPU jobs (one queued): D = 12, so each T_id is
+    # 120 * max(1, 12 / 8) = 180 min. At minute 40 with 20 min of progress each running
     # job has T_sh = 40 + 100 = 140; the queued job 40 + 120 = 160. rho_A = (140 + 140 +
     # 160) * 4 / (3 * 180 * 4) = 440/540 = 22/27. B's single 2-GPU job: T_sh = 40 + 30 = 70
-    # against 60, so 7/6.
+    # against 60 (D = 2 < 8), so 7/6.
     drafts = [
         JobDraft(1, "A", 4, predicted_service_ms=120 * MINUTE, progress_ms=20 * MINUTE),
         JobDraft(2, "A", 4, predicted_service_ms=120 * MINUTE, progress_ms=20 * MINUTE),
