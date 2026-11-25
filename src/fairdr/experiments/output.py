@@ -12,8 +12,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 
+from fairdr.experiments.attribution import AttributionResult
 from fairdr.experiments.single import RunResult
-from fairdr.metrics.api import TenantMetrics
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, TenantMetrics
 from fairdr.model.records import CapViolation, DirectCharge, JobObservation, TransitionRecord
 from fairdr.rng import BIT_GENERATOR, ENCODING_VERSION
 from fairdr.workload.attributes import prediction_accuracy
@@ -67,13 +68,56 @@ def _predictions(result: RunResult) -> dict[str, Any]:
     return summary
 
 
+def _windows(path: Path, attribution: AttributionResult) -> None:
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(
+            [
+                "event_id",
+                "cut_ms",
+                "window_end_ms",
+                "clipped",
+                "after_window_gpu_ms",
+                "counterfactual_digest",
+                "eligible_pairs",
+                "placebo_digests",
+            ]
+        )
+        for item in attribution.windows:
+            writer.writerow(
+                [
+                    item.window.event_id,
+                    item.window.cut_ms,
+                    item.window.end_ms,
+                    str(item.window.clipped).lower(),
+                    item.after_window_gpu_ms,
+                    item.counterfactual_digest.hex(),
+                    json.dumps(dict(item.eligible_pairs), sort_keys=True, separators=(",", ":")),
+                    json.dumps(
+                        [value.hex() for value in item.placebo_digests], separators=(",", ":")
+                    ),
+                ]
+            )
+
+
 def write_result(
     result: RunResult,
     output_root: Path,
     *,
     metrics: Sequence[TenantMetrics] | None = None,
+    attribution: AttributionResult | None = None,
 ) -> Path:
-    """Commit a complete export under the first 16 identity characters; never repair a run."""
+    """Commit a complete export under the first 16 identity characters; never repair a run.
+
+    With ``attribution``, which must come from the same run, the export adds per-event
+    attribution rows, placebo statistics and window rows with every branch digest.
+    """
+    if attribution is not None and (
+        attribution.final_digest != result.final_digest
+        or attribution.records != result.records
+        or attribution.observations != result.observations
+    ):
+        raise ValueError("The attribution belongs to a different run")
     root = output_root.resolve()
     root.mkdir(parents=True, exist_ok=True)
     destination = root / result.identity.run_id[:16]
@@ -93,6 +137,15 @@ def write_result(
         "cap_violation_count": len(result.records.violations),
         "predictions": _predictions(result),
         "metrics_status": "provided" if metrics is not None else "not_computed",
+        "attribution": (
+            {"status": "not_computed"}
+            if attribution is None
+            else {
+                "status": "provided",
+                "window_ms": attribution.window_ms,
+                "placebo_k": attribution.placebo_k,
+            }
+        ),
     }
     with TemporaryDirectory(dir=root, prefix=".export-") as temporary:
         staging = Path(temporary).resolve()
@@ -104,6 +157,10 @@ def write_result(
         _csv(staging / "observations.csv", JobObservation, result.observations)
         if metrics is not None:
             _csv(staging / "metrics.csv", TenantMetrics, metrics)
+        if attribution is not None:
+            _csv(staging / "attributions.csv", AttributionRecord, attribution.attributions)
+            _csv(staging / "placebos.csv", PlaceboRecord, attribution.placebos)
+            _windows(staging / "windows.csv", attribution)
         (staging / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n"
         )
