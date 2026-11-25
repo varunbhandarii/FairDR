@@ -4,18 +4,18 @@ For every new job of the slice (carry-over jobs excluded) that started in the re
 compares the simulated queue time (first start minus submission) with the recorded one
 (start_time minus submit_time) and reports, per tenant and pooled: the share of jobs whose
 simulated start equals the recorded start, the two-sample KS distance, the Wasserstein-1
-distance in seconds, and the p50, p90 and p99 queue-time errors in seconds.
+distance in seconds, and the p50, p90 and p99 queue-time errors in seconds. The window
+start is the slice's own: every new job's recorded submission less its ``submit_ms``.
 """
 
 import argparse
 import csv
 import zipfile
 from bisect import bisect_right
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-SAMPLE_START = datetime(2020, 9, 21)
 
 
 def _percentile(values: list[float], fraction: float) -> float:
@@ -54,19 +54,28 @@ def summarize(rows: list[tuple[float, float, bool]]) -> dict[str, float]:
     return summary
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("run", type=Path, help="Exported zero-event run folder")
-    parser.add_argument("--slice", type=Path, default=Path("data/interim/venus_top5_20200921.csv"))
-    parser.add_argument("--archive", type=Path, default=Path("data/raw/helios/data.zip"))
-    args = parser.parse_args()
+def window_start(jobs: dict[str, dict[str, str]], recorded: dict[str, dict[str, str]]) -> datetime:
+    """The slice's window start, which every new job's recorded submission must agree on."""
+    starts = {
+        datetime.strptime(recorded[job_id]["submit_time"], TIME_FORMAT)
+        - timedelta(milliseconds=int(job["submit_ms"]))
+        for job_id, job in jobs.items()
+    }
+    if len(starts) != 1:
+        raise ValueError("The slice's new jobs do not share one window start")
+    return starts.pop()
 
-    with args.slice.open(newline="", encoding="utf-8") as stream:
+
+def compare(
+    slice_path: Path, archive_path: Path, run: Path
+) -> tuple[int, dict[str, list[tuple[float, float, bool]]]]:
+    """Unstarted new jobs, and each tenant's (recorded, simulated, exact start) per new job."""
+    with slice_path.open(newline="", encoding="utf-8") as stream:
         jobs = {
             row["job_id"]: row for row in csv.DictReader(stream) if row["carry_over"] == "false"
         }
     with (
-        zipfile.ZipFile(args.archive) as archive,
+        zipfile.ZipFile(archive_path) as archive,
         archive.open("data/Venus/cluster_log.csv") as stream,
     ):
         recorded = {
@@ -74,8 +83,9 @@ def main() -> None:
             for row in csv.DictReader(line.decode("utf-8-sig") for line in stream)
             if row["job_id"] in jobs
         }
-    with (args.run / "observations.csv").open(newline="", encoding="utf-8") as stream:
+    with (run / "observations.csv").open(newline="", encoding="utf-8") as stream:
         simulated = {row["job_id"]: row for row in csv.DictReader(stream) if row["job_id"] in jobs}
+    origin = window_start(jobs, recorded)
 
     by_tenant: dict[str, list[tuple[float, float, bool]]] = {}
     unstarted = 0
@@ -88,8 +98,19 @@ def main() -> None:
         started = datetime.strptime(recorded[job_id]["start_time"], TIME_FORMAT)
         recorded_queue = (started - submitted).total_seconds()
         simulated_queue = (int(start) - int(job["submit_ms"])) / 1000
-        exact = int(start) == int((started - SAMPLE_START).total_seconds() * 1000)
+        exact = int(start) == round((started - origin).total_seconds() * 1000)
         by_tenant.setdefault(job["tenant"], []).append((recorded_queue, simulated_queue, exact))
+    return unstarted, by_tenant
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path, help="Exported zero-event run folder")
+    parser.add_argument("--slice", type=Path, default=Path("data/interim/venus_top5_20200921.csv"))
+    parser.add_argument("--archive", type=Path, default=Path("data/raw/helios/data.zip"))
+    args = parser.parse_args()
+    unstarted, by_tenant = compare(args.slice, args.archive, args.run)
+    jobs = sum(len(rows) for rows in by_tenant.values()) + unstarted
 
     columns = (
         "jobs",
@@ -100,7 +121,7 @@ def main() -> None:
         "p90_error_s",
         "p99_error_s",
     )
-    print(f"New jobs: {len(jobs)}; started in the replay: {len(jobs) - unstarted}")
+    print(f"New jobs: {jobs}; started in the replay: {jobs - unstarted}")
     print("| tenant | " + " | ".join(columns) + " |")
     print("|---" * (len(columns) + 1) + "|")
     groups = sorted(by_tenant.items(), key=lambda item: item[0].encode("utf-8"))
