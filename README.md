@@ -52,7 +52,10 @@ draw just before the event starts. The analysis reads every run under `data/resu
 must hold run folders only, and needs `--identity` to state the outcome of
 `tests/property/test_identity_runs.py` at the analysed commit. `uv run python
 scripts/replay_fidelity.py data/results/<reference run>` compares a reference replay's queue
-times with the recorded trace, per tenant.
+times with the recorded trace, per tenant. `uv run python scripts/replay_fidelity_report.py
+<run> --slice <slice>` adds the 11 to 22 September window, zero-wait shares, mean JCT error and
+hourly utilization against the same jobs' recorded busy GPUs; with `--against <run>` it
+measures the distance between two runs, such as an input-shaking noise floor.
 
 The supported model requires draining disabled, periodic checkpoint interval `null` and zero
 resume ramp; the driver rejects other options. It binds the supplied calendar into the
