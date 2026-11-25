@@ -38,11 +38,19 @@ RAW = Path("data/raw/helios")
 OUTPUT = Path("configs/scenarios")
 GPUS_PER_NODE = 8
 TAIL = timedelta(days=1)
-SETTINGS: dict[str, Any] = {
+FEASIBILITY: dict[str, Any] = {
     "power": {"drain_empty_nodes": False},
     "checkpoint": {"interval_ms": None},
     "policy": {"name": "throughput-greedy"},
 }
+"""The two-day sample keeps the model its registered feasibility study ran with."""
+ANCHOR: dict[str, Any] = {
+    "power": {"drain_empty_nodes": True},
+    "checkpoint": {"interval_ms": 1_800_000},
+    "policy": {"name": "throughput-greedy"},
+}
+"""Full-window scenarios use the main experiments' model: draining on, a checkpoint every
+30 minutes of useful execution."""
 KEY_ORDER = (
     "schema_version",
     "root_seed",
@@ -161,10 +169,12 @@ def render(config: RunConfig) -> str:
     return "\n".join(_lines(ordered, 0)) + "\n"
 
 
-def scenario(workload: Path, horizon_ms: int, topology: dict[str, Any]) -> RunConfig:
+def scenario(
+    workload: Path, horizon_ms: int, topology: dict[str, Any], settings: dict[str, Any]
+) -> RunConfig:
     return RunConfig.model_validate(
         {
-            **SETTINGS,
+            **settings,
             "workload_path": workload.as_posix(),
             "horizon_ms": horizon_ms,
             "topology": topology,
@@ -217,10 +227,14 @@ def generate(
         root / full, full_fields, kept_rows, root / no_cancelled, "state is not CANCELLED"
     )
     scenarios = {
-        "venus_full_all15": scenario(full, horizon(full_rows, full_begin), everyone),
-        "venus_full_top5": scenario(top_full, horizon(top_rows, full_begin), top_topology),
-        "venus_full_no_cancelled": scenario(no_cancelled, horizon(kept_rows, full_begin), everyone),
-        "venus_top5_2day": scenario(sample, horizon(sample_rows, sample_begin), top_topology),
+        "venus_full_all15": scenario(full, horizon(full_rows, full_begin), everyone, ANCHOR),
+        "venus_full_top5": scenario(top_full, horizon(top_rows, full_begin), top_topology, ANCHOR),
+        "venus_full_no_cancelled": scenario(
+            no_cancelled, horizon(kept_rows, full_begin), everyone, ANCHOR
+        ),
+        "venus_top5_2day": scenario(
+            sample, horizon(sample_rows, sample_begin), top_topology, FEASIBILITY
+        ),
     }
     written = {}
     for name, config in scenarios.items():
