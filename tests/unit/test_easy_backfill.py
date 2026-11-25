@@ -5,10 +5,19 @@ job's service equals its scheduler estimate so the reservations come out exact."
 from dataclasses import replace
 from pathlib import Path
 
-from fairdr.core.engine import EngineInputs, create_sim, observe_jobs, records, run_until
+from fairdr.core.engine import (
+    SCHEDULER_LIMIT_MS,
+    EngineInputs,
+    corrected_estimate,
+    create_sim,
+    observe_jobs,
+    records,
+    run_until,
+)
 from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import TransitionReason
+from fairdr.workload.estimates import LIMIT_MS
 from tests.fixtures.engine_cases import DEFAULT_POWER, Scripted, inputs, job
 
 POWER = replace(DEFAULT_POWER, drain_empty_nodes=False)
@@ -151,3 +160,40 @@ def test_fifo_runs_and_configurations_keep_their_identity() -> None:
         update={"engine": config.engine.model_copy(update={"dispatch": "easy"})}
     )
     assert b'"dispatch":"easy"' in canonical_config(easy)
+
+
+def test_an_outlived_estimate_doubles_up_to_the_limit() -> None:
+    assert SCHEDULER_LIMIT_MS == LIMIT_MS
+    assert corrected_estimate(50_000, 10_000) == 50_000
+    assert corrected_estimate(50_000, 50_000) == 100_000
+    assert corrected_estimate(50_000, 60_000) == 100_000
+    assert corrected_estimate(1, 1_000) == 1_024
+    assert corrected_estimate(1, 1_000_000_000) == 1 << 30
+    assert corrected_estimate(1, 1_100_000_000) == SCHEDULER_LIMIT_MS
+    # Past the limit the job is expected to end now.
+    assert corrected_estimate(SCHEDULER_LIMIT_MS, SCHEDULER_LIMIT_MS + 5) == (
+        SCHEDULER_LIMIT_MS + 5
+    )
+
+
+def test_a_reservation_uses_the_corrected_estimate_of_an_overdue_job() -> None:
+    # J1 (4 GPUs on node 0) is estimated at 50 s but runs 100 s. From 60 s its estimate is
+    # 100 s, so H's reservation is node 0 at 100 s: C1 (2 GPUs, 30 s) ends by then and
+    # backfills at 60 s; C2 (2 GPUs, 50 s) would not and waits for H (100-150 s). Read as
+    # ending now, J1 would forbid C1; read at the 14-day limit, H would reserve node 1 at
+    # 200 s instead and C2 would backfill on node 0.
+    jobs = (
+        replace(_job(1, 4, 100_000), scheduler_estimate_ms=50_000),
+        _job(2, 8, 200_000),
+        _job(3, 8, 50_000, submit_ms=1_000),
+        _job(4, 2, 30_000, submit_ms=60_000),
+        _job(5, 2, 50_000, submit_ms=61_000),
+    )
+    scenario = inputs(jobs, {"A": (0, 1)}, power=POWER, horizon_ms=1_000_000)
+    assert _starts(scenario, "easy", 400_000) == {
+        1: 0,
+        2: 0,
+        3: 100_000,
+        4: 60_000,
+        5: 150_000,
+    }

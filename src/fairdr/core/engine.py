@@ -1153,9 +1153,24 @@ def _estimate_ms(sim: Sim, index: int) -> int:
     return SCHEDULER_LIMIT_MS if estimate is None else estimate
 
 
+def corrected_estimate(estimate_ms: int, progress_ms: int) -> int:
+    """A running job's estimate, corrected once it has been outlived.
+
+    A job whose useful work has reached its estimate gets the estimate doubled until it
+    exceeds the work done, capped at the 14-day limit (the prediction correction of
+    Tsafrir, Etsion and Feitelson, 2007). The corrected estimate is at most twice the work
+    done, so an overdue job still releases its slots soon in the reservation, rather than
+    now (which would forbid every backfill on its nodes) or after 14 days (which would turn
+    its nodes back into strict FIFO). A job past the limit is expected to end now."""
+    estimate = estimate_ms
+    while estimate <= progress_ms and estimate < SCHEDULER_LIMIT_MS:
+        estimate *= 2
+    return max(progress_ms, min(estimate, SCHEDULER_LIMIT_MS))
+
+
 def _estimated_end(sim: Sim, index: int) -> int:
     """When an allocated job is expected to release its slots: after any stall, restore or
-    hold in progress, the estimate less the useful work already done (at least now)."""
+    hold in progress, its corrected estimate less the useful work already done."""
     _accrue(sim, index)
     job, state = sim._jobs[index], _state(sim, index)
     begins = sim.now_ms
@@ -1165,7 +1180,10 @@ def _estimated_end(sim: Sim, index: int) -> int:
         begins = int(sim._state_enter[index]) + job.restore_ms
     elif sim._hold_active[index]:
         begins = int(sim._hold_until[index])
-    return max(sim.now_ms, begins) + max(0, _estimate_ms(sim, index) - int(sim._progress[index]))
+    progress = int(sim._progress[index])
+    return (
+        max(sim.now_ms, begins) + corrected_estimate(_estimate_ms(sim, index), progress) - progress
+    )
 
 
 def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
