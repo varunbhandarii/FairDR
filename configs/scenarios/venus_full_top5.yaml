@@ -27,9 +27,9 @@ power:
   host_w: 560
   waking_node_w: 800
   wake_ms: 300000
-  drain_empty_nodes: false
+  drain_empty_nodes: true
 checkpoint:
-  interval_ms: null
+  interval_ms: 1800000
   stall_ms: 3600
   restore_small_ms: 40000
   restore_large_ms: 60000
