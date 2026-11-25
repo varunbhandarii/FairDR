@@ -290,3 +290,15 @@ def test_a_constant_nonzero_difference_is_tested_with_degenerate_intervals() -> 
     assert result.permutation.statistic == math.inf
     t, _, boot_t = result.intervals
     assert (t.lower, t.upper) == (2.0, 2.0) and (boot_t.lower, boot_t.upper) == (2.0, 2.0)
+
+
+def test_bootstrap_t_leaves_a_bound_undefined_when_ties_dominate() -> None:
+    # 28 of 30 values tied at 66, above the mean 989/15: about an eighth of the resamples
+    # repeat 66, so t* is +infinity in the upper tail and the lower bound is undefined.
+    values = [Fraction(66)] * 28 + [Fraction(60), Fraction(70)]
+    interval = bootstrap_t_interval(values, comparison_id="ties")
+    assert interval.lower is None
+    assert interval.upper is not None and interval.upper > 989 / 15
+    bca = bca_interval(values, comparison_id="ties")
+    assert bca.lower is not None and bca.upper is not None
+    assert bca.lower <= 66 <= bca.upper

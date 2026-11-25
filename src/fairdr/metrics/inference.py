@@ -238,8 +238,10 @@ def bootstrap_t_interval(
     """Studentized (bootstrap-t) interval of the mean.
 
     Each resample gives ``t* = (mean* - mean) / (sd* / sqrt(n))``; the interval is
-    ``[mean - t*_(1-alpha/2) se, mean - t*_(alpha/2) se]``. A resample with ``sd* = 0``
-    has ``t*`` of plus or minus infinity, or 0 when its mean is the estimate.
+    ``[mean - t*_(1-alpha/2) se, mean - t*_(alpha/2) se]``. A resample that repeats one
+    value has ``sd* = 0`` exactly and ``t*`` of plus or minus infinity, or 0 when that value
+    is the estimate. A bound that needs an infinite ``t*`` is undefined (``None``): with
+    many tied values the studentized resamples cannot bound the mean on that side.
     """
     _check(values)
     count = len(values)
@@ -247,24 +249,24 @@ def bootstrap_t_interval(
     estimate = mean(values)
     centre = float(estimate)
     se = float(np.std(data, ddof=1)) / math.sqrt(count)
-    sample_means = sample.mean(axis=1)
-    sample_se = sample.std(axis=1, ddof=1) / math.sqrt(count)
-    offset = sample_means - centre
-    with np.errstate(divide="ignore", invalid="ignore"):
-        studentized = np.where(sample_se > 0, offset / np.where(sample_se > 0, sample_se, 1.0), 0.0)
+    if se == 0:
+        return Interval("bootstrap-t", estimate, centre, centre, alpha, count, resamples)
+    offset = sample.mean(axis=1) - centre
+    constant = sample.max(axis=1) == sample.min(axis=1)
+    sample_se = np.where(constant, 1.0, sample.std(axis=1, ddof=1) / math.sqrt(count))
     studentized = np.where(
-        (sample_se == 0) & (offset != 0), np.copysign(np.inf, offset), studentized
+        constant,
+        np.where(sample[:, 0] == centre, 0.0, np.copysign(np.inf, sample[:, 0] - centre)),
+        offset / sample_se,
     )
     ordered = np.sort(studentized)
     upper_t = float(ordered[_rank(resamples, 1.0 - float(alpha) / 2)])
     lower_t = float(ordered[_rank(resamples, float(alpha) / 2)])
-    if se == 0:
-        return Interval("bootstrap-t", estimate, centre, centre, alpha, count, resamples)
     return Interval(
         "bootstrap-t",
         estimate,
-        centre - upper_t * se,
-        centre - lower_t * se,
+        centre - upper_t * se if math.isfinite(upper_t) else None,
+        centre - lower_t * se if math.isfinite(lower_t) else None,
         alpha,
         count,
         resamples,
