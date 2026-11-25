@@ -3,7 +3,8 @@
 A null fork reproduces the main run; a counterfactual shares the curtailed run's history
 up to its fork; two identical forks agree; the cuts leave the curtailed run unchanged; and
 direct time plus residuals never count a job's ledger time twice, including back-to-back
-events and pauses that outlast their window.
+events and pauses that outlast their window; and the attributed delay equals the waiting
+mass (the integral of the branches' waiting-GPU difference plus rollback jumps) at any time.
 """
 
 from collections.abc import Callable
@@ -19,8 +20,9 @@ from fairdr.config import FairDRConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.attribution import run_attribution
-from fairdr.metrics.attribution import ledger_time_ms, windows
+from fairdr.metrics.attribution import ledger_time_ms, projected_completion, windows
 from fairdr.metrics.core import all_charges
+from fairdr.metrics.window import attributed_from_waiting
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.baselines import ThroughputGreedy
@@ -141,3 +143,42 @@ def test_an_event_that_never_binds_attributes_nothing(inputs: EngineInputs, name
 def test_an_empty_calendar_has_no_windows(inputs: EngineInputs, name: str) -> None:
     result = run_attribution(inputs, POLICIES[name](), window_ms=WINDOW_MS)
     assert (result.windows, result.attributions) == ((), ())
+
+
+@pytest.mark.parametrize("name", POLICIES)
+@given(inputs=curtailed(), fractions=st.lists(st.integers(1, 100), min_size=1, max_size=3))
+def test_waiting_mass_equals_attributed_delay_at_any_time(
+    inputs: EngineInputs, name: str, fractions: list[int]
+) -> None:
+    # A(u,e)(T) = integral of the waiting-GPU difference plus rollback jumps, at several T.
+    result = run_attribution(inputs, POLICIES[name](), window_ms=WINDOW_MS)
+    gpus = {job.job_id: job for job in inputs.jobs}
+    for item in result.windows:
+        window = item.window
+        rows = [row for row in result.waiting if row.event_id == window.event_id]
+        curtailed_rows = [row for row in rows if row.branch == "curtailed"]
+        counterfactual_rows = [row for row in rows if row.branch == "counterfactual"]
+        sim = engine.run_until(engine.create_sim(inputs, POLICIES[name]()), window.cut_ms)
+        snap = engine.snapshot(sim)
+        for fraction in fractions:
+            end_ms = window.cut_ms + max(1, (window.end_ms - window.cut_ms) * fraction // 100)
+            curtailed_branch = engine.run_until(engine.fork(snap), end_ms)
+            counterfactual_branch = engine.run_until(
+                engine.fork(snap, drop_event=window.event_id), end_ms
+            )
+            before = {o.job_id: o for o in engine.observe_jobs(curtailed_branch)}
+            after = {o.job_id: o for o in engine.observe_jobs(counterfactual_branch)}
+            for tenant in {job.tenant for job in inputs.jobs}:
+                expected = sum(
+                    job.gpus
+                    * (
+                        projected_completion(job, before[job.job_id], end_ms)
+                        - projected_completion(job, after[job.job_id], end_ms)
+                    )
+                    for job in gpus.values()
+                    if job.tenant == tenant and job.submit_ms < end_ms
+                )
+                assert (
+                    attributed_from_waiting(curtailed_rows, counterfactual_rows, tenant, end_ms)
+                    == expected
+                )

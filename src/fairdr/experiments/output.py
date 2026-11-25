@@ -14,7 +14,7 @@ from typing import Any
 
 from fairdr.experiments.attribution import AttributionResult
 from fairdr.experiments.single import RunResult
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, TenantMetrics
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, TenantMetrics, WaitingRecord
 from fairdr.model.records import CapViolation, DirectCharge, JobObservation, TransitionRecord
 from fairdr.rng import BIT_GENERATOR, ENCODING_VERSION
 from fairdr.workload.attributes import prediction_accuracy
@@ -161,6 +161,7 @@ def write_result(
             _csv(staging / "attributions.csv", AttributionRecord, attribution.attributions)
             _csv(staging / "placebos.csv", PlaceboRecord, attribution.placebos)
             _windows(staging / "windows.csv", attribution)
+            _csv(staging / "waiting.csv", WaitingRecord, attribution.waiting)
         (staging / "manifest.json").write_text(
             json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8", newline="\n"
         )

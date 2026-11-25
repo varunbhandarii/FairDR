@@ -6,7 +6,8 @@ by their closed values, and nested records as compact JSON. Any deviation raises
 
 A run exported with forked attribution (manifest ``attribution.status`` = ``provided``)
 also holds ``attributions.csv``, ``placebos.csv`` and ``windows.csv``; they are loaded
-into ``StoredRun.attribution`` and must all be present.
+into ``StoredRun.attribution`` and must all be present. ``waiting.csv`` (each branch's
+waiting-GPU step functions) is loaded when present; earlier exports lack it.
 """
 
 import csv
@@ -16,7 +17,7 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord
+from fairdr.metrics.api import AttributionRecord, PlaceboRecord, WaitingRecord
 from fairdr.metrics.attribution import Window
 from fairdr.model.records import (
     CapViolation,
@@ -114,6 +115,10 @@ _OBSERVATION: dict[str, Parser] = {
 _ATTRIBUTION: dict[str, Parser] = {
     field.name: (str if field.name == "tenant" else _int) for field in fields(AttributionRecord)
 }
+_WAITING: dict[str, Parser] = {
+    field.name: (str if field.name in ("branch", "tenant") else _int)
+    for field in fields(WaitingRecord)
+}
 _PLACEBO: dict[str, Parser] = {
     field.name: (str if field.name == "tenant" else _int) for field in fields(PlaceboRecord)
 }
@@ -199,6 +204,7 @@ class StoredAttribution:
     windows: tuple[StoredWindow, ...]
     attributions: tuple[AttributionRecord, ...]
     placebos: tuple[PlaceboRecord, ...]
+    waiting: tuple[WaitingRecord, ...] = ()
 
 
 def _read[T](
@@ -278,6 +284,9 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
         _read(path / "windows.csv", _window, _WINDOW),
         _read(path / "attributions.csv", AttributionRecord, _ATTRIBUTION),
         _read(path / "placebos.csv", PlaceboRecord, _PLACEBO),
+        _read(path / "waiting.csv", WaitingRecord, _WAITING)
+        if (path / "waiting.csv").is_file()
+        else (),
     )
 
 
