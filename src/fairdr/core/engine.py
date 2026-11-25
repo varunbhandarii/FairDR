@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import hashlib
 import heapq
 from collections.abc import Callable, Sequence
-from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
@@ -117,6 +117,10 @@ class Sim:
         self._hold_until = _array(n, -1)
         self._hold_active = _array(n)
         self._hold_generation = _array(n)
+        # Time up to which an allocated job's progress, executed, allocated and idle times
+        # have been accrued; they are brought up to date only when read or when the job's
+        # accrual mode changes. Not digested: digest() accrues first.
+        self._accrued_until = _array(n)
         width = max((node.gpu_count for node in self._nodes), default=0)
         self._node_slots = np.full((len(self._nodes), width), -2, dtype="<i8")
         for i, node in enumerate(self._nodes):
@@ -159,6 +163,15 @@ class Sim:
         }
         self._completions: list[CompletionObservation] = []
         self._tenant_usage = {tenant.tenant: 0 for tenant in inputs.tenants}
+        self._allocated_gpus = {tenant.tenant: 0 for tenant in inputs.tenants}
+        self._tenant_order = tuple(
+            sorted((tenant.tenant for tenant in inputs.tenants), key=lambda name: name.encode())
+        )
+        # Per-tenant counter of changes to its nodes' states, slots and reservations, and
+        # memos of each job's placement and wake reservation at a counter value.
+        self._tenant_version = {tenant.tenant: 0 for tenant in inputs.tenants}
+        self._placement_memo: dict[int, tuple[int, Allocation | None]] = {}
+        self._wake_memo: dict[int, tuple[int, Allocation | None]] = {}
         self._open_charges: dict[int, tuple[ChargeKind, int, int]] = {}
         self._transitions: list[TransitionRecord] = []
         self._charges: list[DirectCharge] = []
@@ -168,8 +181,6 @@ class Sim:
         self._version = 0
         self._view_cache_version = -1
         self._view_cache: ClusterView | None = None
-        # Chained BLAKE2b over the records folded so far, in record_id order, and how many
-        # transitions, charges and violations it covers; the inputs' digest is memoized.
         # Job indices by state class, kept by _change, so per-timestamp work scales with
         # the jobs involved rather than with every job of the run.
         self._allocated_jobs: set[int] = set()
@@ -177,6 +188,8 @@ class Sim:
         self._deferred_jobs: set[int] = set()
         self._live_jobs: set[int] = set()
         self._heap_scanned = 0
+        # Chained BLAKE2b over the records folded so far, in record_id order, and how many
+        # transitions, charges and violations it covers; the inputs' digest is memoized.
         self._log_hash = bytes(32)
         self._log_cursor: tuple[int, int, int] = (0, 0, 0)
         self._identity: bytes | None = None
@@ -207,14 +220,21 @@ def _array(size: int, value: int = 0) -> IntArray:
     return result
 
 
-@contextmanager
-def _write(*arrays: IntArray):
-    for array in arrays:
-        array.flags.writeable = True
-    try:
-        yield
-    finally:
-        for array in arrays:
+class _write:
+    """Make the given columns writable inside a ``with`` block (a plain class: the generator
+    form of contextmanager cost more than the writes it guards on hot paths)."""
+
+    __slots__ = ("arrays",)
+
+    def __init__(self, *arrays: IntArray) -> None:
+        self.arrays = arrays
+
+    def __enter__(self) -> None:
+        for array in self.arrays:
+            array.flags.writeable = True
+
+    def __exit__(self, *_: object) -> None:
+        for array in self.arrays:
             array.flags.writeable = False
 
 
@@ -369,28 +389,40 @@ def _invalidate(sim: Sim) -> None:
     sim._view_cache = None
 
 
-def _live(sim: Sim, entry: HeapEntry) -> bool:
-    time, priority, entity, _, generation, cause = entry
-    kind = EventKind(priority)
-    if kind in (EventKind.NOTICE, EventKind.CAP_START, EventKind.CAP_END):
-        return entity not in sim._dropped
-    if kind is EventKind.DISPATCH:
-        return time in sim._dispatch_times
-    if kind in (
+_CALENDAR_KINDS = frozenset(
+    int(kind) for kind in (EventKind.NOTICE, EventKind.CAP_START, EventKind.CAP_END)
+)
+_JOB_KINDS = frozenset(
+    int(kind)
+    for kind in (
         EventKind.JOB_END,
         EventKind.CHECKPOINT_END,
         EventKind.RESTORE_END,
         EventKind.PERIODIC_CHECKPOINT_BEGIN,
-    ):
+    )
+)
+_PLAN_KINDS = frozenset(
+    int(kind) for kind in (EventKind.SIGNAL_CHECKPOINT_BEGIN, EventKind.PAUSE_DEADLINE)
+)
+_KIND_BY_PRIORITY = {int(kind): kind for kind in EventKind}
+
+
+def _live(sim: Sim, entry: HeapEntry) -> bool:
+    time, priority, entity, _, generation, cause = entry
+    if priority in _JOB_KINDS:
         index = sim._job_index.get(entity)
         return index is not None and int(sim._generation[index]) == generation
-    if kind is EventKind.WAKE_END:
+    if priority == EventKind.DISPATCH:
+        return time in sim._dispatch_times
+    if priority in _CALENDAR_KINDS:
+        return entity not in sim._dropped
+    if priority == EventKind.WAKE_END:
         index = sim._node_index.get(entity)
         return index is not None and int(sim._node_generation[index]) == generation
-    if kind is EventKind.HOLD_END:
+    if priority == EventKind.HOLD_END:
         index = sim._job_index.get(entity)
         return index is not None and int(sim._hold_generation[index]) == generation
-    if kind in (EventKind.SIGNAL_CHECKPOINT_BEGIN, EventKind.PAUSE_DEADLINE):
+    if priority in _PLAN_KINDS:
         plan = sim._plans.get(entity)
         return plan is not None and plan.generation == generation and plan.event_id == cause
     return False
@@ -431,7 +463,7 @@ def _pop(sim: Sim) -> tuple[EventKind, int, int, int, int]:
         return EventKind.ARRIVAL, job_id, seq, 0, index
     time, priority, entity, seq, generation, cause = heapq.heappop(sim._heap)
     assert time == sim.now_ms
-    return EventKind(priority), entity, seq, generation, cause
+    return _KIND_BY_PRIORITY[priority], entity, seq, generation, cause
 
 
 def run_until(sim: Sim, t_ms: int) -> Sim:
@@ -465,58 +497,74 @@ def _advance(sim: Sim, target: int) -> None:
             max(peak, actual),
             energy + max(0, actual - cap) * elapsed,
         )
-    allocated = sorted(sim._allocated_jobs)
-    running = [
-        i for i in allocated if _state(sim, i) is JobState.RUNNING and not sim._hold_active[i]
-    ]
-    with _write(
-        sim._progress,
-        sim._executed,
-        sim._allocated_time,
-        sim._idle_allocated_time,
-    ):
-        for index in running:
-            sim._progress[index] += elapsed
-            sim._executed[index] += elapsed
-            if sim._progress[index] > sim._jobs[index].service_ms:
-                raise RuntimeError("Job progress exceeded service")
-        running_set = set(running)
-        for index in allocated:
-            sim._allocated_time[index] += elapsed
-            if index not in running_set:
-                sim._idle_allocated_time[index] += elapsed
-    for index in allocated:
-        job = sim._jobs[index]
-        sim._tenant_usage[job.tenant] += job.gpus * elapsed
+    # Per-job times accrue lazily (_accrue); tenant usage accrues by allocated GPU count.
+    for tenant, gpus in sim._allocated_gpus.items():
+        if gpus:
+            sim._tenant_usage[tenant] += gpus * elapsed
     sim.now_ms = target
     _invalidate(sim)
 
 
+def _accrue(sim: Sim, index: int) -> None:
+    """Bring job ``index``'s progress, executed, allocated and idle-allocated time up to now.
+
+    A job accrues only while allocated, at one rate per mode: RUNNING without an active hold
+    makes progress; checkpointing, restoring and held time is idle. Every mode change and
+    every read of these columns accrues first, so the values equal eager accrual."""
+    if index not in sim._allocated_jobs:
+        return
+    span = sim.now_ms - int(sim._accrued_until[index])
+    if span > 0:
+        with _write(sim._progress, sim._executed, sim._allocated_time, sim._idle_allocated_time):
+            sim._allocated_time[index] += span
+            if _state(sim, index) is JobState.RUNNING and not sim._hold_active[index]:
+                sim._progress[index] += span
+                sim._executed[index] += span
+                if sim._progress[index] > sim._jobs[index].service_ms:
+                    raise RuntimeError("Job progress exceeded service")
+            else:
+                sim._idle_allocated_time[index] += span
+    if span:
+        with _write(sim._accrued_until):
+            sim._accrued_until[index] = sim.now_ms
+
+
+def _accrue_all(sim: Sim) -> None:
+    for index in sorted(sim._allocated_jobs):
+        _accrue(sim, index)
+
+
 def _handle(sim: Sim, kind: EventKind, entity: int, generation: int, cause: int) -> None:
-    handlers: dict[EventKind, Callable[[], None]] = {
-        EventKind.ARRIVAL: lambda: _arrival(sim, cause),
-        EventKind.JOB_END: lambda: _job_end(sim, entity),
-        EventKind.CHECKPOINT_END: lambda: _checkpoint_end(sim, entity, cause),
-        EventKind.RESTORE_END: lambda: _restore_end(sim, entity),
-        EventKind.WAKE_END: lambda: _wake_end(sim, entity),
-        EventKind.HOLD_END: lambda: _hold_event(sim, entity, cause),
-        EventKind.CAP_END: lambda: _cap_end(sim, entity),
-        EventKind.NOTICE: lambda: _notice(sim, entity),
-        EventKind.SIGNAL_CHECKPOINT_BEGIN: lambda: _checkpoint_begin(sim, entity, cause),
-        EventKind.PAUSE_DEADLINE: lambda: _pause_deadline(sim, entity, cause),
-        EventKind.CAP_START: lambda: _cap_start(sim, entity),
-        EventKind.PERIODIC_CHECKPOINT_BEGIN: lambda: _periodic_checkpoint_begin(sim, entity),
-        EventKind.DISPATCH: lambda: _run_dispatch(sim),
-    }
-    handler = handlers.get(kind)
+    handler = _HANDLERS.get(kind)
     if handler is None:
         raise RuntimeError(f"Unsupported event {kind.name}")
-    handler()
+    handler(sim, entity, cause)
 
 
 def _run_dispatch(sim: Sim) -> None:
     sim._dispatch_times.discard(sim.now_ms)
     _dispatch(sim)
+
+
+_HANDLERS: dict[EventKind, Callable[[Sim, int, int], None]] = {
+    EventKind.ARRIVAL: lambda sim, entity, cause: _arrival(sim, cause),
+    EventKind.JOB_END: lambda sim, entity, cause: _job_end(sim, entity),
+    EventKind.CHECKPOINT_END: lambda sim, entity, cause: _checkpoint_end(sim, entity, cause),
+    EventKind.RESTORE_END: lambda sim, entity, cause: _restore_end(sim, entity),
+    EventKind.WAKE_END: lambda sim, entity, cause: _wake_end(sim, entity),
+    EventKind.HOLD_END: lambda sim, entity, cause: _hold_event(sim, entity, cause),
+    EventKind.CAP_END: lambda sim, entity, cause: _cap_end(sim, entity),
+    EventKind.NOTICE: lambda sim, entity, cause: _notice(sim, entity),
+    EventKind.SIGNAL_CHECKPOINT_BEGIN: lambda sim, entity, cause: _checkpoint_begin(
+        sim, entity, cause
+    ),
+    EventKind.PAUSE_DEADLINE: lambda sim, entity, cause: _pause_deadline(sim, entity, cause),
+    EventKind.CAP_START: lambda sim, entity, cause: _cap_start(sim, entity),
+    EventKind.PERIODIC_CHECKPOINT_BEGIN: lambda sim, entity, cause: _periodic_checkpoint_begin(
+        sim, entity
+    ),
+    EventKind.DISPATCH: lambda sim, entity, cause: _run_dispatch(sim),
+}
 
 
 def _arrival(sim: Sim, index: int) -> None:
@@ -693,6 +741,7 @@ def _periodic_checkpoint_begin(sim: Sim, job_id: int) -> None:
     # this event is already stale, and the hold's end pushes a due checkpoint again.
     if _state(sim, index) is not JobState.RUNNING or sim._hold_active[index]:
         return
+    _accrue(sim, index)
     if int(sim._progress[index]) >= sim._jobs[index].service_ms:
         return
     stall = sim._jobs[index].ckpt_stall_ms
@@ -811,6 +860,7 @@ def _pause_deadline(sim: Sim, job_id: int, event_id: int) -> None:
         if state is JobState.RESTORING
         else TransitionReason.PAUSED_WITH_ROLLBACK
     )
+    _accrue(sim, index)
     power_before, progress_before = _power(sim), int(sim._progress[index])
     lost = 0
     _close_charge(sim, index)
@@ -886,6 +936,7 @@ def _start_hold(sim: Sim, index: int) -> None:
     if sim._hold_until[index] < 0 or sim._hold_start[index] != sim.now_ms:
         raise RuntimeError("A hold start must match its pending hold")
     job = sim._jobs[index]
+    _accrue(sim, index)
     if _state(sim, index) is not JobState.RUNNING or int(sim._progress[index]) >= job.service_ms:
         _clear_hold(sim, index)
         _rejection(sim, index, TransitionReason.INVALID_STATE)
@@ -906,6 +957,7 @@ def _start_hold(sim: Sim, index: int) -> None:
 
 
 def _clear_hold(sim: Sim, index: int) -> None:
+    _accrue(sim, index)
     with _write(sim._hold_start, sim._hold_until, sim._hold_active, sim._hold_generation):
         sim._hold_start[index] = -1
         sim._hold_until[index] = -1
@@ -974,9 +1026,9 @@ def _dispatch(sim: Sim) -> None:
                 sim._resume_requests.append(job_id)
             else:
                 _resume(sim, index, allocation)
-        for tenant in sorted(sim.inputs.tenants, key=lambda value: value.tenant.encode()):
+        for tenant in sim._tenant_order:
             while True:
-                index = _waiting_head(sim, tenant.tenant)
+                index = _waiting_head(sim, tenant)
                 if index is None:
                     break
                 job = sim._jobs[index]
@@ -1234,7 +1286,24 @@ def _resume(sim: Sim, index: int, allocation: Allocation) -> None:
         )
 
 
+def _bump(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
+    """Invalidate the memos of every tenant owning one of these nodes."""
+    for tenant in {sim._nodes[node_index].tenant for node_index in node_indices}:
+        sim._tenant_version[tenant] += 1
+
+
 def _placement(sim: Sim, index: int) -> Allocation | None:
+    """The job's gang on ON nodes now, memoized until its tenant's nodes change."""
+    version = sim._tenant_version[sim._jobs[index].tenant]
+    memo = sim._placement_memo.get(index)
+    if memo is not None and memo[0] == version:
+        return memo[1]
+    result = _compute_placement(sim, index)
+    sim._placement_memo[index] = (version, result)
+    return result
+
+
+def _compute_placement(sim: Sim, index: int) -> Allocation | None:
     job = sim._jobs[index]
     candidates: list[tuple[int, int, list[int]]] = []
     for node_index, node in enumerate(sim._nodes):
@@ -1277,8 +1346,19 @@ def _placement(sim: Sim, index: int) -> Allocation | None:
 
 
 def _wake_reservation(sim: Sim, index: int) -> Allocation | None:
+    """The ON and OFF slots a wake would reserve, memoized like _placement."""
     if not sim.inputs.power.drain_empty_nodes:
         return None
+    version = sim._tenant_version[sim._jobs[index].tenant]
+    memo = sim._wake_memo.get(index)
+    if memo is not None and memo[0] == version:
+        return memo[1]
+    result = _compute_wake_reservation(sim, index)
+    sim._wake_memo[index] = (version, result)
+    return result
+
+
+def _compute_wake_reservation(sim: Sim, index: int) -> Allocation | None:
     job = sim._jobs[index]
     width = sim._nodes[0].gpu_count
     on: list[tuple[int, list[int]]] = []
@@ -1356,6 +1436,7 @@ def _request_wake(sim: Sim, index: int) -> bool:
             sim._slot_reserved[node_index, slot] = job.job_id
             sim._wake_reserved_for[node_index] = job.job_id
     sim._wake_jobs[job.job_id] = reservation
+    _bump(sim, touched)
     _refresh_nodes(sim, touched)
     for node_index in waking:
         # One node at a time, so each record carries the draw before and after its wake.
@@ -1363,6 +1444,7 @@ def _request_wake(sim: Sim, index: int) -> bool:
         with _write(sim._node_state, sim._node_generation):
             sim._node_state[node_index] = _nc(NodeState.WAKING)
             sim._node_generation[node_index] += 1
+        _bump(sim, {node_index})
         _refresh_nodes(sim, {node_index})
         _nonjob(sim, TransitionReason.WAKE_STARTED, node_id=node.node_id, power_before=power_before)
         if sim.inputs.power.wake_ms == 0:
@@ -1386,6 +1468,7 @@ def _wake_end(sim: Sim, node_id: int) -> None:
     with _write(sim._node_state, sim._node_generation):
         sim._node_state[node_index] = _nc(NodeState.ON)
         sim._node_generation[node_index] += 1
+    _bump(sim, {node_index})
     _refresh_nodes(sim, {node_index})
     _nonjob(sim, TransitionReason.WAKE_COMPLETED, node_id=node_id, power_before=power_before)
     _request_dispatch(sim)
@@ -1403,6 +1486,7 @@ def _cancel_wake_job(sim: Sim, job_id: int) -> None:
         for node_index in touched:
             remaining = sorted(int(owner) for owner in sim._slot_reserved[node_index] if owner >= 0)
             sim._wake_reserved_for[node_index] = remaining[0] if remaining else -1
+    _bump(sim, touched)
     _refresh_nodes(sim, touched)
     cancelled = sorted(
         (node_index for node_index in touched if _nstate(sim, node_index) is NodeState.WAKING),
@@ -1414,6 +1498,7 @@ def _cancel_wake_job(sim: Sim, job_id: int) -> None:
         with _write(sim._node_state, sim._node_generation):
             sim._node_state[node_index] = _nc(NodeState.OFF)
             sim._node_generation[node_index] += 1
+        _bump(sim, {node_index})
         _refresh_nodes(sim, {node_index})
         _nonjob(
             sim,
@@ -1466,6 +1551,7 @@ def _drain_empty(sim: Sim) -> None:
         with _write(sim._node_state, sim._node_generation):
             sim._node_state[node_index] = _nc(NodeState.OFF)
             sim._node_generation[node_index] += 1
+        _bump(sim, {node_index})
         _refresh_nodes(sim, {node_index})
         _nonjob(
             sim,
@@ -1490,6 +1576,7 @@ def _allocate(sim: Sim, index: int, allocation: Allocation) -> None:
             if not np.any(sim._slot_reserved[node_index] >= 0):
                 sim._wake_reserved_for[node_index] = -1
     sim._allocations[index] = tuple(sorted(allocation))
+    _bump(sim, touched)
     _refresh_nodes(sim, touched)
 
 
@@ -1499,6 +1586,7 @@ def _release(sim: Sim, index: int) -> None:
         for node_id, slot in sim._allocations[index]:
             sim._node_slots[sim._node_index[node_id], slot] = -1
     sim._allocations[index] = ()
+    _bump(sim, touched)
     _refresh_nodes(sim, touched)
 
 
@@ -1558,6 +1646,30 @@ def _refresh_nodes(sim: Sim, node_indices: Sequence[int] | set[int]) -> None:
             sim._node_reserved_w[index] = reserved
             sim._actual_w += actual - old_actual
             sim._reserved_w += reserved - old_reserved
+    _invalidate(sim)
+
+
+def _restate_power(sim: Sim, index: int, old: JobState, new: JobState) -> None:
+    """Apply a state change's draw change to the job's nodes without recomputing them.
+
+    An occupied slot draws the job's active watts while RUNNING and allocated-idle watts
+    otherwise, and reserves the larger of the two in every state, so only the actual draw
+    moves, by slots x (draw(new) - draw(old)) on each node of the gang."""
+    allocation = sim._allocations[index]
+    if allocation:
+        active, idle = _gpu_w(sim, index), sim.inputs.power.allocated_idle_w
+        change = (active if new is JobState.RUNNING else idle) - (
+            active if old is JobState.RUNNING else idle
+        )
+        if change:
+            slots: dict[int, int] = {}
+            for node_id, _ in allocation:
+                node_index = sim._node_index[node_id]
+                slots[node_index] = slots.get(node_index, 0) + 1
+            with _write(sim._node_actual_w):
+                for node_index, count in sorted(slots.items()):
+                    sim._node_actual_w[node_index] += count * change
+                    sim._actual_w += count * change
     _invalidate(sim)
 
 
@@ -1666,6 +1778,7 @@ def _wake_fits(sim: Sim, index: int, reservation: Allocation) -> bool:
 def _view(sim: Sim) -> ClusterView:
     if sim._view_cache_version == sim._version and sim._view_cache is not None:
         return sim._view_cache
+    _accrue_all(sim)
     jobs: list[JobView] = []
     allocations: list[JobAllocationView] = []
     for index in sorted(sim._live_jobs):
@@ -1766,6 +1879,7 @@ def _change(
     power_before: int | None = None,
     progress_before: int | None = None,
 ) -> None:
+    _accrue(sim, index)
     old = _state(sim, index)
     old_allocation = sim._allocations[index] if allocation_before is None else allocation_before
     old_progress = int(sim._progress[index]) if progress_before is None else progress_before
@@ -1782,7 +1896,12 @@ def _change(
             members.discard(index)
         if new in states:
             members.add(index)
-    _refresh_nodes(sim, {sim._node_index[node_id] for node_id, _ in sim._allocations[index]})
+    tenant, gpus = sim._jobs[index].tenant, sim._jobs[index].gpus
+    sim._allocated_gpus[tenant] += gpus * ((new in _ALLOCATED) - (old in _ALLOCATED))
+    if new in _ALLOCATED and old not in _ALLOCATED:
+        with _write(sim._accrued_until):
+            sim._accrued_until[index] = sim.now_ms
+    _restate_power(sim, index, old, new)
     _transition(
         sim,
         TransitionKind.JOB_STATE,
@@ -1835,17 +1954,21 @@ def _nonjob(
     )
 
 
-def _rejection(sim: Sim, index: int, reason: TransitionReason) -> None:
-    admissions = {
+_ADMISSION_REASONS = frozenset(
+    (
         TransitionReason.NO_RESOURCES,
         TransitionReason.OVER_POWER,
         TransitionReason.HELD_BY_POLICY,
         TransitionReason.RAMP_NOT_ELIGIBLE,
-    }
+    )
+)
+
+
+def _rejection(sim: Sim, index: int, reason: TransitionReason) -> None:
     _transition(
         sim,
         TransitionKind.ADMISSION_REJECTED
-        if reason in admissions
+        if reason in _ADMISSION_REASONS
         else TransitionKind.ACTION_REJECTED,
         reason,
         index=index,
@@ -1869,6 +1992,8 @@ def _transition(
     progress_before: int | None = None,
 ) -> None:
     job = None if index is None else sim._jobs[index]
+    if index is not None:
+        _accrue(sim, index)
     if index is not None and kind is not TransitionKind.JOB_STATE:
         allocation_before = allocation_after = sim._allocations[index]
     actual = _power(sim)
@@ -2005,6 +2130,7 @@ def records(sim: Sim, *, after_record_id: int | None = None) -> SimRecords:
 
 def observe_jobs(sim: Sim) -> tuple[JobObservation, ...]:
     """Read per-job state and pending charge slices without changing the run."""
+    _accrue_all(sim)
     result = []
     for index, job in enumerate(sim._jobs):
         pending: tuple[DirectCharge, ...] = ()
@@ -2079,9 +2205,12 @@ def _clone(source: Sim) -> Sim:
         "_policy_deferred",
         "_wake_jobs",
         "_tenant_usage",
+        "_allocated_gpus",
+        "_tenant_version",
         "_open_charges",
     ):
         setattr(clone, name, dict(getattr(source, name)))
+    clone._placement_memo, clone._wake_memo = {}, {}
     clone._tenant_waiting = {
         tenant: list(queue) for tenant, queue in source._tenant_waiting.items()
     }
@@ -2254,7 +2383,16 @@ def _encode(value: object) -> bytes:
     if shape is not None:
         pairs = []
         for name, head in shape[1]:
-            item = _encode(getattr(value, name))
+            field = getattr(value, name)
+            if type(field) is int:
+                data = str(field).encode()
+                item = b"i" + len(data).to_bytes(8, "big") + data
+            elif field is None:
+                item = b"n"
+            elif type(field) is tuple or type(field) is str:
+                item = _encode_cached(field)
+            else:
+                item = _encode(field)
             pair = head + len(item).to_bytes(8, "big") + item
             pairs.append(len(pair).to_bytes(8, "big") + pair)
         return shape[0] + b"l" + len(pairs).to_bytes(8, "big") + b"".join(pairs)
@@ -2280,6 +2418,13 @@ def _encode(value: object) -> bytes:
             + _encode(tuple((name, getattr(value, name)) for name in names if hasattr(value, name)))
         )
     raise TypeError(f"Cannot encode {type(value).__qualname__}")
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _encode_cached(value: object) -> bytes:
+    """Encoding of a hashable field value that recurs across records (an allocation tuple,
+    a tenant name); the bytes are those of _encode."""
+    return _encode(value)
 
 
 def _fold_log(sim: Sim) -> None:
@@ -2315,6 +2460,7 @@ def digest(sim: Sim) -> bytes:
     since the last digest or snapshot, not with the whole history; the immutable inputs and
     bound policy enter through a memoized digest of their own."""
     _fold_log(sim)
+    _accrue_all(sim)
     if sim._identity is None:
         sim._identity = hashlib.blake2b(
             _encode((sim.inputs, sim.policy.name, sim.policy, sim._arrivals)),
@@ -2324,7 +2470,7 @@ def digest(sim: Sim) -> bytes:
     arrays = tuple(
         (name, value)
         for name, value in sorted(sim.__dict__.items())
-        if isinstance(value, np.ndarray)
+        if isinstance(value, np.ndarray) and name != "_accrued_until"
     )
     live_heap = tuple(sorted(entry for entry in sim._heap if _live(sim, entry)))
     value = (
