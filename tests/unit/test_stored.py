@@ -116,3 +116,79 @@ def test_load_runs_skips_staging_folders(tmp_path: Path) -> None:
     _write(tmp_path / "a")
     (tmp_path / ".export-x").mkdir()
     assert [run.path.name for run in load_runs(tmp_path)] == ["a", "b"]
+
+
+ATTRIBUTIONS = (
+    "event_id,job_id,tenant,window_end_ms,attributed_ms,direct_ms,indirect_ms,residual_ms\n"
+    "1,3,B,7260000,3780000,3600000,180000,60000\n"
+)
+PLACEBOS = (
+    "event_id,tenant,branch,held_job_id,statistic_gpu_ms,hold_offset_ms\n1,B,0,3,8000,300000\n"
+)
+WINDOWS = (
+    "event_id,cut_ms,window_end_ms,clipped,after_window_gpu_ms,counterfactual_digest,"
+    "eligible_pairs,placebo_digests\n"
+    f'1,2400000,7260000,true,120000,{"ab" * 32},"{{""B"":19}}","[""{"cd" * 32}""]"\n'
+)
+
+
+def _with_attribution(folder: Path, **overrides: str) -> Path:
+    files = {
+        "attributions.csv": ATTRIBUTIONS,
+        "placebos.csv": PLACEBOS,
+        "windows.csv": WINDOWS,
+    }
+    files.update(overrides)
+    _write(folder, **files)
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    manifest["attribution"] = {"status": "provided", "window_ms": 43_200_000, "placebo_k": 19}
+    (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return folder
+
+
+def test_attribution_exports_read_back(tmp_path: Path) -> None:
+    run = load_run(_with_attribution(tmp_path / "run"))
+    assert run.attribution is not None
+    assert (run.attribution.window_ms, run.attribution.placebo_k) == (43_200_000, 19)
+    (window,) = run.attribution.windows
+    assert (window.window.event_id, window.window.end_ms, window.window.clipped) == (
+        1,
+        7_260_000,
+        True,
+    )
+    assert (window.after_window_gpu_ms, window.eligible_pairs) == (120_000, (("B", 19),))
+    assert window.placebo_digests == ("cd" * 32,)
+    (row,) = run.attribution.attributions
+    assert (row.attributed_ms, row.direct_ms, row.indirect_ms, row.residual_ms) == (
+        3_780_000,
+        3_600_000,
+        180_000,
+        60_000,
+    )
+    (placebo,) = run.attribution.placebos
+    assert (placebo.statistic_gpu_ms, placebo.hold_offset_ms) == (8_000, 300_000)
+    assert load_run(_write(tmp_path / "plain")).attribution is None
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "message"),
+    [
+        ("windows.csv", WINDOWS.replace(",true,", ",yes,"), "true or false"),
+        ("windows.csv", WINDOWS.replace("ab" * 32, "ab"), "Invalid digest"),
+        ("windows.csv", WINDOWS.replace('""B"":19', '""B"":-1'), "eligible pairs"),
+        ("attributions.csv", ATTRIBUTIONS.replace(",60000\n", ",\n"), "attributions.csv:2"),
+        ("placebos.csv", PLACEBOS.replace("hold_offset_ms", "offset"), "unexpected columns"),
+    ],
+)
+def test_malformed_attribution_exports_raise(
+    tmp_path: Path, name: str, text: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        load_run(_with_attribution(tmp_path / "run", **{name: text}))
+
+
+def test_attribution_files_must_exist_when_the_manifest_says_so(tmp_path: Path) -> None:
+    folder = _with_attribution(tmp_path / "run")
+    (folder / "placebos.csv").unlink()
+    with pytest.raises(FileNotFoundError):
+        load_run(folder)

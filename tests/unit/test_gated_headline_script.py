@@ -1,0 +1,53 @@
+"""The gated headline command on exported Toy 1 runs, read back from disk."""
+
+import importlib.util
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+from tests.fixtures.toys import toy1
+from tests.golden.test_gated_headline import _export, _slice
+
+SCRIPT = Path(__file__).parents[2] / "scripts" / "analyze_gated_headline.py"
+
+
+def _script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("analyze_gated_headline", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_command_writes_the_gated_tables(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
+    results, references = tmp_path / "results", tmp_path / "references"
+    for seed in (0, 1):
+        _export(results, toy1(), "throughput-greedy", "0", 19, seed=seed)
+        _export(results, toy1(), "fairdr", "1", 19, seed=seed)
+        _export(references, toy1(events=False), "throughput-greedy", "0", None, seed=seed)
+    out = tmp_path / "out"
+    _script().main(
+        [
+            str(results),
+            "--references",
+            str(references),
+            "--data-root",
+            str(tmp_path),
+            "--out",
+            str(out),
+        ]
+    )
+    assert "4 runs" in capsys.readouterr().out
+    summary = (out / "summary.md").read_text(encoding="utf-8")
+    # Both policies pause J3: x_B = 49/40 = 1.225 for each, and their M1 difference is 0.
+    assert "| throughput-greedy | 2 | 0 | 1.2250 | 0.6125 |" in summary
+    assert "| fairdr eta=1 | 2 | 0 | 1.2250 | 0.6125 |" in summary
+    assert "| fairdr eta=1 | 2 | 0.0000 | [0.0000, 0.0000] | 0 / 0 / 2 | 1.0000 |" in summary
+    with pytest.raises(SystemExit):
+        _script().main(
+            [str(references), "--data-root", str(tmp_path), "--out", str(tmp_path / "x")]
+        )

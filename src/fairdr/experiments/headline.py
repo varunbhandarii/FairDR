@@ -1,0 +1,451 @@
+"""Gated headline metrics of exported runs with forked attribution.
+
+For each exported run with attribution, the run's inputs are rebuilt from its manifest and
+its hashed workload slice, the zero-event reference of the same seed and model is found
+among stored runs, and the gated metrics are evaluated: ``A*(j,e) = Ddir + R + G * I`` per
+job and event, with ``G`` from the placebo test of each (tenant, event). The window and
+the number of placebo branches come from the run's own manifest.
+"""
+
+import csv
+import hashlib
+import json
+import re
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Any
+
+from fairdr.config import RunConfig
+from fairdr.core.engine import EngineInputs
+from fairdr.experiments.inputs import build_engine_inputs
+from fairdr.metrics.core import Validity, validity
+from fairdr.metrics.forked import ForkedMetrics, ForkedMetricsCalculator
+from fairdr.metrics.stats import paired_bootstrap, sign_test
+from fairdr.metrics.stored import StoredRun, load_run, load_runs
+from fairdr.model.inputs import CurtailmentEvent
+from fairdr.model.records import JobObservation
+from fairdr.workload.adapter import HeliosSliceAdapter
+
+SHARED_CONFIGURATION = ("topology", "power", "checkpoint", "engine", "horizon_ms", "workload_path")
+"""Configuration a run and its zero-event reference must share. Policy, calendar and the
+prediction scenario may differ: without events no policy acts and predictions are unused."""
+GPU_HOUR_MS = 3_600_000
+
+
+def gated_metrics(
+    inputs: EngineInputs, reference: Sequence[JobObservation], run: StoredRun
+) -> ForkedMetrics:
+    """The gated metrics of one stored run with attribution, against its reference."""
+    if run.attribution is None:
+        raise ValueError(f"{run.path}: the run was exported without attribution")
+    calculator = ForkedMetricsCalculator(
+        inputs.jobs,
+        inputs.tenants,
+        inputs.events,
+        inputs.horizon_ms,
+        window_ms=run.attribution.window_ms,
+    )
+    return calculator.evaluate(
+        reference,
+        run.records,
+        run.observations,
+        run.attribution.attributions,
+        run.attribution.placebos,
+    )
+
+
+def rebuild_inputs(run: StoredRun, data_root: Path) -> EngineInputs:
+    """The run's engine inputs from its configuration and its hashed workload slice."""
+    config = RunConfig.model_validate(run.configuration)
+    path = data_root / config.workload_path
+    if hashlib.sha256(path.read_bytes()).hexdigest() != run.inputs_sha256:
+        raise ValueError(f"{run.path}: {path} is not the workload the run used")
+    jobs = HeliosSliceAdapter.for_config(config).load(path, root_seed=config.root_seed)
+    events = tuple(CurtailmentEvent(**event.model_dump()) for event in config.events)
+    return build_engine_inputs(config, jobs, events)
+
+
+def _shared(run: StoredRun) -> str:
+    configuration = run.configuration
+    return json.dumps(
+        {name: configuration.get(name) for name in SHARED_CONFIGURATION}, sort_keys=True
+    )
+
+
+def find_reference(run: StoredRun, references: Iterable[StoredRun]) -> StoredRun:
+    """The zero-event run of the same seed, workload and model as ``run``.
+
+    Several candidates must agree on every observation (zero-event identity); the one with
+    the smallest run ID is returned.
+    """
+    candidates = sorted(
+        (
+            reference
+            for reference in references
+            if not reference.configuration.get("events")
+            and reference.root_seed == run.root_seed
+            and reference.inputs_sha256 == run.inputs_sha256
+            and _shared(reference) == _shared(run)
+        ),
+        key=lambda reference: reference.manifest["identity"]["run_id"],
+    )
+    if not candidates:
+        raise ValueError(f"{run.path}: no zero-event reference for seed {run.root_seed}")
+    if any(other.observations != candidates[0].observations for other in candidates[1:]):
+        raise ValueError(f"{run.path}: zero-event references of seed {run.root_seed} disagree")
+    return candidates[0]
+
+
+def label(run: StoredRun) -> str:
+    """The policy name, with eta for the scoring policy."""
+    policy = run.configuration["policy"]
+    if policy["name"] == "fairdr":
+        return f"fairdr eta={policy['scoring']['eta']}"
+    return str(policy["name"])
+
+
+@dataclass(frozen=True, slots=True)
+class RunHeadline:
+    """One analysed run: the stored run, its reference, gated metrics and validity."""
+
+    run: StoredRun
+    reference: StoredRun
+    metrics: ForkedMetrics
+    validity: Validity
+
+    @property
+    def run_id(self) -> str:
+        return str(self.run.manifest["identity"]["run_id"])
+
+    @property
+    def label(self) -> str:
+        return label(self.run)
+
+
+def analyze_runs(
+    runs: Sequence[StoredRun], references: Sequence[StoredRun], data_root: Path
+) -> tuple[RunHeadline, ...]:
+    """Gated metrics for every run with attribution, in run-identity order."""
+    analysed: list[RunHeadline] = []
+    for run in sorted(runs, key=lambda value: value.manifest["identity"]["run_id"]):
+        if run.attribution is None:
+            continue
+        inputs = rebuild_inputs(run, data_root)
+        reference = find_reference(run, references)
+        metrics = gated_metrics(inputs, reference.observations, run)
+        check = validity(inputs.jobs, run.records, run.observations, inputs.horizon_ms)
+        analysed.append(RunHeadline(run, reference, metrics, check))
+    if not analysed:
+        raise ValueError("No stored run has forked attribution")
+    return tuple(analysed)
+
+
+def load_folder(path: Path) -> tuple[StoredRun, ...]:
+    """One run folder, or every run folder directly under ``path``."""
+    if (path / "manifest.json").is_file():
+        return (load_run(path),)
+    return load_runs(path)
+
+
+# --- Output ------------------------------------------------------------------------------
+
+
+def _text(value: object) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value).lower()
+    return str(value)
+
+
+def _decimal(value: Fraction | float | None, places: int = 4) -> str:
+    return "n/a" if value is None else f"{float(value):.{places}f}"
+
+
+RUN_COLUMNS = (
+    "run_id",
+    "folder",
+    "label",
+    "root_seed",
+    "reference_run_id",
+    "valid",
+    "cap_violations",
+    "window_ms",
+    "placebo_k",
+    "worst_tenant",
+    "M1",
+    "M2",
+    "M3_gini",
+    "M3_clipped",
+    "jain",
+    "jain_total",
+    "M4_p95",
+    "M4_affected_share",
+    "M4_p95_affected",
+    "M5_useful_gpu_h",
+    "M5_ratio",
+    "M6_wasted_gpu_h",
+    "gq_jain",
+    "pairs",
+    "testable",
+    "gated_in",
+    "gated_out_share",
+)
+
+
+def run_row(headline: RunHeadline) -> dict[str, str]:
+    run = headline.metrics.run
+    tests = headline.metrics.tests
+    attribution = headline.run.attribution
+    assert attribution is not None
+    values: dict[str, object] = {
+        "run_id": headline.run_id,
+        "folder": headline.run.path.name,
+        "label": headline.label,
+        "root_seed": headline.run.root_seed,
+        "reference_run_id": headline.reference.manifest["identity"]["run_id"],
+        "valid": headline.validity.valid,
+        "cap_violations": headline.validity.violation_count,
+        "window_ms": attribution.window_ms,
+        "placebo_k": attribution.placebo_k,
+        "worst_tenant": run.worst_tenant,
+        "M1": run.worst_slowdown,
+        "M2": run.mean_slowdown,
+        "M3_gini": run.gini,
+        "M3_clipped": run.clipped_tenants,
+        "jain": run.jain,
+        "jain_total": run.jain_total,
+        "M4_p95": run.p95_slowdown,
+        "M4_affected_share": run.affected_share,
+        "M4_p95_affected": run.p95_affected_slowdown,
+        "M5_useful_gpu_h": Fraction(run.useful_gpu_ms, GPU_HOUR_MS),
+        "M5_ratio": run.useful_ratio,
+        "M6_wasted_gpu_h": run.wasted_gpu_hours,
+        "gq_jain": run.gq_jain,
+        "pairs": len(tests),
+        "testable": sum(test.testable for test in tests),
+        "gated_in": sum(test.gated_in for test in tests),
+        "gated_out_share": headline.metrics.gated_out_share,
+    }
+    return {name: _text(values[name]) for name in RUN_COLUMNS}
+
+
+TENANT_COLUMNS = (
+    "run_id",
+    "tenant",
+    "attributed_slowdown",
+    "attributed_gpu_per_quota_ms",
+    "direct_per_quota_ms",
+    "ledger_debt_ms",
+    "direct_share",
+    "bsd_mean",
+    "bsd_p95",
+)
+
+
+def tenant_rows(headline: RunHeadline) -> list[dict[str, str]]:
+    run = headline.metrics.run
+    return [
+        {
+            "run_id": headline.run_id,
+            "tenant": tenant,
+            "attributed_slowdown": _text(run.tenant_slowdown[tenant]),
+            "attributed_gpu_per_quota_ms": _text(run.attributed_gpu_per_quota_ms[tenant]),
+            "direct_per_quota_ms": _text(run.direct_per_quota_ms[tenant]),
+            "ledger_debt_ms": _text(run.ledger_debt_ms[tenant]),
+            "direct_share": _text(run.direct_share[tenant]),
+            "bsd_mean": _text(run.tenant_bsd_mean[tenant]),
+            "bsd_p95": _text(run.tenant_bsd_p95[tenant]),
+        }
+        for tenant in run.tenant_slowdown
+    ]
+
+
+TEST_COLUMNS = (
+    "run_id",
+    "event_id",
+    "tenant",
+    "indirect_gpu_ms",
+    "placebo_count",
+    "floor_gpu_ms",
+    "p_value",
+    "percentile_rank",
+    "testable",
+    "gated_in",
+)
+
+
+def placebo_test_rows(headline: RunHeadline) -> list[dict[str, str]]:
+    return [
+        {
+            "run_id": headline.run_id,
+            "event_id": _text(test.event_id),
+            "tenant": test.tenant,
+            "indirect_gpu_ms": _text(test.indirect_gpu_ms),
+            "placebo_count": _text(test.placebo_count),
+            "floor_gpu_ms": _text(test.floor_gpu_ms),
+            "p_value": _text(test.p_value),
+            "percentile_rank": _text(test.percentile_rank),
+            "testable": _text(test.testable),
+            "gated_in": _text(test.gated_in),
+        }
+        for test in headline.metrics.tests
+    ]
+
+
+def _write_csv(path: Path, columns: Sequence[str], rows: Iterable[dict[str, str]]) -> None:
+    with path.open("x", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, columns, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _key(name: str) -> str:
+    """A label as a draw-key entity: characters other than letters, digits and ``_.:-``
+    become ``_``."""
+    return re.sub(r"[^A-Za-z0-9_.:-]", "_", name)
+
+
+def summarize(
+    headlines: Sequence[RunHeadline], *, baseline: str = "throughput-greedy", analysis_seed: int = 0
+) -> dict[str, Any]:
+    """Per-label seed means and each label's paired M1 difference against ``baseline``."""
+    by_label: dict[str, list[RunHeadline]] = defaultdict(list)
+    for headline in headlines:
+        by_label[headline.label].append(headline)
+    labels: dict[str, Any] = {}
+    for name, items in sorted(by_label.items()):
+        seeds = [item.run.root_seed for item in items]
+        if len(set(seeds)) != len(seeds):
+            raise ValueError(f"Label {name!r} has more than one run for a seed")
+        runs = [item.metrics.run for item in items]
+        tenants = sorted(runs[0].tenant_slowdown, key=lambda tenant: tenant.encode("utf-8"))
+        jains = [run.jain for run in runs if run.jain is not None]
+        labels[name] = {
+            "runs": len(items),
+            "invalid": sum(not item.validity.valid for item in items),
+            "mean_M1": sum((run.worst_slowdown for run in runs), Fraction(0)) / len(runs),
+            "mean_M2": sum((run.mean_slowdown for run in runs), Fraction(0)) / len(runs),
+            "mean_jain": sum(jains, Fraction(0)) / len(jains) if jains else None,
+            "jain_defined": len(jains),
+            "pairs": sum(len(item.metrics.tests) for item in items),
+            "testable": sum(sum(t.testable for t in item.metrics.tests) for item in items),
+            "gated_in": sum(sum(t.gated_in for t in item.metrics.tests) for item in items),
+            "mean_x": {
+                tenant: sum((run.tenant_slowdown[tenant] for run in runs), Fraction(0)) / len(runs)
+                for tenant in tenants
+            },
+        }
+    comparisons: dict[str, Any] = {}
+    reference = {item.run.root_seed: item for item in by_label.get(baseline, [])}
+    for name, items in sorted(by_label.items()):
+        if name == baseline:
+            continue
+        paired = sorted((item.run.root_seed, item.metrics.run.worst_slowdown) for item in items)
+        diffs = [
+            reference[seed].metrics.run.worst_slowdown - value
+            for seed, value in paired
+            if seed in reference
+        ]
+        if len(diffs) < 2:
+            continue
+        comparison_id = f"headline.M1.{_key(baseline)}-{_key(name)}"
+        comparisons[name] = {
+            "seeds": len(diffs),
+            "mean_difference": sum(diffs, Fraction(0)) / len(diffs),
+            "bootstrap": paired_bootstrap(
+                diffs, comparison_id=comparison_id, analysis_seed=analysis_seed
+            ),
+            "sign_test": sign_test(diffs),
+        }
+    return {"baseline": baseline, "labels": labels, "paired_M1": comparisons}
+
+
+def markdown(summary: dict[str, Any]) -> str:
+    lines = [
+        "# Gated headline metrics",
+        "",
+        "Headline per job and event: direct time plus residual plus indirect harm when its "
+        "placebo test gates it in. Means over seeds.",
+        "",
+        "| Policy | Runs | Invalid | Mean M1 | Mean M2 | Mean Jain (defined) "
+        "| Gated in / testable / pairs |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for name, row in summary["labels"].items():
+        lines.append(
+            f"| {name} | {row['runs']} | {row['invalid']} | {_decimal(row['mean_M1'])} "
+            f"| {_decimal(row['mean_M2'])} | {_decimal(row['mean_jain'])} ({row['jain_defined']}) "
+            f"| {row['gated_in']} / {row['testable']} / {row['pairs']} |"
+        )
+    tenants = sorted(
+        {tenant for row in summary["labels"].values() for tenant in row["mean_x"]},
+        key=lambda tenant: tenant.encode("utf-8"),
+    )
+    lines += ["", "| Policy | " + " | ".join(tenants) + " |", "|---|" + "---|" * len(tenants)]
+    for name, row in summary["labels"].items():
+        cells = " | ".join(_decimal(row["mean_x"].get(tenant)) for tenant in tenants)
+        lines.append(f"| {name} | {cells} |")
+    if summary["paired_M1"]:
+        lines += [
+            "",
+            f"Paired M1, {summary['baseline']} minus each policy (descriptive):",
+            "",
+            "| Policy | Seeds | Mean difference | 95% percentile bootstrap "
+            "| + / - / ties | Sign p |",
+            "|---|---|---|---|---|---|",
+        ]
+        for name, row in summary["paired_M1"].items():
+            boot, test = row["bootstrap"], row["sign_test"]
+            lines.append(
+                f"| {name} | {row['seeds']} | {_decimal(row['mean_difference'])} "
+                f"| [{boot.lower:.4f}, {boot.upper:.4f}] "
+                f"| {test.positive} / {test.negative} / {test.ties} | {_decimal(test.p_value)} |"
+            )
+    return "\n".join(lines) + "\n"
+
+
+def _json(value: Any) -> Any:
+    if isinstance(value, Fraction):
+        return f"{value.numerator}/{value.denominator}"
+    if isinstance(value, dict):
+        return {str(key): _json(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json(item) for item in value]
+    if hasattr(value, "__dataclass_fields__"):
+        return {name: _json(getattr(value, name)) for name in value.__dataclass_fields__}
+    return value
+
+
+def write_headline(
+    headlines: Sequence[RunHeadline], out: Path, *, baseline: str = "throughput-greedy"
+) -> dict[str, Any]:
+    """Write runs.csv, tenants.csv, tests.csv, summary.json and summary.md to a new folder."""
+    out.mkdir(parents=True, exist_ok=False)
+    _write_csv(out / "runs.csv", RUN_COLUMNS, (run_row(item) for item in headlines))
+    _write_csv(
+        out / "tenants.csv",
+        TENANT_COLUMNS,
+        (row for item in headlines for row in tenant_rows(item)),
+    )
+    _write_csv(
+        out / "tests.csv",
+        TEST_COLUMNS,
+        (row for item in headlines for row in placebo_test_rows(item)),
+    )
+    summary = summarize(headlines, baseline=baseline)
+    document = {
+        **summary,
+        "runs": {
+            item.run_id: {"folder": item.run.path.name, "reference": item.reference.path.name}
+            for item in headlines
+        },
+    }
+    with (out / "summary.json").open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(json.dumps(_json(document), sort_keys=True, indent=2) + "\n")
+    with (out / "summary.md").open("x", encoding="utf-8", newline="\n") as stream:
+        stream.write(markdown(summary))
+    return summary
