@@ -198,7 +198,7 @@ def prepare(
         inputs_sha256=hashlib.sha256(provenance.workload).hexdigest(),
         history_sha256=None if history is None else hashlib.sha256(history).hexdigest(),
     )
-    policy = build_policy(effective, inputs.tenants, effective.root_seed)
+    policy = build_policy(effective, inputs.tenants, effective.root_seed, inputs.events)
     return PreparedRun(effective, inputs, identity, policy)
 
 

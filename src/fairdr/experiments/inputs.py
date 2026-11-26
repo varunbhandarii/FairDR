@@ -13,7 +13,7 @@ from fairdr.policies.admission import AdmissionAwareFairDR
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.common import _require_int
 from fairdr.policies.fairdr import FairDR
-from fairdr.workload.attributes import tenant_tiers
+from fairdr.workload.attributes import event_tenant_orders, tenant_tiers
 
 
 def build_engine_inputs(
@@ -69,11 +69,17 @@ def build_engine_inputs(
 
 
 def build_policy(
-    config: RunConfig, tenants: Sequence[TenantSpec], root_seed: int
+    config: RunConfig,
+    tenants: Sequence[TenantSpec],
+    root_seed: int,
+    events: Sequence[CurtailmentEvent],
 ) -> CurtailmentPolicy[Any]:
-    """Construct a configured policy; fixed-priority tiers use the shared attribute helper."""
+    """Construct a configured policy. Seeded construction parameters (fixed-priority tiers,
+    per-event tenant orders) are materialized here, before time zero, from the run's tenants,
+    root seed and event calendar."""
     _require_int("root_seed", root_seed)
     scoring = config.policy.scoring
+    names = tuple(tenant.tenant for tenant in tenants)
     match config.policy.name:
         case "fairdr":
             return (
@@ -82,7 +88,10 @@ def build_policy(
         case "throughput-greedy":
             return baselines.ThroughputGreedy(scoring)
         case "per-event-proportional":
-            return baselines.PerEventProportional(scoring)
+            return baselines.PerEventProportional(
+                scoring,
+                event_tenant_orders(root_seed, names, (event.event_id for event in events)),
+            )
         case "hypp-cumulative-watts":
             return baselines.HyPPCumulativeWatts(scoring)
         case "astraea-style":
@@ -90,6 +99,4 @@ def build_policy(
         case "round-robin-burden":
             return baselines.RoundRobinBurden()
         case "fixed-priority":
-            return baselines.FixedPriority(
-                tenant_tiers(root_seed, (tenant.tenant for tenant in tenants))
-            )
+            return baselines.FixedPriority(tenant_tiers(root_seed, names))

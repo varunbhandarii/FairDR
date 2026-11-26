@@ -8,6 +8,7 @@ at 240 W reserve 240 W and free 210 W each (bare idle 30 W), so a job's relief i
 from collections.abc import Sequence
 from dataclasses import replace
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -16,6 +17,7 @@ from fairdr.model.inputs import CurtailmentEvent, TenantSpec
 from fairdr.model.records import JobState
 from fairdr.policies.api import Action, CancelPause, ClusterView, Pause, Resume
 from fairdr.policies.baselines import (
+    EventOrder,
     PerEventProportional,
     ProportionalState,
     TenantDraw,
@@ -229,3 +231,48 @@ def test_random_views_give_well_formed_deterministic_actions(
     if projected_reserved_w(remaining, pauses, deadline_ms=deadline) > event.target_w:
         for job_id in candidates.difference(pauses):
             assert marginal_relief_w(remaining, pauses, job_id, deadline_ms=deadline) <= 0
+
+
+def test_seeded_order_breaks_equal_draws_and_larger_draw_still_goes_first() -> None:
+    # Equal draws of 1,920 W and a need of 840 W: the event's first-ordered tenant, B,
+    # sheds its gang; its overshoot covers A. A larger draw still goes first whatever the
+    # seeded order says.
+    seeded = PerEventProportional(FairDRConfig(), (EventOrder(1, ("B", "A")),))
+    drafts = [JobDraft(1, "A", 8), JobDraft(2, "B", 8)]
+    probe = cluster_view(TWO, drafts, now_ms=40 * MINUTE, event=EVENT)
+    event = replace(EVENT, target_w=probe.reserved_power_w - 840)
+    view = cluster_view(TWO, drafts, now_ms=40 * MINUTE, event=event)
+    actions, state = seeded.on_signal(view, event, seeded.init_state(TWO))
+    assert actions == [Pause(2)]
+    assert state.draws == (TenantDraw("B", 1_920), TenantDraw("A", 1_920))
+    unequal = [JobDraft(1, "A", 8), JobDraft(2, "B", 4)]
+    probe = cluster_view(TWO, unequal, now_ms=40 * MINUTE, event=EVENT)
+    event = replace(EVENT, target_w=probe.reserved_power_w - 840)
+    view = cluster_view(TWO, unequal, now_ms=40 * MINUTE, event=event)
+    assert seeded.on_signal(view, event, seeded.init_state(TWO))[1].draws[0].tenant == "A"
+
+
+@pytest.mark.parametrize(
+    "orders",
+    [
+        (EventOrder(2, ("A", "B")), EventOrder(1, ("A", "B"))),
+        (EventOrder(1, ("A", "B")), EventOrder(1, ("B", "A"))),
+        (EventOrder(1, ("A", "A")),),
+        (EventOrder(-1, ("A", "B")),),
+    ],
+)
+def test_event_orders_are_listed_once_in_increasing_event_id(
+    orders: tuple[EventOrder, ...],
+) -> None:
+    with pytest.raises(ValueError):
+        PerEventProportional(FairDRConfig(), orders)
+
+
+def test_event_orders_must_cover_the_tenants_and_the_events_seen() -> None:
+    with pytest.raises(ValueError, match="every tenant"):
+        PerEventProportional(FairDRConfig(), (EventOrder(1, ("A",)),)).init_state(TWO)
+    seeded = PerEventProportional(FairDRConfig(), (EventOrder(2, ("A", "B")),))
+    drafts = [JobDraft(1, "A", 8), JobDraft(2, "B", 8)]
+    view = cluster_view(TWO, drafts, now_ms=40 * MINUTE, event=EVENT)
+    with pytest.raises(ValueError, match="event 1"):
+        seeded.on_signal(view, EVENT, seeded.init_state(TWO))

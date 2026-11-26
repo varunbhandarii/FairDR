@@ -4,7 +4,10 @@ from decimal import Decimal
 
 import pytest
 
+from fairdr.policies.baselines import EventOrder
 from fairdr.workload.attributes import (
+    event_order_key,
+    event_tenant_orders,
     job_power_permille,
     predicted_service_ms,
     tenant_priority,
@@ -22,6 +25,18 @@ def test_tenant_tiers_use_the_registered_stream_in_byte_order() -> None:
     assert (tenant_priority("A", 1), tenant_priority("B", 1)) == (1, 0)
     tiers = tenant_tiers(0, ["B", "A", "B"])
     assert [(tier.tenant, tier.tier) for tier in tiers] == [("A", 2), ("B", 0)]
+
+
+def test_event_orders_use_the_registered_stream_keyed_by_tenant_and_event() -> None:
+    # Pinned keys in tests/unit/test_rng.py: the smaller key goes first.
+    assert event_order_key("A", 1, 0) == 150955038903269680
+    assert event_order_key("B", 2, 0) == 6292567647038269117
+    assert event_tenant_orders(0, ["B", "A", "B"], [3, 1, 2, 1]) == (
+        EventOrder(1, ("A", "B")),
+        EventOrder(2, ("B", "A")),
+        EventOrder(3, ("B", "A")),
+    )
+    assert event_tenant_orders(0, ["A", "B"], []) == ()
 
 
 @pytest.mark.parametrize(

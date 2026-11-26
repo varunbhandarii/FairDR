@@ -86,7 +86,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         for run in sorted(runs, key=lambda item: item.manifest["identity"]["run_id"]):
             inputs = rebuild_inputs(run, args.data_root)
             config = RunConfig.model_validate(run.configuration)
-            policy = build_policy(config, inputs.tenants, config.root_seed)
+            policy = build_policy(config, inputs.tenants, config.root_seed, inputs.events)
             result = run_attribution(inputs, policy, window_ms=None)
             ends = {event.event_id: event.end_ms for event in inputs.events}
             long_windows = {

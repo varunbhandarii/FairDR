@@ -73,7 +73,7 @@ def make_policy(config: RunConfig, policy: str, inputs: EngineInputs) -> Curtail
         return LeastDebtFirst(config.policy.scoring)
     if policy == "water-filling":
         return WaterFilling(config.policy.scoring)
-    return build_policy(config, inputs.tenants, config.root_seed)
+    return build_policy(config, inputs.tenants, config.root_seed, inputs.events)
 
 
 def one_run(task: tuple[str, str, int, str, int]) -> dict[str, Any]:
@@ -83,7 +83,9 @@ def one_run(task: tuple[str, str, int, str, int]) -> dict[str, Any]:
     calendar = load_calendar(Path(events_path))[seed]
     inputs = build_engine_inputs(config, jobs, calendar)
     reference_inputs = build_engine_inputs(config, jobs, ())
-    reference = engine.create_sim(reference_inputs, build_policy(config, inputs.tenants, seed))
+    reference = engine.create_sim(
+        reference_inputs, build_policy(config, inputs.tenants, seed, reference_inputs.events)
+    )
     engine.run_until(reference, reference_inputs.horizon_ms)
     transitions = engine.records(reference).transitions
     initial = transitions[0].power_before_w if transitions else 0

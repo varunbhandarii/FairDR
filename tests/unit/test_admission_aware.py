@@ -137,10 +137,10 @@ def test_the_runner_builds_the_variant_only_when_the_flag_is_on() -> None:
     raw = base.model_dump()
     raw["policy"]["name"] = "fairdr"
     off = type(base).model_validate(raw)
-    assert type(build_policy(off, (), 0)) is FairDR
+    assert type(build_policy(off, (), 0, ())) is FairDR
     raw["policy"]["admission_aware"] = True
     on = type(base).model_validate(raw)
-    assert type(build_policy(on, (), 0)) is AdmissionAwareFairDR
+    assert type(build_policy(on, (), 0, ())) is AdmissionAwareFairDR
 
 
 def test_the_flag_enters_the_run_identity_only_when_on() -> None:

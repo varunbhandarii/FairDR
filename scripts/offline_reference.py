@@ -89,7 +89,7 @@ def build(
     events = [*calendar, *((EVENING,) if instance.evening else ())]
     inputs = build_engine_inputs(config, kept, events)
     reference = engine.create_sim(
-        replace(inputs, events=()), build_policy(config, inputs.tenants, config.root_seed)
+        replace(inputs, events=()), build_policy(config, inputs.tenants, config.root_seed, ())
     )
     engine.run_until(reference, inputs.horizon_ms)
     transitions = engine.records(reference).transitions
@@ -175,7 +175,9 @@ def run_instance(
         raw = config.model_dump()
         raw["policy"]["name"] = name
         policy_config = RunConfig.model_validate(raw)
-        candidates[name] = build_policy(policy_config, inputs.tenants, config.root_seed)
+        candidates[name] = build_policy(
+            policy_config, inputs.tenants, config.root_seed, inputs.events
+        )
     candidates["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
     candidates["water-filling"] = WaterFilling(config.policy.scoring)
     for name, policy in candidates.items():

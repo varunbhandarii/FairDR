@@ -8,6 +8,8 @@ HyPP keys are committed W·min per quota GPU; commitments are stored in W·ms.
 
 from decimal import Decimal
 
+import pytest
+
 from fairdr.config import FairDRConfig
 from fairdr.policies.baselines import (
     AstraeaStyle,
@@ -18,6 +20,7 @@ from fairdr.policies.baselines import (
     TenantWattTime,
     ThroughputGreedy,
 )
+from fairdr.workload.attributes import event_tenant_orders
 from tests.fixtures.micro import MINUTE, a1, a2, c1, c3, h1, h2, h3, run, ti1, victims
 
 CONFIG = FairDRConfig(eta=Decimal(0))
@@ -109,11 +112,32 @@ def test_c2_proportional_repeats_its_split_regardless_of_the_first_event() -> No
 
 
 def test_c3_byte_order_ties_put_every_equal_draw_event_on_the_same_tenant() -> None:
-    # Regression record of the byte-order tie: equal draws of 1,920 W, shares 420 W each.
-    # A goes first and its single gang frees 1,680 W; the carry of 1,260 covers B. Every
-    # event lands on A, an artifact of indivisible gangs, not of memorylessness.
+    # Regression record of the byte-order tie (no seeded orders): equal draws of 1,920 W,
+    # shares 420 W each. A goes first and its single gang frees 1,680 W; the carry of 1,260
+    # covers B. Every event lands on A, an artifact of indivisible gangs and a fixed tie
+    # order, not of memorylessness.
     outcome = run(c3(), PerEventProportional(CONFIG))
     assert victims(outcome) == [[1], [1], [1]]
+
+
+@pytest.mark.parametrize(
+    ("root_seed", "expected"),
+    [
+        # Keys from tests/unit/test_rng.py (stream baseline.event_tenant_order, entity the
+        # tenant, draw index the event ID); the smaller key goes first. Seed 0: E1 A 0x0218
+        # < B 0x0a98; E2 B 0x5753 < A 0x7e67; E3 B 0x53a8 < A 0x6904. Seed 1: E1 B 0x6dad
+        # < A 0x8e94; E2 A 0xe363 < B 0xf089; E3 A 0x9720 < B 0xfa7b.
+        (0, [[1], [2], [2]]),
+        (1, [[2], [1], [1]]),
+    ],
+)
+def test_c3_seeded_orders_put_each_event_on_its_first_ordered_tenant(
+    root_seed: int, expected: list[list[int]]
+) -> None:
+    inputs = c3()
+    orders = event_tenant_orders(root_seed, ("A", "B"), (e.event_id for e in inputs.events))
+    outcome = run(inputs, PerEventProportional(CONFIG, orders))
+    assert victims(outcome) == expected
 
 
 def test_c3_hypp_alternates_on_the_same_instance() -> None:

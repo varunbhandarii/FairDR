@@ -476,7 +476,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         inputs = rebuild_inputs(run, args.data_root)
 
         def factory(config: RunConfig = config, inputs: EngineInputs = inputs) -> Any:
-            return build_policy(config, inputs.tenants, config.root_seed)
+            return build_policy(config, inputs.tenants, config.root_seed, inputs.events)
 
         name = f"{label(run)} seed {run.root_seed}"
         if "planted" in parts and run.root_seed in seeds:
