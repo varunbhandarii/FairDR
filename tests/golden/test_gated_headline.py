@@ -15,6 +15,9 @@ toy instances (A* = Ddir + R + G * I per job and event); none is output of the c
   gate refuses this run rather than gating all of its indirect harm out;
 - Toy 3: E1's 3 min of restore after its window is E1's residual, so J1's headline is
   63 + 3 + 65 = 131 min and x_A = 131/600, not the 16/75 of attributed delay alone.
+
+Every toy run is configured with the 10 s slowdown floor, so the default tau and tau passed
+as 10,000 ms must give these values and identical output files, byte for byte.
 """
 
 import csv
@@ -200,28 +203,39 @@ def test_the_gated_headline_matches_the_hand_values(case: str, tmp_path: Path) -
         with pytest.raises(ValueError, match="exported without shakes"):
             analyze_runs(runs, runs, tmp_path)
     (headline,) = analyze_runs(runs, runs, tmp_path, gate=gate)
+    (explicit,) = analyze_runs(runs, runs, tmp_path, gate=gate, tau_ms=10_000)
     assert headline.metrics.gate == gate
     assert headline.validity.valid
     assert headline.reference.configuration["events"] == []
+    assert headline.tau_ms == explicit.tau_ms == 10_000
     with (GOLDEN / f"{case}.csv").open(encoding="utf-8", newline="") as stream:
         expected = {(row["name"], row["key"]): row["value"] for row in csv.DictReader(stream)}
     assert _values(headline.metrics) == expected
+    assert _values(explicit.metrics) == expected
 
     out = tmp_path / "analysis"
     write_headline((headline,), out)
-    assert sorted(path.name for path in out.iterdir()) == [
+    write_headline((explicit,), tmp_path / "explicit")
+    names = sorted(path.name for path in out.iterdir())
+    assert names == [
+        "paired.csv",
         "runs.csv",
         "summary.json",
         "summary.md",
         "tenants.csv",
         "tests.csv",
     ]
+    for name in names:
+        assert (out / name).read_bytes() == (tmp_path / "explicit" / name).read_bytes(), name
     with (out / "runs.csv").open(encoding="utf-8", newline="") as stream:
         (row,) = list(csv.DictReader(stream))
-    assert (row["M1"], row["worst_tenant"]) == (
+    assert (row["M1"], row["worst_tenant"], row["tau_ms"]) == (
         expected[("M1", headline.metrics.run.worst_tenant)],
         headline.metrics.run.worst_tenant,
+        "10000",
     )
+    # Every toy job runs at least 30 min, so none is shorter than the 10 s floor.
+    assert (row["M1_short_jobs"], row["M1_short_share"]) == ("0", "0")
     with pytest.raises(FileExistsError):
         write_headline((headline,), out)
 
