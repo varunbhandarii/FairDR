@@ -133,7 +133,11 @@ class SolverSettings:
 
 @dataclass(frozen=True, slots=True)
 class StageResult:
-    """One solve: its status, best objective and proven bound (scaled by ``K``)."""
+    """One solve: its status, best objective and proven bound (scaled by ``K``).
+
+    ``stopped_by`` names what ended a solve that is neither OPTIMAL nor INFEASIBLE: the
+    deterministic limit, the wall-clock cap, or otherwise the memory cap.
+    """
 
     stage: int
     status: str
@@ -142,6 +146,7 @@ class StageResult:
     deterministic_time: float
     wall_time_s: float
     wall_capped: bool
+    stopped_by: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -420,6 +425,14 @@ def lower_bound(
         model.minimize(objective)
         status = _STATUS.get(solver.solve(model), "UNKNOWN")
         found = status in ("OPTIMAL", "FEASIBLE")
+        if status in ("OPTIMAL", "INFEASIBLE", "MODEL_INVALID"):
+            stopped = ""
+        elif solver.wall_time >= settings.wall_time_s:
+            stopped = "wall time"
+        elif solver.deterministic_time >= settings.deterministic_time:
+            stopped = "deterministic time"
+        else:
+            stopped = "memory"
         return StageResult(
             stage,
             status,
@@ -428,6 +441,7 @@ def lower_bound(
             solver.deterministic_time,
             solver.wall_time,
             status != "OPTIMAL" and solver.wall_time >= settings.wall_time_s,
+            stopped,
         )
 
     first = solve(1, worst)
