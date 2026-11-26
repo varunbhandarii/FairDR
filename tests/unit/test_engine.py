@@ -1,6 +1,6 @@
 """Engine lifecycle, checkpoint, snapshot and validation tests."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 
 import numpy as np
@@ -179,15 +179,7 @@ def test_snapshot_restore_digest_and_observation_are_neutral() -> None:
 
 def test_validation_rejects_bad_capacity() -> None:
     inputs = _inputs()
-    bad = EngineInputs(
-        inputs.jobs,
-        (TenantSpec("A", 7, (0,)), inputs.tenants[1]),
-        inputs.nodes,
-        inputs.power,
-        (),
-        0,
-        inputs.horizon_ms,
-    )
+    bad = replace(inputs, tenants=(TenantSpec("A", 7, (0,)), inputs.tenants[1]))
     with pytest.raises(InvalidInputError, match="quota"):
         create_sim(bad, PassivePolicy())
 
@@ -332,14 +324,10 @@ def test_placement_uses_the_node_width() -> None:
     run_until(sim, 100 * MINUTE)
     assert [job.finish_ms for job in observe_jobs(sim)] == [10 * MINUTE, 20 * MINUTE]
     mixed = _single_tenant((_job(1, "A", 4, MINUTE),), (), node_gpus=4, nodes=2)
-    mixed = EngineInputs(
-        mixed.jobs,
-        (TenantSpec("A", 12, (0, 1)),),
-        (NodeSpec(0, "A", 4), NodeSpec(1, "A", 8)),
-        mixed.power,
-        (),
-        0,
-        mixed.horizon_ms,
+    mixed = replace(
+        mixed,
+        tenants=(TenantSpec("A", 12, (0, 1)),),
+        nodes=(NodeSpec(0, "A", 4), NodeSpec(1, "A", 8)),
     )
     with pytest.raises(InvalidInputError):
         create_sim(mixed, PassivePolicy())

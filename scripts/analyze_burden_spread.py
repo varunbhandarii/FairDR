@@ -188,6 +188,9 @@ def analyze(
     configuration = runs[0].configuration
     if configuration["checkpoint"]["interval_ms"] is not None:
         raise ValueError("This analysis assumes periodic checkpoints are disabled")
+    if any((run.configuration.get("workload") or {}).get("arrival_shake") for run in runs):
+        # read_slice takes each submit time from the slice, unshaken.
+        raise ValueError("This analysis assumes arrival shaking is off")
     jobs, cancelled = read_slice(slice_bytes, configuration["checkpoint"]["stall_ms"])
     tenants = _tenants(configuration)
     horizon_ms = configuration["horizon_ms"]
