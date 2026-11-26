@@ -1359,8 +1359,11 @@ def _backfill_deferred(sim: Sim, tenant: str, head: int) -> None:
     earlier, never later. The reservation is not protected against a policy that resumes
     paused jobs before ``E`` onto other nodes, or orders a tenant's resumes differently, a
     new event's cap, a node of ``N`` that drains during the cap, or a head whose ON part of
-    ``N`` frees after ``E`` (it starts once that part is free plus the wake). Under the
-    default, ``"blocked"``, the tenant does not backfill while its head is DEFERRED.
+    ``N`` frees after ``E`` (it starts once that part is free plus the wake). An overrun can
+    also act through a resume: a job that outlives its estimate on nodes the replay gave a
+    paused job sends that job elsewhere at ``E``, possibly onto ``N``, although the resumed
+    job itself stays within its estimate. Under the default, ``"blocked"``, the tenant does
+    not backfill while its head is DEFERRED.
     """
     if sim.inputs.deferred_backfill == "reserved":
         _backfill(sim, tenant, head, waking=False, deferred=True)
