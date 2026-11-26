@@ -4,14 +4,25 @@ import csv
 import importlib.util
 import json
 from collections.abc import Callable
+from dataclasses import replace
+from fractions import Fraction
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import pytest
 
-from fairdr.experiments.headline import analyze_runs, load_folder
-from tests.fixtures.toys import toy1
+from fairdr.experiments.headline import (
+    RunHeadline,
+    ShortJobShare,
+    analyze_runs,
+    load_folder,
+    short_job_share,
+    summarize,
+    write_headline,
+)
+from fairdr.metrics import inference, stats
+from tests.fixtures.toys import MINUTE_MS, toy1
 from tests.golden.test_gated_headline import _export, _slice
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "analyze_gated_headline.py"
@@ -107,7 +118,7 @@ def test_runs_without_shakes_or_placebos_take_the_gate_none(
     _script().main([*arguments, str(out), "--gate", "none"])
     assert "4 runs, gate none" in capsys.readouterr().out
     summary = (out / "summary.md").read_text(encoding="utf-8")
-    assert summary.startswith("# Ungated headline metrics (gate: none)\n")
+    assert summary.startswith("# Ungated headline metrics (gate: none, tau: 10000 ms)\n")
     # Toy 1 by hand: with G = 1, J4 keeps its 3 min of indirect harm, so x_B = 49/40 under
     # both policies; each run's two pairs are gated in untested, and B's is harmed.
     assert "| throughput-greedy | 2 | 0 | 1.2250 | 0.6125 |" in summary
@@ -173,10 +184,11 @@ def test_the_gate_none_matches_the_shaken_gate_when_that_gates_every_pair_in(
             label: row[name] for label, row in summaries[1]["labels"].items()
         }
     assert summaries[0]["paired_M1"] == summaries[1]["paired_M1"]
+    assert summaries[0]["paired_secondary"] == summaries[1]["paired_secondary"]
     assert (
         (shaken / "summary.md")
         .read_text(encoding="utf-8")
-        .startswith("# Gated headline metrics (gate: shaken)\n")
+        .startswith("# Gated headline metrics (gate: shaken, tau: 10000 ms)\n")
     )
 
 
@@ -331,3 +343,294 @@ def test_the_dose_gate_reads_exported_dose_placebos_and_reports_the_diagnostic(
     summary = (tmp_path / "shaken" / "summary.md").read_text(encoding="utf-8")
     assert "| throughput-greedy | 2 | 0 | 1.2250 |" in summary
     assert "| 0 / 2 |" in summary
+
+
+# --- The slowdown floor tau and the short-job share of M1 ------------------------------------
+
+F = Fraction
+
+
+def test_tau_recomputes_the_slowdowns_and_the_short_job_share(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Toy 1 by hand under the gate none. J3 (180 min) and J4 (30 min) of B are each
+    delayed 63 min and A is not delayed, so B is the worst tenant at every tau:
+
+    - tau = 10 s, the configured floor: AS_3 = 63/180, AS_4 = 63/30 and x_B = 49/40; no job
+      is shorter than tau, so the share is 0;
+    - tau = 60 min: AS_4 = 63/60 = 21/20 and x_B = (7/20 + 21/20) / 2 = 7/10; J4 is short
+      and contributes (21/20) / 2 = 21/40 of x_B, a share of 3/4;
+    - tau = 180 min: AS_3 = AS_4 = 63/180 = 7/20 and x_B = 7/20; J3's R_j equals tau, so it
+      is not short and J4 alone contributes 7/40, a share of 1/2.
+    """
+    results = _export_matrix(tmp_path, 0)
+    arguments = [str(results), "--data-root", str(tmp_path), "--gate", "none", "--out"]
+    cases = {
+        None: ("10000", "49/40", "49/80", "0", "0"),
+        60 * MINUTE_MS: ("3600000", "7/10", "7/20", "1", "3/4"),
+        180 * MINUTE_MS: ("10800000", "7/20", "7/40", "1", "1/2"),
+    }
+    for tau, (shown, m1, m2, short, share) in cases.items():
+        out = tmp_path / f"tau-{shown}"
+        option = [] if tau is None else ["--tau-ms", str(tau)]
+        _script().main([*arguments, str(out), *option])
+        assert f"4 runs, gate none, tau {shown} ms" in capsys.readouterr().out
+        assert {
+            (
+                row["tau_ms"],
+                row["worst_tenant"],
+                row["worst_exposed_jobs"],
+                row["M1"],
+                row["M1_short_jobs"],
+                row["M1_short_share"],
+                row["M2"],
+            )
+            for row in _rows(out / "runs.csv")
+        } == {(shown, "B", "2", m1, short, share, m2)}
+        tenants = _rows(out / "tenants.csv")
+        assert {row["tau_ms"] for row in tenants} == {shown}
+        assert {row["attributed_slowdown"] for row in tenants if row["tenant"] == "B"} == {m1}
+        assert {row["tau_ms"] for row in _rows(out / "tests.csv")} == {shown}
+        paired = _rows(out / "paired.csv")
+        assert [row["metric"] for row in paired] == ["M1", "M2", "M3", "M4", "M5", "M6"]
+        assert {row["tau_ms"] for row in paired} == {shown}
+        summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+        assert summary["tau_ms"] == int(shown)
+        assert summary["labels"]["throughput-greedy"]["mean_M1_short_share"] == _fraction(share)
+        text = (out / "summary.md").read_text(encoding="utf-8")
+        assert text.startswith(f"# Ungated headline metrics (gate: none, tau: {shown} ms)\n")
+        assert f"| throughput-greedy | 2 | 0 | {float(Fraction(m1)):.4f} |" in text
+        cells = f"{float(Fraction(share)):.4f} (2) | {short}.00 | 2.00 |"
+        assert f"| throughput-greedy | {cells}" in text
+
+
+def _fraction(text: str) -> str:
+    """A fraction as summary.json spells it, always with a denominator."""
+    value = Fraction(text)
+    return f"{value.numerator}/{value.denominator}"
+
+
+def test_tau_defaults_to_the_configured_floor_and_one_analysis_has_one(tmp_path: Path) -> None:
+    results = _export_matrix(tmp_path, 0)
+    hour = _set("configuration", "policy", "scoring", "slowdown_floor_ms", value=60 * MINUTE_MS)
+    for seed in (0, 1):
+        _amend(results, "fairdr", seed, hour)
+    runs = load_folder(results)
+    with pytest.raises(ValueError, match="configured with different slowdown floors"):
+        analyze_runs(runs, runs, tmp_path, gate="none")
+    # A tau chosen for the analysis settles it; each policy scored with its own floor.
+    headlines = analyze_runs(runs, runs, tmp_path, gate="none", tau_ms=10_000)
+    assert {headline.metrics.run.worst_slowdown for headline in headlines} == {Fraction(49, 40)}
+    for seed in (0, 1):
+        _amend(results, "throughput-greedy", seed, hour)
+    runs = load_folder(results)
+    headlines = analyze_runs(runs, runs, tmp_path, gate="none")
+    assert {
+        (headline.tau_ms, headline.metrics.run.worst_slowdown, headline.short.share)
+        for headline in headlines
+    } == {(60 * MINUTE_MS, Fraction(7, 10), Fraction(3, 4))}
+    for tau in (0, -1, True):
+        with pytest.raises(ValueError, match="positive whole number of ms"):
+            analyze_runs(runs, runs, tmp_path, gate="none", tau_ms=tau)
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "1.5", "ten"])
+def test_the_command_takes_tau_as_a_positive_whole_number_of_ms(
+    value: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        _script().main([str(tmp_path), "--out", str(tmp_path / "out"), "--tau-ms", value])
+    assert raised.value.code == 2
+    assert "argument --tau-ms" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_short_job_share_is_undefined_without_net_harm_to_the_worst_tenant(
+    tmp_path: Path,
+) -> None:
+    runs = load_folder(_export_matrix(tmp_path, 0))
+    tau = 60 * MINUTE_MS
+    run = analyze_runs(runs, runs, tmp_path, gate="none", tau_ms=tau)[0].metrics.run
+    assert short_job_share(toy1().jobs, run, tau) == ShortJobShare("B", 2, 1, Fraction(3, 4))
+    # J3 gaining what J4 loses leaves x_B = 0, still above x_A = -1: no share to divide.
+    offset = replace(
+        run,
+        attributed_slowdown={1: F(-1), 2: F(-1), 3: F(-21, 20), 4: F(21, 20)},
+        tenant_slowdown={"A": F(-1), "B": F(0)},
+        worst_tenant="B",
+        worst_slowdown=F(0),
+    )
+    assert short_job_share(toy1().jobs, offset, tau) == ShortJobShare("B", 2, 1, None)
+
+
+# --- Paired comparisons of M2 to M6 ----------------------------------------------------------
+
+SYNTHETIC: dict[str, dict[str, list[Any]]] = {
+    "M1": {
+        "throughput-greedy": [F(3), F(5, 2), F(4), F(7, 2), F(5)],
+        "fairdr eta=1": [F(2), F(5, 2), F(3), F(4), F(9, 2)],
+        "fairdr eta=2": [F(1), F(2), F(3, 2), F(2), F(5, 2)],
+    },
+    "M2": {
+        "throughput-greedy": [F(1), F(1), F(2), F(2), F(3)],
+        "fairdr eta=1": [F(3, 2), F(1), F(1), F(5, 2), F(2)],
+        "fairdr eta=2": [F(1, 2), F(1, 4), F(1), F(3, 4), F(2)],
+    },
+    "M3": {
+        "throughput-greedy": [F(1, 2), F(2, 5), F(3, 5), F(1, 3), F(1, 4)],
+        "fairdr eta=1": [F(1, 2)] * 5,
+        "fairdr eta=2": [F(1, 10), F(1, 5), F(3, 10), F(1, 5), F(1, 10)],
+    },
+    "M4": {
+        "throughput-greedy": [F(10), F(12), F(9), F(11), F(14)],
+        "fairdr eta=1": [F(9), F(13), F(9), F(10), F(12)],
+        "fairdr eta=2": [F(5), None, F(6), F(4), F(7)],
+    },
+    # Useful GPU-ms: eta 1 matches the baseline in every seed (the ties rule).
+    "M5": {
+        "throughput-greedy": [36_000_000, 72_000_000, 36_000_000, 54_000_000, 90_000_000],
+        "fairdr eta=1": [36_000_000, 72_000_000, 36_000_000, 54_000_000, 90_000_000],
+        "fairdr eta=2": [32_400_000, 72_000_000, 28_800_000, 52_200_000, 86_400_000],
+    },
+    "M6": {
+        "throughput-greedy": [F(1), F(2), F(1), F(3), F(2)],
+        "fairdr eta=1": [F(1), F(3, 2), F(1), F(5, 2), F(2)],
+        "fairdr eta=2": [F(2), F(3), F(5, 2), F(4), F(3)],
+    },
+}
+"""Per metric and label, one value per seed 0 to 4. M4 is undefined for eta 2 in seed 1,
+which drops that seed from eta 2's M4 comparison."""
+FIELDS = {
+    "M1": "worst_slowdown",
+    "M2": "mean_slowdown",
+    "M3": "gini",
+    "M4": "p95_slowdown",
+    "M5": "useful_gpu_ms",
+    "M6": "wasted_gpu_hours",
+}
+TITLES = {
+    "M2": "mean attributed slowdown",
+    "M3": "corrected Gini of the clipped tenant slowdowns",
+    "M4": "nearest-rank p95 per-job attributed slowdown",
+    "M5": "useful work in GPU-hours",
+    "M6": "wasted GPU-hours",
+}
+LABELS = ("fairdr eta=1", "fairdr eta=2")
+
+
+def _synthetic(headline: RunHeadline) -> RunHeadline:
+    seed = headline.run.root_seed
+    values = {FIELDS[metric]: SYNTHETIC[metric][headline.label][seed] for metric in FIELDS}
+    run = replace(headline.metrics.run, **values)
+    return replace(headline, metrics=replace(headline.metrics, run=run))
+
+
+def _diffs(metric: str, label: str) -> list[Fraction]:
+    """The baseline minus the label, seed by seed, in GPU-hours for M5."""
+    scale = 3_600_000 if metric == "M5" else 1
+    pairs = zip(SYNTHETIC[metric]["throughput-greedy"], SYNTHETIC[metric][label], strict=True)
+    return [F(before - after, scale) for before, after in pairs if after is not None]
+
+
+def _comparison_id(metric: str, label: str) -> str:
+    return f"headline.{metric}.throughput-greedy-{label.replace(' ', '_').replace('=', '_')}"
+
+
+def _check_family(found: dict[str, inference.PairedComparison], metric: str) -> None:
+    """Each comparison against a direct computation with the stats and inference modules."""
+    assert set(found) == set(LABELS)
+    diffs = {label: _diffs(metric, label) for label in LABELS}
+    tested = [label for label in LABELS if any(diffs[label])]
+    ids = {label: _comparison_id(metric, label) for label in LABELS}
+    p_values = {
+        label: inference.sign_flip_test(diffs[label], comparison_id=ids[label]).p_value
+        for label in tested
+    }
+    holm = inference.holm({ids[label]: p_values[label] for label in tested})
+    level = F(1, 20) / max(1, len(tested))
+    for label in LABELS:
+        row, values, key = found[label], diffs[label], ids[label]
+        sign = stats.sign_test(values)
+        assert row.comparison_id == key
+        assert (row.n, row.estimate) == (len(values), stats.mean(values))
+        assert (row.positive, row.negative, row.zeros) == (sign.positive, sign.negative, sign.ties)
+        if label not in tested:
+            assert row.identical and row.permutation is None and row.holm_p is None
+            continue
+        assert row.permutation is not None and row.wilcoxon is not None
+        assert row.permutation.p_value == p_values[label]
+        assert row.holm_p == holm[key]
+        assert row.intervals == (
+            inference.t_interval(values),
+            inference.bca_interval(values, comparison_id=key),
+            inference.bootstrap_t_interval(values, comparison_id=key),
+        )
+        # The tabulated t quantile of the stats module is rounded to three decimals.
+        t, found_t = stats.student_t_interval(values), row.intervals[0]
+        assert found_t.lower is not None and found_t.upper is not None
+        assert found_t.lower + found_t.upper == pytest.approx(t.lower + t.upper, abs=1e-12)
+        assert found_t.upper - found_t.lower == pytest.approx(t.upper - t.lower, rel=1e-3)
+        adjusted = (
+            inference.t_interval(values, alpha=level),
+            inference.bca_interval(values, comparison_id=key, alpha=level, resamples=50_000),
+            inference.bootstrap_t_interval(
+                values, comparison_id=key, alpha=level, resamples=50_000
+            ),
+        )
+        assert row.adjusted == (() if len(tested) == 1 else adjusted)
+        assert row.wilcoxon == inference.wilcoxon_pratt(values)
+        assert row.wilcoxon.hodges_lehmann == inference.hodges_lehmann(values)
+
+
+def test_m2_to_m6_are_paired_as_m1_is_with_a_holm_family_each(tmp_path: Path) -> None:
+    (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
+    results = tmp_path / "results"
+    for seed in range(5):
+        _export(results, toy1(), "throughput-greedy", "0", 0, seed=seed)
+        _export(results, toy1(), "fairdr", "1", 0, seed=seed)
+        _export(results, toy1(), "fairdr", "2", 0, seed=seed)
+        _export(results, toy1(events=False), "throughput-greedy", "0", None, seed=seed)
+    runs = load_folder(results)
+    headlines = [_synthetic(item) for item in analyze_runs(runs, runs, tmp_path, gate="none")]
+    summary = summarize(headlines)
+    assert set(summary["paired_secondary"]) == set(TITLES)
+    _check_family(summary["paired_M1"], "M1")
+    for metric in TITLES:
+        _check_family(summary["paired_secondary"][metric], metric)
+    # By hand: eta 2 wastes more GPU-hours in all 5 seeds, so 2 of 32 sign patterns are as
+    # extreme; eta 1 ties the baseline on useful work in every seed and is not tested.
+    wasted = summary["paired_secondary"]["M6"]["fairdr eta=2"].permutation
+    assert wasted is not None and wasted.p_value == F(1, 16)
+    assert summary["paired_secondary"]["M5"]["fairdr eta=1"].identical
+    assert summary["paired_secondary"]["M4"]["fairdr eta=2"].n == 4
+
+    out = tmp_path / "out"
+    write_headline(headlines, out)
+    rows = _rows(out / "paired.csv")
+    assert [(row["metric"], row["family"], row["label"]) for row in rows] == [
+        (metric, "primary" if metric == "M1" else "secondary", label)
+        for metric in FIELDS
+        for label in LABELS
+    ]
+    for row in rows:
+        family = summary["paired_M1"] if row["metric"] == "M1" else None
+        comparison = (family or summary["paired_secondary"][row["metric"]])[row["label"]]
+        assert row["comparison_id"] == _comparison_id(row["metric"], row["label"])
+        assert row["mean_difference"] == str(stats.mean(_diffs(row["metric"], row["label"])))
+        assert row["seeds"] == str(comparison.n)
+        assert row["identical"] == str(comparison.identical).lower()
+        assert row["holm_p"] == ("" if comparison.holm_p is None else str(comparison.holm_p))
+        assert (row["gate"], row["tau_ms"], row["baseline"]) == (
+            "none",
+            "10000",
+            "throughput-greedy",
+        )
+    text = (out / "summary.md").read_text(encoding="utf-8")
+    assert "Paired M1, the primary family: throughput-greedy minus each policy" in text
+    assert "Secondary metrics, reported for reading only: M1 is the primary family" in text
+    for metric, title in TITLES.items():
+        assert f"Paired {metric} ({title}), Holm within {metric}:" in text
+        for label in LABELS:
+            values = _diffs(metric, label)
+            assert f"| {label} | {len(values)} | {float(stats.mean(values)):.4f} |" in text
+    assert "| fairdr eta=1 | 5 | 0.0000 | 0 / 0 / 5 | identical |" in text

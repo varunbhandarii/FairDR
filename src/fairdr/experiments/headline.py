@@ -10,10 +10,16 @@ The gate ``none`` sets ``G = 1`` for every pair (``A* = A + R``), for runs expor
 the counterfactual branch only. A testing gate refuses runs exported without its
 statistics, since it would gate out all their indirect harm.
 
-One analysis is one experiment: runs are labelled by policy (and eta for FairDR), every
-label is paired with the baseline by seed, and all comparisons form one Holm family. Runs
-that differ in any other setting are therefore refused (``check_one_experiment``), never
-pooled.
+Every slowdown divides by ``max(R_j, tau)``. The floor ``tau`` is chosen at analysis time
+and defaults to the floor the runs were configured with (``slowdown_floor_ms``); a
+different ``tau`` changes only the metrics, never how the policies scored. Each run also
+reports the share of M1 that its worst tenant's jobs shorter than ``tau`` contribute
+(``short_job_share``).
+
+One analysis is one experiment: runs are labelled by policy (and eta for FairDR) and every
+label is paired with the baseline by seed. The M1 comparisons form the primary Holm family;
+each of M2 to M6 forms a family of its own, reported for reading. Runs that differ in any
+other setting are therefore refused (``check_one_experiment``), never pooled.
 """
 
 import csv
@@ -22,7 +28,7 @@ import json
 import math
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -32,18 +38,19 @@ from fairdr.config import AttributionConfig, EngineConfig, PolicyConfig, RunConf
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.identity import canonical_config
 from fairdr.experiments.inputs import build_engine_inputs
-from fairdr.metrics.core import Validity, validity
+from fairdr.metrics.core import TAU_MS, RunMetrics, Validity, isolated_runtime_ms, validity
 from fairdr.metrics.forked import ForkedMetrics, ForkedMetricsCalculator
 from fairdr.metrics.inference import (
     FLIPS,
     RESAMPLES_95,
     RESAMPLES_ADJUSTED,
+    Interval,
     PairedComparison,
     compare_family,
 )
 from fairdr.metrics.placebo import GATES, DoseTest, Gating, ShakenTest, ungated_pairs
 from fairdr.metrics.stored import StoredRun, load_run, load_runs
-from fairdr.model.inputs import CurtailmentEvent
+from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobObservation
 from fairdr.workload.adapter import HeliosSliceAdapter
 from fairdr.workload.estimates import history_path
@@ -62,6 +69,7 @@ def gated_metrics(
     run: StoredRun,
     *,
     gate: str = "shaken",
+    tau_ms: int = TAU_MS,
 ) -> ForkedMetrics:
     """The gated metrics of one stored run with attribution, against its reference.
 
@@ -69,7 +77,7 @@ def gated_metrics(
     placebo floor), ``dose`` (the dose-matched floor, a specificity diagnostic) or ``none``
     (every pair gated in). A run without the selected gate's statistics has every pair
     untestable, so only direct time and the residual count; ``analyze_runs`` refuses such
-    runs (``check_gate``).
+    runs (``check_gate``). ``tau_ms`` is the floor of every slowdown.
     """
     if run.attribution is None:
         raise ValueError(f"{run.path}: the run was exported without attribution")
@@ -79,6 +87,7 @@ def gated_metrics(
         inputs.events,
         inputs.horizon_ms,
         window_ms=run.attribution.window_ms,
+        tau_ms=tau_ms,
         gate=gate,
     )
     return calculator.evaluate(
@@ -312,13 +321,53 @@ def check_one_experiment(runs: Sequence[StoredRun], gate: str) -> None:
 
 
 @dataclass(frozen=True, slots=True)
+class ShortJobShare:
+    """How much of M1 the worst tenant's short jobs carry.
+
+    For the worst tenant ``u*`` (M1's tenant) with exposure set ``E_u*``, each job
+    ``j`` in ``E_u*`` contributes ``AS_j / |E_u*|`` to ``x_u* = M1``. A job is short when
+    its isolated runtime is below the floor, ``R_j < tau``, so that its slowdown divides by
+    ``tau`` rather than by ``R_j``. ``share`` is the sum of the short jobs' contributions
+    divided by ``x_u*``, which equals ``sum over short j in E_u* of AS_j`` over
+    ``sum over j in E_u* of AS_j``. It is undefined (``None``) when ``x_u* = 0``, which
+    includes an empty exposure set. ``AS_j`` can be negative, so the share can lie outside
+    [0, 1]. ``exposed_jobs`` is ``|E_u*|`` and ``short_jobs`` counts the short jobs in it.
+    """
+
+    tenant: str
+    exposed_jobs: int
+    short_jobs: int
+    share: Fraction | None
+
+
+def short_job_share(jobs: Iterable[JobSpec], metrics: RunMetrics, tau_ms: int) -> ShortJobShare:
+    """The share of M1 contributed by the worst tenant's jobs with ``R_j < tau_ms``.
+
+    ``metrics`` must have been computed with the same ``tau_ms``; see ``ShortJobShare``.
+    """
+    specs = {job.job_id: job for job in jobs}
+    tenant = metrics.worst_tenant
+    members = [job_id for job_id in metrics.exposure if specs[job_id].tenant == tenant]
+    short = [job_id for job_id in members if isolated_runtime_ms(specs[job_id]) < tau_ms]
+    worst = metrics.tenant_slowdown[tenant]
+    share = None
+    if worst != 0:
+        carried = sum((metrics.attributed_slowdown[job_id] for job_id in short), Fraction(0))
+        share = carried / len(members) / worst
+    return ShortJobShare(tenant, len(members), len(short), share)
+
+
+@dataclass(frozen=True, slots=True)
 class RunHeadline:
-    """One analysed run: the stored run, its reference, gated metrics and validity."""
+    """One analysed run: the stored run, its reference, gated metrics and validity, the
+    slowdown floor the metrics used and the short-job share of M1 at that floor."""
 
     run: StoredRun
     reference: StoredRun
     metrics: ForkedMetrics
     validity: Validity
+    tau_ms: int
+    short: ShortJobShare
 
     @property
     def run_id(self) -> str:
@@ -329,34 +378,65 @@ class RunHeadline:
         return label(self.run)
 
 
+def configured_floor(runs: Sequence[StoredRun]) -> int:
+    """The slowdown floor ``policy.scoring.slowdown_floor_ms`` the runs were configured with.
+
+    One analysis has one floor, so runs configured with different floors are refused.
+    """
+    floors: dict[int, str] = {}
+    for run in runs:
+        config = RunConfig.model_validate(run.configuration)
+        floors.setdefault(config.policy.scoring.slowdown_floor_ms, run.path.name)
+    if not floors:
+        raise ValueError("No run to read a slowdown floor from")
+    if len(floors) > 1:
+        shown = ", ".join(f"{floor} ms in {folder}" for floor, folder in sorted(floors.items()))
+        raise ValueError(
+            f"Runs are configured with different slowdown floors ({shown}); choose one tau "
+            "for the analysis (--tau-ms)"
+        )
+    (floor,) = floors
+    return floor
+
+
 def analyze_runs(
     runs: Sequence[StoredRun],
     references: Sequence[StoredRun],
     data_root: Path,
     *,
     gate: str = "shaken",
+    tau_ms: int | None = None,
 ) -> tuple[RunHeadline, ...]:
     """Gated metrics for every run with attribution, in run-identity order.
+
+    ``tau_ms`` is the floor of every slowdown-based metric: ``AS_j`` and ``x_u``, M1 to M4,
+    Jain, the bounded and fair-share slowdowns and the short-job share. ``None`` (default)
+    takes the floor the runs were configured with (``configured_floor``). It acts at
+    analysis time only: the runs were scored by their policies with their configured floor.
 
     Refuses a testing gate for runs without its branches (``check_gate``) and runs of more
     than one experiment (``check_one_experiment``) before anything is evaluated.
     """
+    if tau_ms is not None and (type(tau_ms) is not int or tau_ms <= 0):
+        raise ValueError("The slowdown floor tau must be a positive whole number of ms")
     attributed = [
         run
         for run in sorted(runs, key=lambda value: value.manifest["identity"]["run_id"])
         if run.attribution is not None
     ]
+    if not attributed:
+        raise ValueError("No stored run has forked attribution")
     check_gate(attributed, gate)
     check_one_experiment(attributed, gate)
+    tau = configured_floor(attributed) if tau_ms is None else tau_ms
     analysed: list[RunHeadline] = []
     for run in attributed:
         inputs = rebuild_inputs(run, data_root)
         reference = find_reference(run, references)
-        metrics = gated_metrics(inputs, reference.observations, run, gate=gate)
+        metrics = gated_metrics(inputs, reference.observations, run, gate=gate, tau_ms=tau)
         check = validity(inputs.jobs, run.records, run.observations, inputs.horizon_ms)
-        analysed.append(RunHeadline(run, reference, metrics, check))
-    if not analysed:
-        raise ValueError("No stored run has forked attribution")
+        short = short_job_share(inputs.jobs, metrics.run, tau)
+        analysed.append(RunHeadline(run, reference, metrics, check, tau, short))
     return tuple(analysed)
 
 
@@ -395,8 +475,12 @@ RUN_COLUMNS = (
     "shake_k",
     "dose_k",
     "gate",
+    "tau_ms",
     "worst_tenant",
+    "worst_exposed_jobs",
     "M1",
+    "M1_short_jobs",
+    "M1_short_share",
     "M2",
     "M3_gini",
     "M3_clipped",
@@ -450,8 +534,12 @@ def run_row(headline: RunHeadline) -> dict[str, str]:
         "shake_k": attribution.shake_k,
         "dose_k": attribution.dose_k,
         "gate": headline.metrics.gate,
+        "tau_ms": headline.tau_ms,
         "worst_tenant": run.worst_tenant,
+        "worst_exposed_jobs": headline.short.exposed_jobs,
         "M1": run.worst_slowdown,
+        "M1_short_jobs": headline.short.short_jobs,
+        "M1_short_share": headline.short.share,
         "M2": run.mean_slowdown,
         "M3_gini": run.gini,
         "M3_clipped": run.clipped_tenants,
@@ -477,6 +565,7 @@ def run_row(headline: RunHeadline) -> dict[str, str]:
 TENANT_COLUMNS = (
     "run_id",
     "gate",
+    "tau_ms",
     "tenant",
     "attributed_slowdown",
     "attributed_gpu_per_quota_ms",
@@ -495,6 +584,7 @@ def tenant_rows(headline: RunHeadline) -> list[dict[str, str]]:
         {
             "run_id": headline.run_id,
             "gate": headline.metrics.gate,
+            "tau_ms": _text(headline.tau_ms),
             "tenant": tenant,
             "attributed_slowdown": _text(run.tenant_slowdown[tenant]),
             "attributed_gpu_per_quota_ms": _text(run.attributed_gpu_per_quota_ms[tenant]),
@@ -511,6 +601,7 @@ def tenant_rows(headline: RunHeadline) -> list[dict[str, str]]:
 
 TEST_COLUMNS = (
     "run_id",
+    "tau_ms",
     "event_id",
     "tenant",
     "indirect_gpu_ms",
@@ -536,12 +627,15 @@ DOSE_CELLS = TEST_COLUMNS[-6:]
 
 
 def placebo_test_rows(headline: RunHeadline) -> list[dict[str, str]]:
-    """All tests per event and tenant: the 1 s floor, the shaken and the dose columns."""
+    """All tests per event and tenant: the 1 s floor, the shaken and the dose columns.
+
+    The tests do not depend on the slowdown floor; ``tau_ms`` records the analysis's."""
     shaken = {(test.event_id, test.tenant): test for test in headline.metrics.shaken}
     dose = {(test.event_id, test.tenant): test for test in headline.metrics.dose}
     return [
         {
             "run_id": headline.run_id,
+            "tau_ms": _text(headline.tau_ms),
             "event_id": _text(test.event_id),
             "tenant": test.tenant,
             "indirect_gpu_ms": _text(test.indirect_gpu_ms),
@@ -599,6 +693,71 @@ def _key(name: str) -> str:
     return re.sub(r"[^A-Za-z0-9_.:-]", "_", name)
 
 
+PRIMARY_METRIC = "M1"
+PAIRED_METRICS: dict[str, tuple[str, Callable[[RunMetrics], Fraction | None]]] = {
+    "M1": ("worst-tenant attributed slowdown", lambda run: run.worst_slowdown),
+    "M2": ("mean attributed slowdown", lambda run: run.mean_slowdown),
+    "M3": ("corrected Gini of the clipped tenant slowdowns", lambda run: run.gini),
+    "M4": ("nearest-rank p95 per-job attributed slowdown", lambda run: run.p95_slowdown),
+    "M5": ("useful work in GPU-hours", lambda run: Fraction(run.useful_gpu_ms, GPU_HOUR_MS)),
+    "M6": ("wasted GPU-hours", lambda run: run.wasted_gpu_hours),
+}
+"""Each metric paired with the baseline, and the per-run value its comparisons read. M1's
+comparisons are the primary family; each of M2 to M6 is a secondary family of its own. A
+value the metrics leave undefined (M4 without an exposed job) drops that seed from the
+metric's comparisons."""
+SECONDARY_METRICS = tuple(name for name in PAIRED_METRICS if name != PRIMARY_METRIC)
+
+
+def paired_family(
+    by_label: Mapping[str, Sequence[RunHeadline]],
+    metric: str,
+    *,
+    baseline: str,
+    analysis_seed: int = 0,
+    flips: int = FLIPS,
+    resamples: int = RESAMPLES_95,
+    adjusted_resamples: int = RESAMPLES_ADJUSTED,
+) -> dict[str, PairedComparison]:
+    """Every label's paired comparison of ``metric`` with ``baseline``, as one Holm family.
+
+    For each seed where both have a value, ``d_s`` is the baseline's value minus the
+    label's; a label with fewer than two such seeds is left out. The comparison ID
+    ``headline.<metric>.<baseline>-<label>`` keys the sign flips and the resamples.
+    """
+    value = PAIRED_METRICS[metric][1]
+    control = {item.run.root_seed: value(item.metrics.run) for item in by_label.get(baseline, ())}
+    family: dict[str, list[Fraction]] = {}
+    names: dict[str, str] = {}
+    for name, items in sorted(by_label.items()):
+        if name == baseline:
+            continue
+        diffs: list[Fraction] = []
+        for item in sorted(items, key=lambda entry: entry.run.root_seed):
+            before, after = control.get(item.run.root_seed), value(item.metrics.run)
+            if before is not None and after is not None:
+                diffs.append(before - after)
+        if len(diffs) < 2:
+            continue
+        comparison_id = f"headline.{metric}.{_key(baseline)}-{_key(name)}"
+        family[comparison_id] = diffs
+        names[comparison_id] = name
+    results = compare_family(
+        family,
+        analysis_seed=analysis_seed,
+        flips=flips,
+        resamples=resamples,
+        adjusted_resamples=adjusted_resamples,
+    )
+    return {names[key]: result for key, result in results.items()}
+
+
+def _mean(values: Sequence[Fraction | None]) -> tuple[Fraction | None, int]:
+    """The mean of the defined values (``None`` without one) and how many are defined."""
+    defined = [value for value in values if value is not None]
+    return (sum(defined, Fraction(0)) / len(defined) if defined else None), len(defined)
+
+
 def summarize(
     headlines: Sequence[RunHeadline],
     *,
@@ -608,18 +767,25 @@ def summarize(
     resamples: int = RESAMPLES_95,
     adjusted_resamples: int = RESAMPLES_ADJUSTED,
 ) -> dict[str, Any]:
-    """Per-label seed means and each label's paired M1 comparison against ``baseline``.
+    """Per-label seed means and each label's paired comparisons against ``baseline``.
 
-    The comparisons form one family: each gets the sign-flip permutation test with Holm's
-    adjustment over the family, t, BCa and bootstrap-t intervals (also at the adjusted
-    level), and the Wilcoxon signed-rank test; a label tied with the baseline in every
-    seed is reported as identical and not tested. The headlines must share one gate and
-    one experiment (``check_one_experiment``).
+    The M1 comparisons form the primary family (``paired_M1``): each gets the sign-flip
+    permutation test with Holm's adjustment over the family, t, BCa and bootstrap-t
+    intervals (also at the adjusted level), and the Wilcoxon signed-rank test with the
+    Hodges-Lehmann estimate; a label tied with the baseline in every seed is reported as
+    identical and not tested. M2 to M6 get the same analysis with one Holm family per
+    metric (``paired_secondary``), reported for reading only. The headlines must share one
+    gate, one slowdown floor and one experiment (``check_one_experiment``).
     """
     gates = sorted({headline.metrics.gate for headline in headlines})
     if len(gates) > 1:
         raise ValueError(f"Headlines mix the gates {', '.join(gates)}; summarize one gate")
     gate = gates[0] if gates else "shaken"
+    taus = sorted({headline.tau_ms for headline in headlines})
+    if len(taus) > 1:
+        shown = ", ".join(f"{tau} ms" for tau in taus)
+        raise ValueError(f"Headlines mix the slowdown floors {shown}; summarize one floor")
+    tau = taus[0] if taus else TAU_MS
     check_one_experiment([headline.run for headline in headlines], gate)
     by_label: dict[str, list[RunHeadline]] = defaultdict(list)
     for headline in headlines:
@@ -632,11 +798,28 @@ def summarize(
         runs = [item.metrics.run for item in items]
         tenants = sorted(runs[0].tenant_slowdown, key=lambda tenant: tenant.encode("utf-8"))
         jains = [run.jain for run in runs if run.jain is not None]
+        mean_p95, p95_defined = _mean([run.p95_slowdown for run in runs])
+        mean_share, share_defined = _mean([item.short.share for item in items])
         labels[name] = {
             "runs": len(items),
             "invalid": sum(not item.validity.valid for item in items),
             "mean_M1": sum((run.worst_slowdown for run in runs), Fraction(0)) / len(runs),
             "mean_M2": sum((run.mean_slowdown for run in runs), Fraction(0)) / len(runs),
+            "mean_M3": sum((run.gini for run in runs), Fraction(0)) / len(runs),
+            "mean_M4": mean_p95,
+            "M4_defined": p95_defined,
+            "mean_M5_useful_gpu_h": Fraction(sum(run.useful_gpu_ms for run in runs))
+            / (GPU_HOUR_MS * len(runs)),
+            "mean_M6_wasted_gpu_h": sum((run.wasted_gpu_hours for run in runs), Fraction(0))
+            / len(runs),
+            "mean_worst_exposed_jobs": Fraction(
+                sum(item.short.exposed_jobs for item in items), len(items)
+            ),
+            "mean_M1_short_jobs": Fraction(
+                sum(item.short.short_jobs for item in items), len(items)
+            ),
+            "mean_M1_short_share": mean_share,
+            "M1_short_share_defined": share_defined,
             "mean_jain": sum(jains, Fraction(0)) / len(jains) if jains else None,
             "jain_defined": len(jains),
             "pairs": sum(len(_gating(item)) for item in items),
@@ -649,32 +832,23 @@ def summarize(
                 for tenant in tenants
             },
         }
-    family: dict[str, list[Fraction]] = {}
-    names: dict[str, str] = {}
-    reference = {item.run.root_seed: item for item in by_label.get(baseline, [])}
-    for name, items in sorted(by_label.items()):
-        if name == baseline:
-            continue
-        paired = sorted((item.run.root_seed, item.metrics.run.worst_slowdown) for item in items)
-        diffs = [
-            reference[seed].metrics.run.worst_slowdown - value
-            for seed, value in paired
-            if seed in reference
-        ]
-        if len(diffs) < 2:
-            continue
-        comparison_id = f"headline.M1.{_key(baseline)}-{_key(name)}"
-        family[comparison_id] = diffs
-        names[comparison_id] = name
-    results = compare_family(
-        family,
-        analysis_seed=analysis_seed,
-        flips=flips,
-        resamples=resamples,
-        adjusted_resamples=adjusted_resamples,
-    )
-    comparisons = {names[key]: result for key, result in results.items()}
-    return {"gate": gate, "baseline": baseline, "labels": labels, "paired_M1": comparisons}
+    options = {
+        "analysis_seed": analysis_seed,
+        "flips": flips,
+        "resamples": resamples,
+        "adjusted_resamples": adjusted_resamples,
+    }
+    return {
+        "gate": gate,
+        "tau_ms": tau,
+        "baseline": baseline,
+        "labels": labels,
+        "paired_M1": paired_family(by_label, PRIMARY_METRIC, baseline=baseline, **options),
+        "paired_secondary": {
+            metric: paired_family(by_label, metric, baseline=baseline, **options)
+            for metric in SECONDARY_METRICS
+        },
+    }
 
 
 GATE_TEXT = {
@@ -683,15 +857,21 @@ GATE_TEXT = {
     "dose": "indirect harm when it clears its dose-matched placebo floor",
     "none": "all indirect harm, untested (A* = A + R)",
 }
+PAIRED_HEADER = (
+    "| Policy | Seeds | Mean difference | + / - / 0 | Permutation p | Holm p "
+    "| t 95% | BCa 95% | Bootstrap-t 95% | BCa adjusted | Wilcoxon p | Hodges-Lehmann |",
+    "|---|---|---|---|---|---|---|---|---|---|---|---|",
+)
 
 
 def markdown(summary: dict[str, Any]) -> str:
-    gate = summary["gate"]
+    gate, tau, baseline = summary["gate"], summary["tau_ms"], summary["baseline"]
     lines = [
-        f"# {'Ungated' if gate == 'none' else 'Gated'} headline metrics (gate: {gate})",
+        f"# {'Ungated' if gate == 'none' else 'Gated'} headline metrics "
+        f"(gate: {gate}, tau: {tau} ms)",
         "",
         f"Headline per job and event: direct time plus residual plus {GATE_TEXT[gate]}. "
-        "Means over seeds.",
+        f"Every slowdown divides by max(R_j, tau) with tau = {tau} ms. Means over seeds.",
         "",
         "| Policy | Runs | Invalid | Mean M1 | Mean M2 | Mean Jain (defined) "
         "| Gated in / testable / pairs | Dose floor keeps / harmed |",
@@ -712,19 +892,62 @@ def markdown(summary: dict[str, Any]) -> str:
     for name, row in summary["labels"].items():
         cells = " | ".join(_decimal(row["mean_x"].get(tenant)) for tenant in tenants)
         lines.append(f"| {name} | {cells} |")
+    lines += [
+        "",
+        f"Short-job share of M1: the share of the worst tenant's x_u contributed by its exposed "
+        f"jobs with R_j < {tau} ms, undefined when x_u = 0. Means over seeds; the share's "
+        "mean is over the runs where it is defined.",
+        "",
+        "| Policy | Mean short-job share (defined) | Mean short jobs | Mean exposed jobs |",
+        "|---|---|---|---|",
+    ]
+    for name, row in summary["labels"].items():
+        lines.append(
+            f"| {name} | {_decimal(row['mean_M1_short_share'])} "
+            f"({row['M1_short_share_defined']}) | {_decimal(row['mean_M1_short_jobs'], 2)} "
+            f"| {_decimal(row['mean_worst_exposed_jobs'], 2)} |"
+        )
+    lines += [
+        "",
+        "| Policy | Mean M3 Gini | Mean M4 p95 (defined) | Mean M5 useful GPU-h "
+        "| Mean M6 wasted GPU-h |",
+        "|---|---|---|---|---|",
+    ]
+    for name, row in summary["labels"].items():
+        lines.append(
+            f"| {name} | {_decimal(row['mean_M3'])} | {_decimal(row['mean_M4'])} "
+            f"({row['M4_defined']}) | {_decimal(row['mean_M5_useful_gpu_h'], 2)} "
+            f"| {_decimal(row['mean_M6_wasted_gpu_h'], 2)} |"
+        )
     if summary["paired_M1"]:
         lines += [
             "",
-            f"Paired M1, {summary['baseline']} minus each policy, one family with Holm's "
-            "adjustment:",
+            f"Paired M1, the primary family: {baseline} minus each policy, one family with "
+            "Holm's adjustment:",
             "",
-            "| Policy | Seeds | Mean difference | + / - / 0 | Permutation p | Holm p "
-            "| t 95% | BCa 95% | Bootstrap-t 95% | BCa adjusted | Wilcoxon p | Hodges-Lehmann |",
-            "|---|---|---|---|---|---|---|---|---|---|---|---|",
+            *_paired_table(summary["paired_M1"]),
         ]
-        for name, row in summary["paired_M1"].items():
-            lines.append(_comparison_row(name, row))
+    secondary = {metric: rows for metric, rows in summary["paired_secondary"].items() if rows}
+    if secondary:
+        lines += [
+            "",
+            "Secondary metrics, reported for reading only: M1 is the primary family and no "
+            "confirmatory claim rests on M2 to M6. Each metric's comparisons form a Holm family "
+            f"of their own. Differences are {baseline} minus each policy, so a positive "
+            "difference favours the policy on M2, M3, M4 and M6 and the baseline on M5.",
+        ]
+        for metric, rows in secondary.items():
+            lines += [
+                "",
+                f"Paired {metric} ({PAIRED_METRICS[metric][0]}), Holm within {metric}:",
+                "",
+                *_paired_table(rows),
+            ]
     return "\n".join(lines) + "\n"
+
+
+def _paired_table(rows: Mapping[str, PairedComparison]) -> list[str]:
+    return [*PAIRED_HEADER, *(_comparison_row(name, row) for name, row in rows.items())]
 
 
 def _bounds(lower: float | None, upper: float | None) -> str:
@@ -749,6 +972,83 @@ def _comparison_row(name: str, row: PairedComparison) -> str:
     )
 
 
+INTERVAL_METHODS = ("t", "bca", "bootstrap_t")
+"""The order of ``PairedComparison.intervals`` and ``adjusted``."""
+PAIRED_COLUMNS = (
+    "metric",
+    "family",
+    "gate",
+    "tau_ms",
+    "baseline",
+    "label",
+    "comparison_id",
+    "seeds",
+    "mean_difference",
+    "positive",
+    "negative",
+    "zeros",
+    "identical",
+    "permutation_p",
+    "permutation_exact",
+    "holm_p",
+    *(f"{method}_{end}" for method in INTERVAL_METHODS for end in ("lower", "upper")),
+    "adjusted_alpha",
+    *(f"adjusted_{method}_{end}" for method in INTERVAL_METHODS for end in ("lower", "upper")),
+    "wilcoxon_p",
+    "wilcoxon_method",
+    "hodges_lehmann",
+)
+
+
+def _interval_cells(prefix: str, intervals: Sequence[Interval]) -> dict[str, object]:
+    cells: dict[str, object] = {}
+    for index, method in enumerate(INTERVAL_METHODS):
+        interval = intervals[index] if index < len(intervals) else None
+        cells[f"{prefix}{method}_lower"] = None if interval is None else interval.lower
+        cells[f"{prefix}{method}_upper"] = None if interval is None else interval.upper
+    return cells
+
+
+def paired_rows(summary: Mapping[str, Any]) -> list[dict[str, str]]:
+    """One row per metric and label: M1 (family ``primary``), then M2 to M6 (``secondary``).
+
+    Differences are the baseline minus the label; exact values are fractions, p-values of
+    the permutation test and Holm fractions, bounds and the Wilcoxon p binary floats, and
+    a value that does not apply (an identical comparison's tests) is empty.
+    """
+    families = {PRIMARY_METRIC: summary["paired_M1"], **summary["paired_secondary"]}
+    rows: list[dict[str, str]] = []
+    for metric, comparisons in families.items():
+        for name, row in comparisons.items():
+            permutation, wilcoxon = row.permutation, row.wilcoxon
+            values: dict[str, object] = {
+                "metric": metric,
+                "family": "primary" if metric == PRIMARY_METRIC else "secondary",
+                "gate": summary["gate"],
+                "tau_ms": summary["tau_ms"],
+                "baseline": summary["baseline"],
+                "label": name,
+                "comparison_id": row.comparison_id,
+                "seeds": row.n,
+                "mean_difference": row.estimate,
+                "positive": row.positive,
+                "negative": row.negative,
+                "zeros": row.zeros,
+                "identical": row.identical,
+                "permutation_p": None if permutation is None else permutation.p_value,
+                "permutation_exact": None if permutation is None else permutation.exact,
+                "holm_p": row.holm_p,
+                **_interval_cells("", row.intervals),
+                "adjusted_alpha": row.adjusted[0].alpha if row.adjusted else None,
+                **_interval_cells("adjusted_", row.adjusted),
+                "wilcoxon_p": None if wilcoxon is None else wilcoxon.p_value,
+                "wilcoxon_method": None if wilcoxon is None else wilcoxon.method,
+                "hodges_lehmann": None if wilcoxon is None else wilcoxon.hodges_lehmann,
+            }
+            rows.append({column: _text(values[column]) for column in PAIRED_COLUMNS})
+    return rows
+
+
 def _json(value: Any) -> Any:
     if isinstance(value, Fraction):
         return f"{value.numerator}/{value.denominator}"
@@ -766,7 +1066,8 @@ def _json(value: Any) -> Any:
 def write_headline(
     headlines: Sequence[RunHeadline], out: Path, *, baseline: str = "throughput-greedy"
 ) -> dict[str, Any]:
-    """Write runs.csv, tenants.csv, tests.csv, summary.json and summary.md to a new folder."""
+    """Write runs.csv, tenants.csv, tests.csv, paired.csv, summary.json and summary.md to a
+    new folder; each records the gate and the slowdown floor."""
     out.mkdir(parents=True, exist_ok=False)
     _write_csv(out / "runs.csv", RUN_COLUMNS, (run_row(item) for item in headlines))
     _write_csv(
@@ -780,6 +1081,7 @@ def write_headline(
         (row for item in headlines for row in placebo_test_rows(item)),
     )
     summary = summarize(headlines, baseline=baseline)
+    _write_csv(out / "paired.csv", PAIRED_COLUMNS, paired_rows(summary))
     document = {
         **summary,
         "runs": {
