@@ -3,7 +3,13 @@
 RESULTS is a run folder or a folder of run folders (a sweep output root). Zero-event
 references are read from --references (default: RESULTS). Each run's workload slice is
 read from --data-root (default: the current directory) and must hash to the run's inputs.
-Writes runs.csv, tenants.csv, tests.csv, summary.json and summary.md to a new OUT folder.
+Writes runs.csv, tenants.csv, tests.csv, summary.json and summary.md to a new OUT folder;
+each records the gate.
+
+--gate none counts every indirect harm (A* = A + R), for runs exported with the
+counterfactual branch only (no shakes or placebos). A testing gate refuses runs exported
+without the branches it reads. One analysis is one experiment: runs that differ in any
+setting other than the policy and eta are refused rather than pooled.
 """
 
 import argparse
@@ -30,7 +36,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         choices=GATES,
         default="shaken",
         help="Gate indirect harm by the shaken-pair sign test (default), the 1 s floor or the "
-        "dose-matched floor (a specificity diagnostic that also removes real harm)",
+        "dose-matched floor (a specificity diagnostic that also removes real harm), or not "
+        "at all (none: every indirect harm counts, for runs without shakes or placebos)",
     )
     args = parser.parse_args(argv)
     try:
@@ -40,29 +47,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         write_headline(headlines, args.out, baseline=args.baseline)
     except (ValueError, OSError) as error:
         parser.exit(2, f"Analysis unavailable: {error}\n")
-    print(f"{len(headlines)} runs: wrote {args.out}")
-    unshaken = sum(
-        1
-        for headline in headlines
-        if headline.run.attribution is not None and headline.run.attribution.shake_k == 0
-    )
-    if args.gate == "shaken" and unshaken:
-        print(
-            f"Warning: {unshaken} runs were exported without shakes, so the shaken gate "
-            "gates out all their indirect harm; rerun them with shakes or use --gate floor",
-            file=sys.stderr,
-        )
-    undosed = sum(
-        1
-        for headline in headlines
-        if headline.run.attribution is not None and headline.run.attribution.dose_k == 0
-    )
-    if args.gate == "dose" and undosed:
-        print(
-            f"Warning: {undosed} runs were exported without dose-matched placebos, so the "
-            "dose gate gates out all their indirect harm",
-            file=sys.stderr,
-        )
+    print(f"{len(headlines)} runs, gate {args.gate}: wrote {args.out}")
 
 
 if __name__ == "__main__":

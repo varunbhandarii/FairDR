@@ -9,9 +9,10 @@ toy instances (A* = Ddir + R + G * I per job and event); none is output of the c
   shaken-pair gate (J3 is held for 60 s in both branches at 13 offsets from the event's
   end, each shake keeps I(B) = 1,440,000 > 0: p = 2 / 2^13 = 1/4096) and by the floor
   (p = 1/20), so x_B = (63/180 + 63/30) / 2 = 49/40, as the global difference gives;
-- Toy 1 without placebos or shakes: nothing is testable, so J4 keeps only its 60 min of
-  direct time
-  and x_B = (63/180 + 60/30) / 2 = 47/40, below the global 49/40;
+- Toy 1 without placebos or shakes, under the gate none: nothing is tested and every pair
+  is gated in (G = 1), so J4 keeps its 60 min of direct time and its 3 min of indirect
+  harm, x_B = (63/180 + 63/30) / 2 = 49/40 again and nothing is gated out; the shaken
+  gate refuses this run rather than gating all of its indirect harm out;
 - Toy 3: E1's 3 min of restore after its window is E1's residual, so J1's headline is
   63 + 3 + 65 = 131 min and x_A = 131/600, not the 16/75 of attributed delay alone.
 """
@@ -52,10 +53,10 @@ SLICE_COLUMNS = (
     "state",
 )
 CASES = {
-    "toy1-throughput-greedy-k19": (toy1, "throughput-greedy", "0", 19),
-    "toy1-throughput-greedy-k0": (toy1, "throughput-greedy", "0", 0),
-    "toy3-throughput-greedy-k19": (toy3, "throughput-greedy", "0", 19),
-    "toy3-fairdr-eta-1-k19": (toy3, "fairdr", "1", 19),
+    "toy1-throughput-greedy-k19": (toy1, "throughput-greedy", "0", 19, "shaken"),
+    "toy1-throughput-greedy-k0-ungated": (toy1, "throughput-greedy", "0", 0, "none"),
+    "toy3-throughput-greedy-k19": (toy3, "throughput-greedy", "0", 19, "shaken"),
+    "toy3-fairdr-eta-1-k19": (toy3, "fairdr", "1", 19, "shaken"),
 }
 
 
@@ -187,7 +188,7 @@ def _values(metrics: ForkedMetrics) -> dict[tuple[str, str], str]:
 
 @pytest.mark.parametrize("case", CASES)
 def test_the_gated_headline_matches_the_hand_values(case: str, tmp_path: Path) -> None:
-    toy, policy, eta, placebos = CASES[case]
+    toy, policy, eta, placebos, gate = CASES[case]
     curtailed = toy()
     (tmp_path / "slice.csv").write_bytes(_slice(curtailed))
     results = tmp_path / "results"
@@ -195,7 +196,11 @@ def test_the_gated_headline_matches_the_hand_values(case: str, tmp_path: Path) -
     _export(results, toy(events=False), policy, eta, None)
 
     runs = load_folder(results)
-    (headline,) = analyze_runs(runs, runs, tmp_path)
+    if placebos == 0:
+        with pytest.raises(ValueError, match="exported without shakes"):
+            analyze_runs(runs, runs, tmp_path)
+    (headline,) = analyze_runs(runs, runs, tmp_path, gate=gate)
+    assert headline.metrics.gate == gate
     assert headline.validity.valid
     assert headline.reference.configuration["events"] == []
     with (GOLDEN / f"{case}.csv").open(encoding="utf-8", newline="") as stream:
@@ -227,9 +232,9 @@ def test_a_run_needs_its_zero_event_reference(tmp_path: Path) -> None:
     _export(tmp_path / "results", curtailed, "throughput-greedy", "0", 0)
     runs = load_folder(tmp_path / "results")
     with pytest.raises(ValueError, match="no zero-event reference"):
-        analyze_runs(runs, runs, tmp_path)
+        analyze_runs(runs, runs, tmp_path, gate="none")
     # A changed workload slice is refused before anything is evaluated.
     _export(tmp_path / "results", toy1(events=False), "throughput-greedy", "0", None)
     (tmp_path / "slice.csv").write_bytes(_slice(curtailed) + b"\n")
     with pytest.raises(ValueError, match="not the workload the run used"):
-        analyze_runs(load_folder(tmp_path / "results"), runs, tmp_path)
+        analyze_runs(load_folder(tmp_path / "results"), runs, tmp_path, gate="none")
