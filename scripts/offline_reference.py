@@ -4,11 +4,17 @@ Each instance keeps some tenants of the two-day sample with their nodes, the job
 tenants submitted before a cutoff (optionally only gangs of at least ``min_gpus``), and the
 sample's seed-0 calendar, optionally with a third evening event. Targets are recalibrated
 on the slice: 25 percent below the slice's zero-event draw just before each start, as the
-sample calendar was calibrated. Writes ``results.json`` and prints a Markdown table.
+sample calendar was calibrated. R1 runs in the default action space (supersets and
+holds), falling back to holds only, supersets only and the irredundant space when an
+instance exceeds the leaf limit. Besides the configured policies it scores the
+least-debt-first and water-filling reference policies, and it solves R2 with and without
+the resume rule, and with the admission rule added. Writes one JSON file per instance and
+prints a Markdown table.
 """
 
 import argparse
 import json
+import subprocess
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from fractions import Fraction
@@ -33,6 +39,8 @@ from fairdr.offline.search import (
     reference_observations,
     search,
 )
+from fairdr.policies.api import CurtailmentPolicy
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.adapter import HeliosSliceAdapter
 from fairdr.workload.events import reference_power_at, target_from_reference
 
@@ -48,16 +56,16 @@ class Instance:
     cutoff_h: int
     min_gpus: int = 1
     evening: bool = False
-    supersets: bool = False
-    holds: bool = False
 
 
 INSTANCES = (
-    Instance("gl-3e", ("vcvGl",), 48, evening=True, supersets=True, holds=True),
+    Instance("gl-3e", ("vcvGl",), 48, evening=True),
     Instance("jsw-gl", ("vcJsw", "vcvGl"), 42, min_gpus=16),
     Instance("keu-gl", ("vcKeu", "vcvGl"), 30, min_gpus=2),
-    Instance("yvn-gl", ("vcYVn", "vcvGl"), 30, min_gpus=2, supersets=True),
+    Instance("yvn-gl", ("vcYVn", "vcvGl"), 30, min_gpus=2),
 )
+SPACES = ((True, True), (False, True), (True, False), (False, False))
+"""(supersets, holds) in the order tried: the default first, the irredundant space last."""
 
 
 def build(
@@ -100,6 +108,29 @@ def build(
     return config, replace(inputs, events=calibrated)
 
 
+def base_commit(root: Path) -> str:
+    """The checked-out commit, recorded with each result; empty outside a Git checkout."""
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return ""
+    return result.stdout.strip() if result.returncode == 0 else ""
+
+
+def _bound_row(result: BoundResult) -> dict[str, Any]:
+    return {
+        "status": result.status,
+        "lower_bound": None if result.lower_bound is None else str(result.lower_bound),
+        "stages": [asdict(stage) for stage in result.stages],
+        "wall_s": result.wall_time_ns / 1e9,
+    }
+
+
 def _values(values: TenantValues) -> dict[str, str]:
     return {tenant: str(value) for tenant, value in values}
 
@@ -117,10 +148,9 @@ def run_instance(
     window_ms: int,
 ) -> dict[str, Any]:
     config, inputs = build(base, calendar, root, instance)
-    limits = SearchLimits(max_jobs=150, max_candidates=14, max_options=3_000, max_leaves=5_000)
-    spaces = [(instance.supersets, instance.holds), (False, False)]
+    limits = SearchLimits(max_jobs=150, max_candidates=14, max_options=3_000, max_leaves=20_000)
     exact: SearchResult | None = None
-    for supersets, holds in dict.fromkeys(spaces):
+    for supersets, holds in SPACES:
         try:
             exact = search(
                 inputs,
@@ -140,17 +170,17 @@ def run_instance(
         inputs.jobs, reference, inputs.events, inputs.horizon_ms, window_ms=window_ms
     )
     policies: dict[str, Any] = {}
+    candidates: dict[str, CurtailmentPolicy[Any]] = {}
     for name in get_args(PolicyName.__value__):
         raw = config.model_dump()
         raw["policy"]["name"] = name
         policy_config = RunConfig.model_validate(raw)
+        candidates[name] = build_policy(policy_config, inputs.tenants, config.root_seed)
+    candidates["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
+    candidates["water-filling"] = WaterFilling(config.policy.scoring)
+    for name, policy in candidates.items():
         started = perf_counter_ns()
-        outcome = evaluate_policy(
-            inputs,
-            build_policy(policy_config, inputs.tenants, config.root_seed),
-            window_ms=window_ms,
-            reference=reference,
-        )
+        outcome = evaluate_policy(inputs, policy, window_ms=window_ms, reference=reference)
         policies[name] = {
             "forked": _values(outcome.forked),
             "global": _values(outcome.global_values),
@@ -160,8 +190,15 @@ def run_instance(
             "wall_s": (perf_counter_ns() - started) / 1e9,
         }
     relaxation: BoundResult = lower_bound(inputs, reference, exposure, settings=settings)
+    plain: BoundResult = lower_bound(
+        inputs, reference, exposure, resume_rule=False, settings=settings
+    )
+    admitted: BoundResult = lower_bound(
+        inputs, reference, exposure, admission_rule=True, settings=settings
+    )
     best_forked, best_global = exact.best_forked, exact.best_global
     return {
+        "base": base_commit(root),
         "instance": asdict(instance),
         "jobs": len(inputs.jobs),
         "events": [asdict(event) for event in inputs.events],
@@ -191,8 +228,11 @@ def run_instance(
             "stages": [asdict(stage) for stage in relaxation.stages],
             "time_unit_ms": relaxation.time_unit_ms,
             "intervals": relaxation.intervals,
+            "resume_constraints": relaxation.resume_constraints,
             "wall_s": relaxation.wall_time_ns / 1e9,
         },
+        "r2_without_resume_rule": _bound_row(plain),
+        "r2_with_admission_rule": _bound_row(admitted),
         "policies": policies,
     }
 
@@ -243,7 +283,6 @@ def main() -> None:
         workers=args.workers,
         deterministic_time=args.deterministic_time,
         wall_time_s=args.wall_time,
-        lexicographic=True,
     )
     chosen = [item for item in INSTANCES if not args.instance or item.name in args.instance]
     results = []

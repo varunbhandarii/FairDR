@@ -2,8 +2,8 @@
 
 The search walks the events in notice order. At each notice it snapshots the run, forks the
 counterfactual once (event dropped, run to ``T_e``) and then one child per option of
-``ScriptedPolicy``: each irredundant feasible pause set, optionally with one-job
-supersets and optionally each set held to the event's end; every other decision is
+``ScriptedPolicy``: each irredundant feasible pause set and, by default, each one-job
+superset and each set held to the event's end; every other decision is
 throughput-greedy's. Each leaf runs to the horizon and is scored with the ungated forked
 attribution ``Ddir + R + I`` of every event and, for comparison with R2, with the global
 delay against the zero-event reference. The optimum is the lexicographic min-max of the
@@ -58,7 +58,8 @@ class SearchLimits:
     """The largest instance the exact search accepts; exceeding one raises.
 
     The defaults follow the planned envelope: up to 3 events, about 100 jobs and 10 to 12
-    candidates per notice. ``max_leaves`` bounds the product of the options.
+    candidates per notice. ``max_leaves`` bounds the leaves visited; the search refuses
+    at once when the option counts along its first path already multiply past it.
     """
 
     max_events: int = 3
@@ -133,6 +134,7 @@ class _Search:
     merged: int = 0
     seen: set[tuple[int, bytes]] = field(default_factory=set)
     options: dict[int, int] = field(default_factory=dict)
+    estimate: int = 1
 
 
 def check_limits(inputs: EngineInputs, limits: SearchLimits) -> None:
@@ -284,6 +286,13 @@ def _expand(
                     f"Event {window.event_id} offers {count} pause sets; the limit is"
                     f" {state.limits.max_options}"
                 )
+            if window.event_id not in state.options:
+                state.estimate *= count
+                if state.estimate > state.limits.max_leaves:
+                    raise InstanceTooLargeError(
+                        f"The first path alone implies {state.estimate} leaves; the limit is"
+                        f" {state.limits.max_leaves}"
+                    )
             state.options[window.event_id] = max(state.options.get(window.event_id, 0), count)
         cut = _Cut(window, engine.observe_jobs(child), observed, carried)
         _expand(
@@ -302,8 +311,8 @@ def search(
     *,
     window_ms: int = WINDOW_MS,
     tau_ms: int = TAU_MS,
-    supersets: bool = False,
-    holds: bool = False,
+    supersets: bool = True,
+    holds: bool = True,
     limits: SearchLimits | None = None,
     config: FairDRConfig | None = None,
 ) -> SearchResult:
