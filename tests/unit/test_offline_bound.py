@@ -171,3 +171,36 @@ def test_the_resume_rule_stops_a_queued_job_overtaking_a_paused_one() -> None:
     assert loose.lower_bound is not None and tight.lower_bound is not None
     assert tight.resume_constraints > 0
     assert loose.lower_bound < 0 < tight.lower_bound <= exact
+
+
+def test_easy_backfill_turns_off_fifo_starts() -> None:
+    inputs = replace(toy1(), dispatch="easy")
+    reference = reference_observations(inputs)
+    exposure = exposure_set(
+        inputs.jobs, reference, inputs.events, inputs.horizon_ms, window_ms=TOY_WINDOW_MS
+    )
+
+    result = lower_bound(inputs, reference, exposure, time_unit_ms=MINUTE_MS, settings=FAST)
+    assert not result.fifo_starts
+    assert _bound(toy1(), TOY_WINDOW_MS).fifo_starts
+    with pytest.raises(ValueError, match="FIFO"):
+        lower_bound(
+            inputs, reference, exposure, time_unit_ms=MINUTE_MS, fifo_starts=True, settings=FAST
+        )
+
+
+@settings(max_examples=10)
+@given(inputs=small_instances())
+def test_the_rules_hold_under_easy_backfill(inputs: EngineInputs) -> None:
+    # Resumes are tried before any FIFO or backfill admission and backfill reserves no
+    # slots, so both rules stay valid; only FIFO first starts are dropped.
+    inputs = replace(inputs, dispatch="easy")
+    window_ms = 300 * MINUTE_MS
+    best = search(inputs, window_ms=window_ms)
+    if best.best_global is None:
+        return
+    for admission_rule in (False, True):
+        result = _bound(inputs, window_ms, admission_rule=admission_rule)
+        assert not result.fifo_starts
+        assert result.lower_bound is not None
+        assert result.lower_bound <= worst(best.best_global.global_values)

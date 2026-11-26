@@ -26,9 +26,11 @@ Model, in integer time units of ``time_unit_ms``:
   draw is a constant baseline and each running GPU adds its active draw above bare idle.
   With draining, an ON node hosts at most ``G`` GPUs, so each running GPU is charged its
   active draw plus ``host / G`` (all scaled by ``G``) and nothing else.
-- Optionally (``fifo_starts``, valid only when the engine dispatches each tenant's queue
-  in strict FIFO order, without backfill) the first starts of the jobs not yet started at
-  the first notice follow the tenant's queue order.
+- FIFO starts (``fifo_starts``, on by default only for ``dispatch == "fifo"``): the first
+  starts of the jobs not yet started at the first notice follow the tenant's queue order.
+  EASY backfill starts later jobs ahead of a blocked head, so it turns this off. The
+  resume and admission rules below hold under both dispatchers: pending resumes are tried
+  before any FIFO or backfill admission, and backfill keeps no slot reservations.
 - Resume rule (``resume_rule``, default on): a paused job does not wait voluntarily after
   its event ends. Simulator sections 5 and 6 give three facts. At CAP_END the engine
   appends every PAUSED job to the resume requests, so each has a pending request from
@@ -292,7 +294,7 @@ def lower_bound(
     *,
     tau_ms: int = TAU_MS,
     time_unit_ms: int = TIME_UNIT_MS,
-    fifo_starts: bool = True,
+    fifo_starts: bool | None = None,
     resume_rule: bool = True,
     resume_checks_ms: Sequence[int] = RESUME_CHECKS_MS,
     admission_rule: bool = False,
@@ -300,10 +302,16 @@ def lower_bound(
 ) -> BoundResult:
     """R2 for ``inputs`` against its zero-event ``reference`` and exposure set.
 
+    ``fifo_starts`` defaults to the inputs' dispatch: on for FIFO, off (and refused) for
+    EASY backfill, which starts later jobs ahead of a blocked head.
     ``resume_rule`` and ``admission_rule`` add the constraints of the module docstring;
     ``resume_checks_ms`` are the offsets after ``end + ramp`` at which rule (A) tests.
     """
     settings = settings if settings is not None else SolverSettings()
+    if fifo_starts is None:
+        fifo_starts = inputs.dispatch == "fifo"
+    elif fifo_starts and inputs.dispatch != "fifo":
+        raise ValueError("FIFO first-start order holds only for FIFO dispatch, not EASY backfill")
     if type(time_unit_ms) is not int or time_unit_ms <= 0:
         raise ValueError("The time unit must be a positive integer of milliseconds")
     started = perf_counter_ns()
