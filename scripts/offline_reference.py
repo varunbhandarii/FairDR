@@ -9,9 +9,10 @@ holds), falling back to holds only, supersets only and the irredundant space whe
 instance exceeds the leaf limit. It scores every configurable policy (``PolicyName``: the
 baselines and the least-debt-first and water-filling reference policies included), and it
 solves R2 with and without the resume rule, and with the admission rule added.
-``--dispatch`` overrides the base's dispatcher; EASY backfill reads the scheduler history
-file beside the slice, and R2 then drops its FIFO-start order. Writes one JSON file per
-instance and prints a Markdown table.
+``--dispatch`` and ``--deferred-backfill`` override the base's engine settings; EASY
+backfill reads the scheduler history file beside the slice, and R2 then drops its
+FIFO-start order. ``--window-ms`` fixes the attribution window (default: to the next
+notice). Writes one JSON file per instance and prints a Markdown table.
 """
 
 import argparse
@@ -69,14 +70,24 @@ INSTANCES = (
 SPACES = ((True, True), (False, True), (True, False), (False, False))
 """(supersets, holds) in the order tried: the default first, the irredundant space last."""
 DISPATCHERS: tuple[str, ...] = get_args(EngineConfig.model_fields["dispatch"].annotation)
+DEFERRED_BACKFILL: tuple[str, ...] = get_args(
+    EngineConfig.model_fields["deferred_backfill"].annotation
+)
 
 
-def with_dispatch(base: RunConfig, dispatch: str | None) -> RunConfig:
-    """The base configuration with its dispatcher replaced; unchanged for ``None``."""
-    if dispatch is None:
+def with_engine(
+    base: RunConfig, *, dispatch: str | None = None, deferred_backfill: str | None = None
+) -> RunConfig:
+    """The base configuration with the given engine settings replaced; ``None`` keeps one."""
+    changes = {
+        key: value
+        for key, value in (("dispatch", dispatch), ("deferred_backfill", deferred_backfill))
+        if value is not None
+    }
+    if not changes:
         return base
     raw = base.model_dump()
-    raw["engine"]["dispatch"] = dispatch
+    raw["engine"].update(changes)
     return RunConfig.model_validate(raw)
 
 
@@ -233,6 +244,8 @@ def run_instance(
     return {
         "base": base_commit(root),
         "dispatch": config.engine.dispatch,
+        "deferred_backfill": config.engine.deferred_backfill,
+        "window_ms": window_ms,
         "instance": asdict(instance),
         "jobs": len(inputs.jobs),
         "events": [asdict(event) for event in inputs.events],
@@ -315,14 +328,26 @@ def arguments() -> argparse.ArgumentParser:
         choices=DISPATCHERS,
         help="Dispatcher for every run (default: the sweep base's engine.dispatch)",
     )
+    parser.add_argument(
+        "--deferred-backfill",
+        choices=DEFERRED_BACKFILL,
+        help="EASY backfill behind deferred heads (default: the sweep base's setting)",
+    )
+    parser.add_argument(
+        "--window-ms",
+        type=int,
+        default=WINDOW_MS,
+        help="Fixed attribution window after each event's end (default: to the next notice)",
+    )
     return parser
 
 
 def main() -> None:
     args = arguments().parse_args()
-    base = with_dispatch(
+    base = with_engine(
         RunConfig.model_validate(json.loads((args.root / args.sweep).read_text())["base"]),
-        args.dispatch,
+        dispatch=args.dispatch,
+        deferred_backfill=args.deferred_backfill,
     )
     calendar = load_calendar(args.root / args.calendar)[base.root_seed]
     settings = SolverSettings(
@@ -336,7 +361,7 @@ def main() -> None:
     output = args.root / args.output
     output.mkdir(parents=True, exist_ok=True)
     for instance in chosen:
-        result = run_instance(base, calendar, args.root, instance, settings, WINDOW_MS)
+        result = run_instance(base, calendar, args.root, instance, settings, args.window_ms)
         results.append(result)
         (output / f"{instance.name}.json").write_text(
             json.dumps(result, indent=1, default=str), encoding="utf-8"

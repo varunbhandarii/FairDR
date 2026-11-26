@@ -30,7 +30,10 @@ Model, in integer time units of ``time_unit_ms``:
   starts of the jobs not yet started at the first notice follow the tenant's queue order.
   EASY backfill starts later jobs ahead of a blocked head, so it turns this off. The
   resume and admission rules below hold under both dispatchers: pending resumes are tried
-  before any FIFO or backfill admission, and backfill keeps no slot reservations.
+  before any FIFO or backfill admission, and backfill keeps no slot reservations. With
+  ``deferred_backfill: "reserved"`` a deferred head's reservation holds no slots either; it
+  only bounds when jobs backfilled onto its nodes must end, and those admissions still pass
+  the power guard.
 - Resume rule (``resume_rule``, default on): a paused job does not wait voluntarily after
   its event ends. Simulator sections 5 and 6 give three facts. At CAP_END the engine
   appends every PAUSED job to the resume requests, so each has a pending request from
