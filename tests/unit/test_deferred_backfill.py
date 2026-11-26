@@ -73,7 +73,7 @@ def _shadow(sim: engine.Sim, job_id: int) -> tuple[int, frozenset[int], int] | N
     assert engine._waiting_head(sim, sim._jobs[index].tenant) == index
     shadow = engine._deferred_reservation(sim, index)
     assert deferred_reservation(engine._view(sim), job_id) == shadow
-    return shadow
+    return None if shadow is None else (shadow.start_ms, shadow.nodes, shadow.bound_ms)
 
 
 # A wide head deferred because the wake it needs fails the cap (draining on).
