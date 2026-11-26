@@ -13,9 +13,12 @@ grows the ranking becomes lexicographic in tenant debt:
   zero-debt tenants.
 
 For one callback the limit is reached at a finite eta, which depends on the callback's
-score ratios and debt ratios and has no bound uniform over callbacks. Ties are those of
-Reprieve's 24-digit ranking; candidates whose limit scores differ only beyond that
-precision may be ordered differently by the two rules.
+score ratios and debt ratios and has no bound uniform over callbacks. Within a positive
+debt level, equal ``p / A`` goes to the smaller ``B / A``, which is the order of
+``p / (w A + B)`` at every finite weight. Reprieve ranks at 24 significant digits, so at
+weights so large that ``B / (w A)`` vanishes below that precision its ties fall back to
+(tenant bytes, job_id); candidates whose limit scores differ only beyond that precision may
+also be ordered differently by the two rules.
 
 ``LeastDebtFirst`` (LEX) is that limit, stated directly: Reprieve's greedy loop, prune,
 re-prune and resume order with the lexicographic key. It is a least-debt-first rule, not
@@ -90,11 +93,14 @@ def limit_rank(
     deadline_ms: int,
     config: FairDRConfig,
     fallback: bool,
-) -> tuple[Fraction, Decimal, int, bytes, int]:
-    """Ascending key of the eta -> infinity ranking: (debt level, -score, ties).
+) -> tuple[Fraction, Decimal, Decimal, int, bytes, int]:
+    """Ascending key of the eta -> infinity ranking: (debt level, -score, B / A, ties).
 
     The debt level is the tenant's debt, or zero when the debt or ``A`` is zero. The score
     is ``p / (A + B)`` at level zero and ``p / A`` above it, rounded as Reprieve rounds.
+    Above level zero, equal scores go to the smaller ``B / A``: with ``p / A`` equal,
+    ``p / (w A + B)`` is larger for the smaller ``B / A`` at every finite weight. At level
+    zero that term is 0 and ties go to (tenant bytes, job_id) as in Reprieve.
     """
     if relief_w < 1:
         raise ValueError("Only positive relief is ranked")
@@ -106,7 +112,9 @@ def limit_rank(
         denominator = slowdown + overhead if level == 0 else slowdown
         score = Decimal("Infinity") if denominator == 0 else Decimal(relief_w) / denominator
     rank, tenant, identifier = common.rank_key(score, job)
-    return level, rank, -relief_w if score.is_infinite() else 0, tenant, identifier
+    with localcontext(common._CONTEXT):
+        ratio = Decimal(0) if level == 0 else overhead / slowdown
+    return level, rank, ratio, -relief_w if score.is_infinite() else 0, tenant, identifier
 
 
 def tenant_debts(state: FairDRState) -> dict[str, Fraction]:
@@ -155,7 +163,7 @@ def least_debt_first_victims(
     while projection.evaluate(expanded)[0] > target_w:
         order = [job_id for job_id in candidates if job_id not in expanded]
         scoring = _scoring_view(view, selected, deadline_ms, config, fallback)
-        best: tuple[tuple[Fraction, Decimal, int, bytes, int], int] | None = None
+        best: tuple[tuple[Fraction, Decimal, Decimal, int, bytes, int], int] | None = None
         for job_id, relief in zip(order, projection.reliefs(expanded, order), strict=True):
             if relief <= 0:
                 continue
@@ -207,7 +215,7 @@ def water_filling_victims(
     while projection.evaluate(expanded)[0] > target_w:
         order = [job_id for job_id in candidates if job_id not in expanded]
         scoring = _scoring_view(view, selected, deadline_ms, config, fallback)
-        best_of: dict[str, tuple[tuple[Fraction, Decimal, int, bytes, int], int]] = {}
+        best_of: dict[str, tuple[tuple[Fraction, Decimal, Decimal, int, bytes, int], int]] = {}
         for job_id, relief in zip(order, projection.reliefs(expanded, order), strict=True):
             if relief <= 0:
                 continue

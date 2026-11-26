@@ -11,7 +11,7 @@ from dataclasses import replace
 from decimal import Decimal, localcontext
 from fractions import Fraction
 
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from fairdr.config import FairDRConfig
@@ -22,6 +22,7 @@ from fairdr.policies.fairdr import FairDR, FairDRState
 from fairdr.policies.limits import (
     LeastDebtFirst,
     WaterFilling,
+    limit_rank,
     predicted_charge_gpu_ms,
     score_terms,
     tenant_debts,
@@ -254,9 +255,13 @@ def test_reprieve_at_huge_eta_takes_lex_decisions_when_debts_are_separated(
 ) -> None:
     # Debt ratios of at least (Dbar + 2m) / (Dbar + m) >= 1.1 and eta = 65,536 put every
     # weight ratio far beyond any score ratio these views produce, so the ranking is LEX's.
+    # At such weights B / (w A) is below Reprieve's 24-digit ranking, so candidates of one
+    # positive debt level with equal p / A tie on job_id there and on B / A in LEX; views
+    # with such a tie are left out.
     view = replace(value, drain_empty_nodes=drain)
     config = FairDRConfig(eta=Decimal(65_536), queue_aware=queue_aware)
     debts = {spec.tenant: levels[index] for index, spec in enumerate(view.tenants)}
+    assume(not _equal_positive_level_ranks(view, debts, config))
     state = ledger(view.tenants, debts)
     reprieve, lex = FairDR(config), LeastDebtFirst(config)
     event = view.active_event
@@ -265,6 +270,67 @@ def test_reprieve_at_huge_eta_takes_lex_decisions_when_debts_are_separated(
     assert reprieve.on_headroom(view, state)[0] == lex.on_headroom(view, state)[0]
 
 
+def _equal_positive_level_ranks(
+    view: ClusterView, debts: dict[str, int], config: FairDRConfig
+) -> bool:
+    """Whether LEX's greedy loop meets two best candidates at one positive debt level with
+    the same rounded p / A, at notice or in headroom (where the two rules may differ)."""
+    event = view.active_event
+    if event is None:
+        return False
+    window = common.update_observations((), view.new_completions, size=config.residual_window)
+    fallback = common.prediction_fallback(window, config)
+    deadline = max(view.now_ms, event.start_ms)
+    if view.now_ms < event.start_ms:
+        view = replace(view, announced_target_w=event.target_w)
+    projection = common.ReservedProjection(view, deadline)
+    planned = {plan.job_id for plan in view.pause_plans}
+    jobs = {job.job_id: job for job in view.jobs}
+    pool = sorted(j.job_id for j in view.jobs if j.state in ALLOCATED and j.job_id not in planned)
+    expanded = projection.selected(())
+    while projection.evaluate(expanded)[0] > event.target_w:
+        order = [job_id for job_id in pool if job_id not in expanded]
+        keys = sorted(
+            limit_rank(
+                jobs[job_id],
+                view,
+                relief,
+                Fraction(debts[jobs[job_id].tenant]),
+                deadline_ms=deadline,
+                config=config,
+                fallback=fallback,
+            )
+            + (job_id,)
+            for job_id, relief in zip(order, projection.reliefs(expanded, order), strict=True)
+            if relief > 0
+        )
+        if not keys:
+            return False
+        if len(keys) > 1 and keys[0][0] > 0 and keys[0][:2] == keys[1][:2]:
+            return True
+        expanded.add(keys[0][-1])
+    return False
+
+
 def test_tenant_debts_are_exact_fractions() -> None:
     state = ledger(TWO, {"A": 7})
     assert tenant_debts(state) == {"A": Fraction(7), "B": Fraction(0)}
+
+
+def test_equal_relief_per_slowdown_goes_to_the_smaller_overhead_ratio() -> None:
+    # One tenant with positive debt. x (job 2): 1 GPU at 240 W; y (job 1): 2 GPUs at 135 W.
+    # Both free 210 W, both have T = 30 + 10 min and the same prediction, so p / A is equal;
+    # y's checkpoint term is twice x's (B = lambda * gpus * restore), so B / A is smaller for
+    # x and p / (w A + B) is larger for x at every finite weight. LEX takes x where the
+    # identifier tie would take y. Reprieve agrees at eta = 32; at eta = 1024 the weight
+    # 2^1024 pushes B / (w A) below the 24-digit ranking and its tie falls back to job_id.
+    specs = tenants(("A", 1))
+    drafts = (
+        JobDraft(1, "A", gpus=2, active_gpu_w=135, ckpt_stall_ms=0, restore_ms=10 * MINUTE),
+        JobDraft(2, "A", gpus=1, ckpt_stall_ms=0, restore_ms=10 * MINUTE),
+    )
+    view, event = notice(specs, drafts, 210)
+    state = ledger(specs, {"A": 10 * MINUTE})
+    assert signal(LeastDebtFirst(FairDRConfig()), view, event, state) == [Pause(2)]
+    assert signal(fairdr(32), view, event, state) == [Pause(2)]
+    assert signal(fairdr(1024), view, event, state) == [Pause(1)]
