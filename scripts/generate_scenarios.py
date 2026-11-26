@@ -8,11 +8,14 @@ tenant's node count from the quota table. Writes to configs/scenarios:
 - venus_full_no_cancelled.yaml: every tenant without CANCELLED jobs;
 - venus_top5_2day.yaml: the two-day sample.
 
-The two derived slices go to data/interim with a provenance sidecar. Every scenario runs
-until one day past the latest recorded end of its own jobs, read from the raw trace, so
-every job can finish in the zero-event reference and no exposure set or completion metric
-is cut off by the horizon. Materialize both slices first with scripts/materialize_helios.py
-(with and without --full), then run:
+The two derived slices go to data/interim with a provenance sidecar and a scheduler
+history file, the full window's rows for their jobs: a job's estimate depends on the whole
+recorded trace, not on which jobs a slice keeps, so EASY dispatch runs on every variant.
+Every scenario runs until one day past the latest recorded end of its own jobs, read from
+the raw trace, so every job can finish in the zero-event reference and no exposure set or
+completion metric is cut off by the horizon. Materialize both slices first with
+scripts/materialize_helios.py (with and without --full), which also writes their history
+files, then run:
 
     uv run python scripts/generate_scenarios.py
 """
@@ -28,6 +31,7 @@ from typing import Any
 import yaml
 
 from fairdr.config import RunConfig, WorkloadConfig
+from fairdr.workload.estimates import JobHistory, history_path, read_history, write_history
 from fairdr.workload.helios import recorded_end_times
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,14 +47,16 @@ FEASIBILITY: dict[str, Any] = {
     "checkpoint": {"interval_ms": None},
     "policy": {"name": "throughput-greedy"},
 }
-"""The two-day sample keeps the model its registered feasibility study ran with."""
+"""The two-day sample keeps the model its registered feasibility study ran with, including
+FIFO dispatch; a run that wants EASY sets it as an overlay."""
 ANCHOR: dict[str, Any] = {
     "power": {"drain_empty_nodes": True},
     "checkpoint": {"interval_ms": 1_800_000},
     "policy": {"name": "throughput-greedy"},
+    "engine": {"dispatch": "easy"},
 }
 """Full-window scenarios use the main experiments' model: draining on, a checkpoint every
-30 minutes of useful execution."""
+30 minutes of useful execution, and EASY backfill dispatch."""
 KEY_ORDER = (
     "schema_version",
     "root_seed",
@@ -116,10 +122,31 @@ def milliseconds(span: timedelta) -> int:
     return span.days * 86_400_000 + span.seconds * 1_000 + span.microseconds // 1_000
 
 
+def read_full_history(path: Path, rows: list[dict[str, str]]) -> dict[int, JobHistory]:
+    """The full window's scheduler history, which must list exactly its jobs."""
+    histories = history_path(path)
+    if not histories.is_file():
+        raise ValueError(
+            f"The full window needs its scheduler history file {histories.name}; "
+            "materialize it with scripts/materialize_helios.py --full"
+        )
+    history = read_history(histories)
+    if set(history) != {int(row["job_id"]) for row in rows}:
+        raise ValueError(f"{histories.name} must list exactly the full window's jobs")
+    return history
+
+
 def write_derived(
-    source: Path, fieldnames: list[str], rows: list[dict[str, str]], target: Path, rule: str
+    source: Path,
+    fieldnames: list[str],
+    rows: list[dict[str, str]],
+    target: Path,
+    rule: str,
+    history: dict[int, JobHistory],
 ) -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
+    histories = history_path(target)
+    write_history(histories, {int(row["job_id"]): history[int(row["job_id"])] for row in rows})
     with target.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=fieldnames, lineterminator="\n")
         writer.writeheader()
@@ -130,6 +157,7 @@ def write_derived(
         "rule": rule,
         "row_count": len(rows),
         "inputs_sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+        "history_sha256": hashlib.sha256(histories.read_bytes()).hexdigest(),
     }
     target.with_suffix(".json").write_text(
         json.dumps(sidecar, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n"
@@ -196,6 +224,7 @@ def generate(
     """Write every scenario and derived slice; return the configuration paths by name."""
     full, sample, quotas, output = (relative(root, p) for p in (full, sample, quotas, output))
     full_fields, full_rows = read_slice(root / full)
+    history = read_full_history(root / full, full_rows)
     sample_fields, sample_rows = read_slice(root / sample)
     if full_fields != sample_fields:
         raise ValueError("The full and sample slices must share columns")
@@ -223,10 +252,20 @@ def generate(
     top_full = full.with_name(f"{full.stem}_top5.csv")
     no_cancelled = full.with_name(f"{full.stem}_no_cancelled.csv")
     write_derived(
-        root / full, full_fields, top_rows, root / top_full, "tenants of the two-day sample"
+        root / full,
+        full_fields,
+        top_rows,
+        root / top_full,
+        "tenants of the two-day sample",
+        history,
     )
     write_derived(
-        root / full, full_fields, kept_rows, root / no_cancelled, "state is not CANCELLED"
+        root / full,
+        full_fields,
+        kept_rows,
+        root / no_cancelled,
+        "state is not CANCELLED",
+        history,
     )
     scenarios = {
         "venus_full_all15": scenario(full, horizon(full_rows, full_begin), everyone, ANCHOR),

@@ -75,4 +75,5 @@ policy:
     queue_aware: false
 engine:
   resume_ramp_ms: 0
+  dispatch: easy
 events: []
