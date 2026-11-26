@@ -681,10 +681,12 @@ class HyPPCumulativeWatts:
     ``memory`` sets how long commitments count. ``infinite`` (HyPP's billing period is
     the whole run) never forgets. ``none`` clears them at each new event, leaving only
     the water-filling within an event; ``day`` clears them when an event starts on a new
-    UTC day of the run clock (Carbon Responder's planning horizon); ``decay`` multiplies
-    them by 2^(-elapsed / half_life_ms) before each decision, floored to whole W·ms with
-    a fixed 34-digit Decimal context. A finite horizon is applied when a selection is
-    made, so the resume order between events uses the commitments as last carried."""
+    day of the run clock, ``start_ms // 86,400,000`` (Carbon Responder's planning
+    horizon; the run clock's days begin at the trace's local midnight, and the trace's
+    time zone is not specified); ``decay`` multiplies them by 2^(-elapsed / half_life_ms)
+    before each decision, floored to whole W·ms with a fixed 34-digit Decimal context. A
+    finite horizon is applied when a selection is made, so the resume order between events
+    uses the commitments as last carried."""
 
     config: FairDRConfig
     memory: HyPPMemory = "infinite"
