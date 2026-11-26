@@ -3,8 +3,8 @@ debt and its spread, gated M1 and M2, and the single-event spread bound by charg
 
 For each seed, Reprieve at every eta, LEX and the water-filling selector run with the
 seed's calendar. A shadow pass replays each run and asks LEX for its actions on the same
-view and ledger at every callback; a second pass runs forked attribution with placebos for
-the gated metrics. Writes runs.csv and summary.md to a new OUT folder.
+view and ledger at every callback; a second pass runs forked attribution with placebos and
+shaken pairs for the gated metrics. Writes runs.csv and summary.md to a new OUT folder.
 """
 
 import argparse
@@ -229,7 +229,9 @@ def one_run(task: tuple[str, int, str, str, int]) -> dict[str, Any]:
     sim = engine.create_sim(inputs, shadow)
     engine.run_until(sim, inputs.horizon_ms)
     shadow_charges = all_charges(engine.records(sim), engine.observe_jobs(sim))
-    forked = run_attribution(inputs, make_policy(config, policy), placebos=placebos, root_seed=seed)
+    forked = run_attribution(
+        inputs, make_policy(config, policy), placebos=placebos, shakes=placebos, root_seed=seed
+    )
     charges = all_charges(forked.records, forked.observations)
     if sorted(map(repr, charges)) != sorted(map(repr, shadow_charges)):
         raise RuntimeError("The shadow pass and the attributed run diverged")
@@ -246,6 +248,7 @@ def one_run(task: tuple[str, int, str, str, int]) -> dict[str, Any]:
         forked.observations,
         forked.attributions,
         forked.placebos,
+        forked.shakes,
     )
     debts = {
         name: Fraction(value) / MINUTE_MS for name, value in metrics.run.ledger_debt_ms.items()
@@ -355,7 +358,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--events", default="data/interim/events_venus_top5_2day.csv")
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     parser.add_argument("--etas", nargs="+", default=list(ETAS))
-    parser.add_argument("--placebos", type=int, default=PLACEBO_K)
+    parser.add_argument(
+        "--placebos",
+        type=int,
+        default=PLACEBO_K,
+        help="Placebo branches and shaken pairs per event",
+    )
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args(argv)

@@ -139,10 +139,15 @@ class FairDRConfig(FrozenModel):
 
 
 class PolicyConfig(FrozenModel):
-    """Which curtailment policy runs, with the scoring parameters greedy-rank policies share."""
+    """Which curtailment policy runs, with the scoring parameters greedy-rank policies share.
+
+    ``admission_aware`` switches FairDR to its admission-aware variant; other policies
+    ignore it. It is off by default and enters the run identity only when on.
+    """
 
     name: PolicyName = "fairdr"
     scoring: FairDRConfig = Field(default_factory=FairDRConfig)
+    admission_aware: StrictBool = False
 
 
 class EngineConfig(FrozenModel):

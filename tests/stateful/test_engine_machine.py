@@ -40,6 +40,7 @@ from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import DirectCharge, JobState, NodeSpec, PowerModelSpec
 from fairdr.policies import baselines
+from fairdr.policies.admission import AdmissionAwareFairDR
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
 from fairdr.policies.common import projected_admission_w
 from fairdr.policies.fairdr import FairDR
@@ -66,6 +67,7 @@ BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "astraea-style": lambda inputs: baselines.AstraeaStyle(),
     "round-robin-burden": lambda inputs: baselines.RoundRobinBurden(),
     "fixed-priority": _tiers,
+    "fairdr-admission-aware": lambda inputs: AdmissionAwareFairDR(FairDRConfig(eta=Decimal(1))),
 }
 
 
