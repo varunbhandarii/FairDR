@@ -84,6 +84,8 @@ BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "hypp-no-memory": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "none", 360 * MINUTE),
     "hypp-daily-reset": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "day", 360 * MINUTE),
     "hypp-decayed": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "decay", 360 * MINUTE),
+    "horizon-planner": lambda inputs: baselines.HorizonPlanner(CONFIG, True, inputs.events),
+    "horizon-planner-no-forecast": lambda inputs: baselines.HorizonPlanner(CONFIG, False),
 }
 
 

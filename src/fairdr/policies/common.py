@@ -325,11 +325,16 @@ def greedy_score(
     deadline_ms: int,
     config: FairDRConfig,
     fallback: bool,
+    extra_cost: Decimal = Decimal(0),
 ) -> Decimal:
-    """``p_j / (w_i * delta_j + lambda * c_j)``; fallback mode switches to GPU-ms currency."""
+    """``p_j / (w_i * delta_j + lambda * c_j + extra)``; fallback mode switches to GPU-ms
+    currency. ``extra_cost`` is a caller's added cost in the same currency, zero for every
+    policy but the horizon planner."""
     _require_int("relief_w", relief_w, minimum=1)
     if not weight.is_finite() or weight < 1:
         raise ValueError("A tenant weight must be finite and at least one")
+    if not extra_cost.is_finite() or extra_cost < 0:
+        raise ValueError("An extra cost must be finite and nonnegative")
     delay, overhead, early = _estimated_cost(job, view, deadline_ms, fallback=fallback)
     with localcontext(_CONTEXT):
         cost = Decimal(job.gpus * overhead)
@@ -346,6 +351,8 @@ def greedy_score(
             if config.queue_aware:
                 delta += _queue_penalty(job, view, delay, deadline_ms, config)
             denominator = weight * delta + config.lambda_per_gpu_ms * cost
+        if extra_cost:
+            denominator += extra_cost
         if denominator == 0:
             return Decimal("Infinity")
         score = Decimal(relief_w) / denominator
@@ -518,6 +525,10 @@ def _head_placement(
     return result
 
 
+type ExtraCost = Callable[[int, tuple[int, ...]], Decimal]
+"""``(candidate, selection so far)`` to a cost added to that candidate's denominator."""
+
+
 def rank_key(score: Decimal, job: JobView) -> tuple[Decimal, bytes, int]:
     """Descending score at RANK_DIGITS, then tenant UTF-8 bytes, then job_id."""
     if score.is_nan() or score < 0:
@@ -537,11 +548,13 @@ def select_greedy(
     config: FairDRConfig,
     fallback: bool,
     projection: ReservedProjection | None = None,
+    extra: ExtraCost | None = None,
 ) -> tuple[int, ...]:
     """Pick by rescored greedy rank until the projection is compliant, in selection order.
 
     ``projection``, when given, must be ``ReservedProjection(view, deadline_ms)``; passing
-    it lets one callback reuse a single projection for selection and pruning.
+    it lets one callback reuse a single projection for selection and pruning. ``extra``
+    adds a per-candidate cost to each score's denominator.
     """
     _require_int("target_w", target_w)
     return _greedy_picks(
@@ -554,6 +567,7 @@ def select_greedy(
         candidates=candidates,
         config=config,
         fallback=fallback,
+        extra=extra,
     )
 
 
@@ -601,6 +615,7 @@ def _greedy_picks(
     candidates: Sequence[int],
     config: FairDRConfig,
     fallback: bool,
+    extra: ExtraCost | None = None,
 ) -> tuple[int, ...]:
     """The rescored greedy loop. ``initial`` jobs count as plans due at the deadline."""
     jobs = {job.job_id: job for job in view.jobs} if projection is None else projection.jobs
@@ -611,7 +626,9 @@ def _greedy_picks(
         projection = _Projection(view, deadline_ms)
     projected_selection = projection.selected(initial)
     selected: list[int] = []
-    cache: dict[int, tuple[tuple[int, Decimal, bool], tuple[Decimal, int, bytes, int]]] = {}
+    cache: dict[
+        int, tuple[tuple[int, Decimal, bool, Decimal], tuple[Decimal, int, bytes, int]]
+    ] = {}
     while projection.evaluate(projected_selection)[0] > target_w:
         scoring_view = view
         if config.queue_aware and not fallback and (initial or selected):
@@ -637,7 +654,8 @@ def _greedy_picks(
                 and not fallback
                 and (_blocked_head(job, scoring_view, deadline_ms) is not None)
             )
-            key = (relief, weights[job.tenant], blocked)
+            added = Decimal(0) if extra is None else extra(job_id, (*initial, *selected))
+            key = (relief, weights[job.tenant], blocked, added)
             prior = cache.get(job_id)
             if prior is None or prior[0] != key:
                 score = greedy_score(
@@ -648,6 +666,7 @@ def _greedy_picks(
                     deadline_ms=deadline_ms,
                     config=config,
                     fallback=fallback,
+                    extra_cost=added,
                 )
                 rank, tenant, identifier = rank_key(score, job)
                 prior = key, (rank, -relief if score.is_infinite() else 0, tenant, identifier)

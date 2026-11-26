@@ -32,6 +32,8 @@ BASELINES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "hypp-no-memory": lambda: baselines.HyPPCumulativeWatts(SCORING, "none"),
     "hypp-daily-reset": lambda: baselines.HyPPCumulativeWatts(SCORING, "day"),
     "hypp-decayed": lambda: baselines.HyPPCumulativeWatts(SCORING, "decay"),
+    "horizon-planner": lambda: baselines.HorizonPlanner(SCORING, True),
+    "horizon-planner-no-forecast": lambda: baselines.HorizonPlanner(SCORING, False),
 }
 
 

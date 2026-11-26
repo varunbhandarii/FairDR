@@ -36,6 +36,8 @@ type PolicyName = Literal[
     "hypp-no-memory",
     "hypp-daily-reset",
     "hypp-decayed",
+    "horizon-planner",
+    "horizon-planner-no-forecast",
 ]
 type SchedulerEstimate = Literal["user-history", "recorded", "limit"]
 

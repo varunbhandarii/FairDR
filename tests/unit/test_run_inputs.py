@@ -97,6 +97,8 @@ def test_builder_preserves_model_options_for_engine_capability_validation() -> N
         "hypp-no-memory",
         "hypp-daily-reset",
         "hypp-decayed",
+        "horizon-planner",
+        "horizon-planner-no-forecast",
     ],
 )
 def test_policy_factory_selects_existing_configured_class(name: str) -> None:
