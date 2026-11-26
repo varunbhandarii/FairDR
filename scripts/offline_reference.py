@@ -8,8 +8,9 @@ sample calendar was calibrated. R1 runs in the default action space (supersets a
 holds), falling back to holds only, supersets only and the irredundant space when an
 instance exceeds the leaf limit. Besides the configured policies it scores the
 least-debt-first and water-filling reference policies, and it solves R2 with and without
-the resume rule, and with the admission rule added. Writes one JSON file per instance and
-prints a Markdown table.
+the resume rule, and with the admission rule added. ``--dispatch`` overrides the base's
+dispatcher; EASY backfill reads the scheduler history file beside the slice, and R2 then
+drops its FIFO-start order. Writes one JSON file per instance and prints a Markdown table.
 """
 
 import argparse
@@ -22,7 +23,7 @@ from pathlib import Path
 from time import perf_counter_ns
 from typing import Any, get_args
 
-from fairdr.config import PolicyName, RunConfig
+from fairdr.config import EngineConfig, PolicyName, RunConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
@@ -66,6 +67,16 @@ INSTANCES = (
 )
 SPACES = ((True, True), (False, True), (True, False), (False, False))
 """(supersets, holds) in the order tried: the default first, the irredundant space last."""
+DISPATCHERS: tuple[str, ...] = get_args(EngineConfig.model_fields["dispatch"].annotation)
+
+
+def with_dispatch(base: RunConfig, dispatch: str | None) -> RunConfig:
+    """The base configuration with its dispatcher replaced; unchanged for ``None``."""
+    if dispatch is None:
+        return base
+    raw = base.model_dump()
+    raw["engine"]["dispatch"] = dispatch
+    return RunConfig.model_validate(raw)
 
 
 def build(
@@ -76,9 +87,12 @@ def build(
         tenant for tenant in raw["topology"]["tenants"] if tenant["tenant"] in instance.tenants
     ]
     config = RunConfig.model_validate(raw)
-    jobs = HeliosSliceAdapter(None, config.checkpoint, config.workload).load(
-        root / config.workload_path, root_seed=config.root_seed
-    )
+    jobs = HeliosSliceAdapter(
+        None,
+        config.checkpoint,
+        config.workload,
+        require_history=config.reads_scheduler_history,
+    ).load(root / config.workload_path, root_seed=config.root_seed)
     kept = tuple(
         job
         for job in jobs
@@ -201,6 +215,7 @@ def run_instance(
     best_forked, best_global = exact.best_forked, exact.best_global
     return {
         "base": base_commit(root),
+        "dispatch": config.engine.dispatch,
         "instance": asdict(instance),
         "jobs": len(inputs.jobs),
         "events": [asdict(event) for event in inputs.events],
@@ -229,6 +244,7 @@ def run_instance(
             "relaxed": None if relaxation.relaxed is None else _values(relaxation.relaxed),
             "stages": [asdict(stage) for stage in relaxation.stages],
             "time_unit_ms": relaxation.time_unit_ms,
+            "fifo_starts": relaxation.fifo_starts,
             "intervals": relaxation.intervals,
             "resume_constraints": relaxation.resume_constraints,
             "wall_s": relaxation.wall_time_ns / 1e9,
@@ -263,7 +279,7 @@ def table(results: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+def arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument(
@@ -277,8 +293,20 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--deterministic-time", type=float, default=300.0)
     parser.add_argument("--wall-time", type=float, default=1_800.0)
-    args = parser.parse_args()
-    base = RunConfig.model_validate(json.loads((args.root / args.sweep).read_text())["base"])
+    parser.add_argument(
+        "--dispatch",
+        choices=DISPATCHERS,
+        help="Dispatcher for every run (default: the sweep base's engine.dispatch)",
+    )
+    return parser
+
+
+def main() -> None:
+    args = arguments().parse_args()
+    base = with_dispatch(
+        RunConfig.model_validate(json.loads((args.root / args.sweep).read_text())["base"]),
+        args.dispatch,
+    )
     calendar = load_calendar(args.root / args.calendar)[base.root_seed]
     settings = SolverSettings(
         seed=0,
