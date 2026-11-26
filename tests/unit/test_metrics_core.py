@@ -11,6 +11,7 @@ from fractions import Fraction
 import pytest
 
 from fairdr.metrics.core import (
+    SENSITIVITY_WINDOW_MS,
     RunMetrics,
     bounded_slowdown,
     charge_audit,
@@ -247,12 +248,22 @@ def test_toy2_dispersion_at_eta_one() -> None:
 
 def test_toy2_windows_and_feasibility_windows() -> None:
     inputs = toy2()
-    assert window_ends(inputs.events, inputs.horizon_ms) == {1: 170 * M, 2: 290 * M, 3: 1_080 * M}
+    # By default each window runs to the next notice or the horizon (H = 1,200 min).
+    assert window_ends(inputs.events, inputs.horizon_ms) == {1: 170 * M, 2: 290 * M, 3: 1_200 * M}
+    # The 12-hour sensitivity cuts the last window at 360 + 720 = 1,080 min.
+    twelve = window_ends(inputs.events, inputs.horizon_ms, window_ms=SENSITIVITY_WINDOW_MS)
+    assert twelve == {1: 170 * M, 2: 290 * M, 3: 1_080 * M}
     feasibility = (
         CurtailmentEvent(1, 48_600_000, 50_400_000, 61_200_000, 1),
         CurtailmentEvent(2, 135_000_000, 136_800_000, 147_600_000, 1),
     )
-    assert window_ends(feasibility, 782_508_000) == {1: 104_400_000, 2: 190_800_000}
+    assert window_ends(feasibility, 782_508_000) == {1: 135_000_000, 2: 782_508_000}
+    assert window_ends(feasibility, 782_508_000, window_ms=SENSITIVITY_WINDOW_MS) == {
+        1: 104_400_000,
+        2: 190_800_000,
+    }
+    with pytest.raises(ValueError, match="nonnegative integer or None"):
+        window_ends(feasibility, 782_508_000, window_ms=-1)
 
 
 def test_global_delay_handles_finished_unfinished_and_mixed_jobs() -> None:

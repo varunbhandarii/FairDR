@@ -1,7 +1,7 @@
 """Placebo tests, gating and gated run metrics on the hand-written Toy 1 run.
 
 The attribution rows, placebo statistics and every expected value are the toy oracle's
-(toy instances, Toy 1: attribution at T = 830, placebo floors, gate and metrics), worked
+(toy instances, Toy 1: attribution at T = 1,000, placebo floors, gate and metrics), worked
 by hand; none is output of the code under test.
 """
 
@@ -35,11 +35,13 @@ from tests.unit.test_metrics_core import TOY1_LOG, TOY1_OBSERVED, TOY1_REFERENCE
 
 M = 60_000
 TOY1 = toy1()
-T1 = 830 * M
+# The default window runs to the next notice or the horizon: Toy 1 has one event and
+# H = 1,000 min. Every job finishes by 243 min, so the values equal those at T = 830.
+T1 = 1_000 * M
 WINDOWS = (Window(1, 40 * M, T1, False),)
 TENANT = {1: "A", 2: "A", 3: "B", 4: "B"}
 
-# Toy 1 attribution at T = 830 (minutes): A, Ddir, I per job.
+# Toy 1 attribution at T = 1,000 (minutes): A, Ddir, I per job.
 ROWS = tuple(
     AttributionRecord(1, job_id, TENANT[job_id], T1, a * M, d * M, (a - d) * M, 0)
     for job_id, a, d in ((1, 0, 0), (2, 0, 0), (3, 63, 63), (4, 63, 60))
@@ -210,7 +212,7 @@ def test_nineteen_copies_of_one_pair_are_not_nineteen_placebos() -> None:
 
 def test_a_hold_must_end_by_the_window_end() -> None:
     # With W = 0, Toy 1's window is [40, 110): 70 minutes, so 65 min fits and 70 min does not.
-    # The T = 830 rows are relabelled only to reach the placebo checks.
+    # The T = 1,000 rows are relabelled only to reach the placebo checks.
     calculator = replace(_calculator(), window_ms=0)
     rows = tuple(replace(row, window_end_ms=110 * M) for row in ROWS)
     fits = (replace(B_PLACEBOS[0], hold_offset_ms=65 * M),)

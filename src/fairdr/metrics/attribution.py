@@ -31,8 +31,10 @@ from fairdr.model.records import DirectCharge, JobObservation
 class Window:
     """One event's attribution window ``[cut_ms, end_ms)``.
 
-    ``clipped`` is true when ``end_ms`` is earlier than the event's end plus ``W``, that is,
-    when the next notice or the horizon cut the window short.
+    ``clipped`` is true when a fixed ``W`` is set and ``end_ms`` is earlier than the event's
+    end plus ``W``, that is, when the next notice or the horizon cut the window short.
+    Without a fixed ``W`` every window runs to the next notice or the horizon and is never
+    clipped.
     """
 
     event_id: int
@@ -42,15 +44,17 @@ class Window:
 
 
 def windows(
-    events: Sequence[CurtailmentEvent], horizon_ms: int, window_ms: int = WINDOW_MS
+    events: Sequence[CurtailmentEvent], horizon_ms: int, window_ms: int | None = WINDOW_MS
 ) -> tuple[Window, ...]:
     """``T_e = min(end_e + W, notice_{e+1}, H)`` with ``c_e = notice_e``, in notice order.
+
+    ``window_ms`` ``None`` (the default) has no fixed ``W``: ``T_e = min(notice_{e+1}, H)``.
 
     The ends come from ``window_ends``, which also fixes the exposure set, so the two
     can never disagree. Overlapping notice-to-end intervals and empty windows are rejected.
     """
-    if type(window_ms) is not int or window_ms < 0:
-        raise ValueError("The attribution window must be a nonnegative integer")
+    if window_ms is not None and (type(window_ms) is not int or window_ms < 0):
+        raise ValueError("The attribution window must be a nonnegative integer or None")
     ordered = sorted(events, key=lambda event: (event.notice_ms, event.event_id))
     if len({event.event_id for event in ordered}) != len(ordered):
         raise ValueError("Event IDs must be unique")
@@ -64,7 +68,8 @@ def windows(
         end = ends[event.event_id]
         if not event.notice_ms < end:
             raise ValueError(f"Event {event.event_id} has an empty attribution window")
-        result.append(Window(event.event_id, event.notice_ms, end, end < event.end_ms + window_ms))
+        clipped = window_ms is not None and end < event.end_ms + window_ms
+        result.append(Window(event.event_id, event.notice_ms, end, clipped))
     return tuple(result)
 
 

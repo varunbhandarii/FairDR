@@ -94,7 +94,7 @@ class SearchResult:
     ``options`` maps each event ID to the most options any of its notices offered.
     """
 
-    window_ms: int
+    window_ms: int | None
     tau_ms: int
     supersets: bool
     holds: bool
@@ -309,7 +309,7 @@ def _expand(
 def search(
     inputs: EngineInputs,
     *,
-    window_ms: int = WINDOW_MS,
+    window_ms: int | None = WINDOW_MS,
     tau_ms: int = TAU_MS,
     supersets: bool = True,
     holds: bool = True,
@@ -368,7 +368,7 @@ def evaluate_policy(
     inputs: EngineInputs,
     policy: CurtailmentPolicy[Any],
     *,
-    window_ms: int = WINDOW_MS,
+    window_ms: int | None = WINDOW_MS,
     tau_ms: int = TAU_MS,
     reference: Sequence[JobObservation] | None = None,
 ) -> PolicyOutcome:

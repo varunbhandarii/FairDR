@@ -5,7 +5,7 @@ import json
 import re
 from dataclasses import dataclass
 
-from fairdr.config import RunConfig, SweepConfig, WorkloadConfig
+from fairdr.config import AttributionConfig, RunConfig, SweepConfig, WorkloadConfig
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 
@@ -16,6 +16,10 @@ def canonical_config(config: RunConfig) -> bytes:
     Strict FIFO dispatch never reads the scheduler estimates, so under FIFO the estimate
     rule (and the default dispatch) stays out of the identity, and runs that differ only in
     it are one run. EASY backfill reads the estimates, so its identity keeps the rule.
+
+    The attribution window enters the identity whenever it is set and the run has events:
+    the default (to the next notice or the horizon) stays out, so existing identities keep
+    their value, and without events no window exists.
     """
     document = config.model_dump(mode="json")
     if config.engine.dispatch == "fifo":
@@ -24,6 +28,8 @@ def canonical_config(config: RunConfig) -> bytes:
         unused = WorkloadConfig().scheduler_estimate
         if config.workload.model_copy(update={"scheduler_estimate": unused}) == WorkloadConfig():
             document.pop("workload")
+    if config.attribution == AttributionConfig() or not config.events:
+        document.pop("attribution")
     if config.sweep_sha256 is None:
         document.pop("sweep_sha256")
     document["topology"]["tenants"].sort(key=lambda tenant: tenant["tenant"])
@@ -39,9 +45,13 @@ def canonical_config(config: RunConfig) -> bytes:
 
 def sweep_digest(sweep: SweepConfig) -> str:
     """Identify the normalized plan, independent of seed, axis and value listing order."""
+    base = json.loads(canonical_config(sweep.base))
+    if sweep.base.attribution != AttributionConfig():
+        # A sweep base usually has no events of its own, but its window applies to every run.
+        base["attribution"] = sweep.base.attribution.model_dump(mode="json")
     payload = {
         "schema_version": 1,
-        "base": json.loads(canonical_config(sweep.base)),
+        "base": base,
         "seeds": sweep.seeds,
         "grid": [
             {

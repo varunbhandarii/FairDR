@@ -191,6 +191,17 @@ class WorkloadConfig(FrozenModel):
         return self
 
 
+class AttributionConfig(FrozenModel):
+    """Forked attribution settings that change what a run reports.
+
+    ``window_ms`` is a fixed attribution window ``W`` after each event's end, for the
+    sensitivity analysis. ``None``, the default, has no fixed length: each event's window
+    runs to the next notice or the horizon.
+    """
+
+    window_ms: NonnegativeInt | None = None
+
+
 class EventConfig(FrozenModel):
     event_id: NonnegativeInt
     notice_ms: NonnegativeInt
@@ -215,6 +226,7 @@ class RunConfig(FrozenModel):
     policy: PolicyConfig = Field(default_factory=PolicyConfig)
     engine: EngineConfig = Field(default_factory=EngineConfig)
     workload: WorkloadConfig = Field(default_factory=WorkloadConfig)
+    attribution: AttributionConfig = Field(default_factory=AttributionConfig)
     sweep_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     events: tuple[EventConfig, ...] = ()
     horizon_ms: PositiveInt = 2_246_400_000

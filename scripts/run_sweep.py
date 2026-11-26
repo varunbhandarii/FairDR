@@ -5,8 +5,13 @@ import sys
 from pathlib import Path
 
 from fairdr.config import load_sweep
-from fairdr.experiments.sweep import Attribution, SweepFailedError, load_calendar, run_sweep
-from fairdr.metrics.core import WINDOW_MS
+from fairdr.experiments.sweep import (
+    Attribution,
+    SweepFailedError,
+    load_calendar,
+    run_sweep,
+    with_window,
+)
 from fairdr.metrics.placebo import PLACEBO_K, SHAKE_K
 
 
@@ -35,22 +40,31 @@ def main() -> None:
         default=PLACEBO_K,
         help="Dose-matched placebo branches per event (a specificity diagnostic)",
     )
-    parser.add_argument("--window-ms", type=int, default=WINDOW_MS)
+    parser.add_argument(
+        "--window-ms",
+        type=int,
+        default=None,
+        help="Fixed attribution window W after each event's end, for the sensitivity "
+        "analysis (default: the sweep's own setting, which defaults to running each window "
+        "to the next notice or the horizon)",
+    )
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--output-root", type=Path, default=Path("data/results"))
     args = parser.parse_args()
     if args.reference and args.attribution:
         parser.error("A reference run has no events to attribute")
     try:
+        sweep = load_sweep(args.sweep)
+        if args.window_ms is not None:
+            sweep = with_window(sweep, args.window_ms)
         index = run_sweep(
-            load_sweep(args.sweep),
+            sweep,
             args.output_root,
             workers=args.workers,
             calendar=load_calendar(args.events) if args.events else None,
             reference=args.reference,
             attribution=(
                 Attribution(
-                    args.window_ms,
                     args.placebos,
                     args.shakes,
                     args.shake_kind,

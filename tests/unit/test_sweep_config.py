@@ -16,6 +16,27 @@ def run_id(config: RunConfig) -> str:
     ).run_id
 
 
+def test_a_fixed_attribution_window_enters_identity_only_with_events() -> None:
+    baseline = RunConfig.model_validate(BASE)
+    assert baseline.attribution.window_ms is None
+    event = {"event_id": 1, "notice_ms": 0, "start_ms": 1, "end_ms": 2, "target_w": 0}
+    curtailed = RunConfig.model_validate({**BASE, "events": [event]})
+    twelve = RunConfig.model_validate(
+        {**BASE, "events": [event], "attribution": {"window_ms": 43_200_000}}
+    )
+    assert run_id(twelve) != run_id(curtailed)
+    # Without events no window exists: the setting does not split identical runs.
+    quiet = RunConfig.model_validate({**BASE, "attribution": {"window_ms": 43_200_000}})
+    assert run_id(quiet) == run_id(baseline)
+    sweep = SweepConfig.model_validate({"base": BASE, "seeds": [0]})
+    fixed = SweepConfig.model_validate(
+        {"base": {**BASE, "attribution": {"window_ms": 43_200_000}}, "seeds": [0]}
+    )
+    assert sweep_digest(sweep) != sweep_digest(fixed)
+    with pytest.raises(ValidationError):
+        RunConfig.model_validate({**BASE, "attribution": {"window_ms": -1}})
+
+
 def test_defaults_preserve_existing_identity_and_prediction_settings_enter_identity() -> None:
     baseline = RunConfig.model_validate(BASE)
     assert run_id(baseline) == "a1ca849922d63f6a3b1eeea290e61b2abe14c1ce72b6c54d041cab5108f9823b"
