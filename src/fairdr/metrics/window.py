@@ -17,7 +17,10 @@ per event evaluates every shorter window. Values are exact integers.
 The headline window runs to the next notice or the horizon; fixed windows are a
 sensitivity. The share of GPU-weighted |A| from re-synchronized pairs is a diagnostic,
 reported exactly and with a tolerance of ``RESYNC_TOLERANCE`` of the larger branch's
-waiting GPUs.
+waiting GPUs. Under backfill the queues can keep differing slightly, or by turns in either
+direction, while ``A`` barely moves, so finality is measured directly as well: the late
+accrual ``A(u,e)(T) - A(u,e)(T - L)`` over the window's final ``L = LATE_ACCRUAL_MS``,
+whose share of |A| is small once ``A`` has settled.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -46,6 +49,8 @@ waiting GPUs may differ by up to this share of the larger of the two."""
 HOUR_MS = 3_600_000
 WINDOW_GRID_MS = (HOUR_MS, 3 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS)
 """Fixed windows ``W`` after the event's end; the last option runs to the next notice."""
+LATE_ACCRUAL_MS = 6 * HOUR_MS
+"""The final span ``L`` of a window over which the late accrual of ``A`` is measured."""
 
 
 def waiting_records(
@@ -175,12 +180,43 @@ def resynchronized(
     return not any(row.rollback_gpu_ms and begin <= row.time_ms < end_ms for row in (*left, *right))
 
 
+def late_accrual(
+    curtailed: Iterable[WaitingRecord],
+    counterfactual: Iterable[WaitingRecord],
+    tenant: str,
+    end_ms: int,
+    *,
+    span_ms: int = LATE_ACCRUAL_MS,
+) -> int:
+    """The part of ``A(u,e)(T)`` that accrued over the final span, in GPU-ms.
+
+    ``late = A(u,e)(T) - A(u,e)(max(c_e, T - span_ms))`` with ``T = end_ms`` and ``c_e`` the
+    first row (the cut): the waiting-GPU difference integrated over
+    ``[max(c_e, T - span_ms), T)`` plus the rollback jumps in that span. Where
+    ``T - span_ms`` falls at or before the cut, the late part is the whole of
+    ``A(u,e)(T)``, since ``A(u,e)(c_e) = 0``: a window that short cannot show that ``A``
+    has settled, so the pair counts as wholly late. ``|late|`` can exceed ``|A(u,e)(T)|``
+    when ``A`` shrinks or changes sign within the span.
+    """
+    if span_ms <= 0:
+        raise ValueError("The span must be positive")
+    left, right = _steps(curtailed, tenant), _steps(counterfactual, tenant)
+    begin = max(left[0].time_ms, end_ms - span_ms)
+    return attributed_from_waiting(left, right, tenant, end_ms) - attributed_from_waiting(
+        left, right, tenant, begin
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class WindowOption:
-    """One window: |A| totals and the re-synchronized shares, exact and with tolerance.
+    """One window: |A| totals, the re-synchronized shares and the late-accrual shares.
 
     ``window_ms`` is ``W`` after each event's end, or ``None`` for "to the next notice".
     The ``tolerant_`` fields count pairs re-synchronized within ``RESYNC_TOLERANCE``.
+    ``late_abs_gpu_ms`` sums each pair's ``|late|`` (``late_accrual``) and
+    ``late_net_gpu_ms`` the signed ``late``; ``late_share`` is ``late_abs_gpu_ms`` and
+    ``late_net_share`` is ``|late_net_gpu_ms|``, each over ``total_abs_gpu_ms``. Every
+    share is ``None`` when that total is 0.
     """
 
     window_ms: int | None
@@ -192,6 +228,10 @@ class WindowOption:
     tolerant_abs_gpu_ms: int = 0
     tolerant_share: Fraction | None = None
     tolerant_pairs: int = 0
+    late_abs_gpu_ms: int = 0
+    late_share: Fraction | None = None
+    late_net_gpu_ms: int = 0
+    late_net_share: Fraction | None = None
 
 
 def evaluate_windows(
@@ -201,12 +241,14 @@ def evaluate_windows(
     *,
     grid_ms: Sequence[int] = WINDOW_GRID_MS,
     tolerance: Fraction = RESYNC_TOLERANCE,
+    late_ms: int = LATE_ACCRUAL_MS,
 ) -> tuple[WindowOption, ...]:
-    """Every window from one long branch per event, with both re-synchronized shares.
+    """Every window from one long branch per event, with the re-synchronized and late shares.
 
     ``long_windows`` maps each event to ``(cut_ms, event_end_ms, long_end_ms)``, the long
     branch running from the cut to the next notice or the horizon. A candidate ``W`` ends
-    each window at ``min(event_end + W, long_end)``; the last option is the long end.
+    each window at ``min(event_end + W, long_end)``; the last option is the long end. Late
+    accrual is measured over each window's final ``late_ms``.
     """
     by_event: dict[int, dict[str, list[WaitingRecord]]] = {}
     for row in waiting:
@@ -214,6 +256,7 @@ def evaluate_windows(
     options: list[WindowOption] = []
     for window_ms in (*grid_ms, None):
         total = resynced = pairs = synced_pairs = tolerant = tolerant_pairs = 0
+        late_abs = late_net = 0
         for event_id, (_, event_end_ms, long_end_ms) in sorted(long_windows.items()):
             end_ms = (
                 long_end_ms if window_ms is None else min(event_end_ms + window_ms, long_end_ms)
@@ -230,6 +273,9 @@ def evaluate_windows(
                 if resynchronized(curtailed, counterfactual, tenant, end_ms, tolerance=tolerance):
                     tolerant_pairs += 1
                     tolerant += magnitude
+                late = late_accrual(curtailed, counterfactual, tenant, end_ms, span_ms=late_ms)
+                late_abs += abs(late)
+                late_net += late
         options.append(
             WindowOption(
                 window_ms,
@@ -241,6 +287,10 @@ def evaluate_windows(
                 tolerant,
                 Fraction(tolerant, total) if total else None,
                 tolerant_pairs,
+                late_abs_gpu_ms=late_abs,
+                late_share=Fraction(late_abs, total) if total else None,
+                late_net_gpu_ms=late_net,
+                late_net_share=Fraction(abs(late_net), total) if total else None,
             )
         )
     return tuple(options)
