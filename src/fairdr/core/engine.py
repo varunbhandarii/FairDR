@@ -57,6 +57,7 @@ from fairdr.policies.backfill import (
     deferred_start,
     earliest_start,
     scheduler_estimate,
+    wake_bound,
 )
 
 IntArray = NDArray[np.int64]
@@ -1371,8 +1372,10 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool 
 
     Later queued jobs of the tenant, in FIFO order, start when their gang fits on ON
     nodes now, the admission guard passes, and they do not delay the head: a job on a node
-    of the head's reservation must be estimated to end by the reserved start (behind a
-    deferred head, by the limit of each node in ``DeferredReservation.limits``). A head
+    of the head's reservation must be estimated to end by the reserved start, or by
+    ``wake_ms`` earlier when the reservation holds an OFF node, which the head wakes only
+    once the rest of its gang is free (``wake_bound``); behind a deferred head, by the limit
+    of each node in ``DeferredReservation.limits``. A head
     whose wake is pending holds its whole gang already, so it constrains nothing further;
     a head without any feasible reservation stops backfill. Candidates never request
     wakes, and one that cannot start is passed over without a record.
@@ -1421,7 +1424,15 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool 
                 blocked = _head_reservation(sim, head)
                 if blocked is None:
                     return
-                limits = dict.fromkeys(blocked[1], blocked[0])
+                start, reserved = blocked
+                off = (
+                    sim._nodes[node_index].node_id
+                    for node_index in range(len(sim._nodes))
+                    if sim._nodes[node_index].tenant == tenant
+                    and _nstate(sim, node_index) is NodeState.OFF
+                )
+                bound = wake_bound(start, reserved, off, sim.inputs.power.wake_ms)
+                limits = dict.fromkeys(reserved, bound)
             thresholds = sorted(set(limits.values()))
         # A job that would outlast a node's limit must fit off those nodes, so only the
         # free slots of the others can place it; skip it at once when they cannot.

@@ -12,7 +12,10 @@ finish. Semantics (simulator specification, section 5 and 5.1):
 * ``easy``: when the head is blocked it gets a reservation (T, N), the first projected time
   at which its gang fits, from the free slots now and each allocated job's estimated end;
   later queued jobs start now if their best-fit gang fits now and, when it uses a node of
-  N, ``now + e_j <= T``. The reservation is computed once per tenant per pass.
+  N, ``now + e_j <= B``. ``B`` is ``T``, or ``T - wake_ms`` when N holds an OFF node, which
+  the head wakes only once the rest of its gang is free (``backfill_bound``). Without
+  events no node is ever OFF, so here ``B = T``. The reservation is computed once per
+  tenant per pass.
 * Estimates: ``e_j`` is ``scheduler_estimate_ms`` or the 14-day limit ``L``. A running job
   with useful work ``p`` is expected to need ``c(e, p) = max(p, min(L, e * 2^k))`` in total,
   ``k`` the least with ``e * 2^k > p`` or ``e * 2^k >= L``; its estimated end is
@@ -95,6 +98,17 @@ def _place(job: JobSpec, free: dict[int, int], width: int) -> dict[int, int] | N
             return None
         taken[min(fitting)[1]] = remainder
     return taken
+
+
+def backfill_bound(start_ms: int, nodes: set[int], off: set[int], wake_ms: int) -> int:
+    """When a job backfilled onto a node of the head's reservation ``(start_ms, nodes)``
+    must end: the reserved start, or ``wake_ms`` earlier when ``nodes`` holds an OFF node
+    (simulator section 5.1)."""
+    return start_ms - wake_ms if nodes & off else start_ms
+
+
+OFF: set[int] = set()
+"""OFF nodes: none, since only an event's cap drains nodes."""
 
 
 def replay(
@@ -184,11 +198,12 @@ def replay(
             if reserved is None:
                 continue
             until, nodes_reserved = reserved
+            bound = backfill_bound(until, nodes_reserved, OFF, 0)
             for job in list(queue[1:]):
                 taken = _place(job, free[tenant], width)
                 if taken is None:
                     continue
-                if set(taken) & nodes_reserved and now + estimate_ms(job) > until:
+                if set(taken) & nodes_reserved and now + estimate_ms(job) > bound:
                     continue
                 queue.remove(job)
                 admit(job, taken, now)

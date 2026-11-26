@@ -91,6 +91,16 @@ def earliest_start(
 _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
 
 
+def wake_bound(start_ms: int, nodes: frozenset[int], off: Iterable[int], wake_ms: int) -> int:
+    """When a backfilled job on a node of a head's reservation ``(start_ms, nodes)`` must
+    end: the reserved start, or ``wake_ms`` earlier when ``nodes`` holds an OFF node. The
+    head wakes OFF nodes only once the rest of its gang is free, so a job still on that rest
+    after ``start_ms - wake_ms`` would postpone the wake, and the head's start, by up to
+    ``wake_ms``. OFF nodes count as free only from now plus ``wake_ms``, so the bound is
+    never before now."""
+    return start_ms - wake_ms if nodes & set(off) else start_ms
+
+
 def deferral_end(view: ClusterView) -> int:
     """When a DEFERRED head's deferral ends at the latest: the end of the announced or
     active event, whose CAP_END clears every deferral, whether the cap or a policy holds it.

@@ -8,7 +8,7 @@ from hypothesis import given
 
 from fairdr.core.engine import EngineInputs, observe_jobs
 from fairdr.model.inputs import JobSpec
-from tests.validation.dispatcher import corrected_ms, progress_ms, replay
+from tests.validation.dispatcher import backfill_bound, corrected_ms, progress_ms, replay
 from tests.validation.scenarios import DISPATCHES, MINUTE, Shape, instances, run
 
 
@@ -40,6 +40,14 @@ def test_estimate_correction_and_progress_follow_the_specification() -> None:
     assert progress_ms(job, 0, 10 * MINUTE) == (10 * MINUTE, 11 * MINUTE)  # stall begins
     assert progress_ms(job, 0, 11 * MINUTE) == (10 * MINUTE, None)  # stall has ended
     assert progress_ms(job, 0, 34 * MINUTE) == (31 * MINUTE, None)  # after the third stall
+
+
+def test_the_backfill_bound_leaves_time_to_wake_the_reserved_off_nodes() -> None:
+    # A job on the reserved nodes ends by the reserved start, or by the wake time earlier
+    # when the head must wake one of them once the rest of its gang is free.
+    assert backfill_bound(500, {0, 1}, set(), 300) == 500
+    assert backfill_bound(500, {0, 1}, {2}, 300) == 500
+    assert backfill_bound(500, {0, 1}, {1, 2}, 300) == 200
 
 
 def test_unknown_dispatch_is_rejected() -> None:

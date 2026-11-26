@@ -190,3 +190,26 @@ def test_a_reservation_uses_the_corrected_estimate_of_an_overdue_job() -> None:
         4: 60_000,
         5: 150_000,
     }
+
+
+def test_a_job_on_the_reserved_nodes_ends_before_the_head_must_wake_the_rest() -> None:
+    # Draining on. A cap (10-100 s, 2,000 W) drains nodes 1 and 2; they stay OFF after it.
+    # J (4 GPUs) holds node 0 until 400 s. H (24 GPUs) arrives at 200 s: it needs node 0
+    # whole and both OFF nodes, so it cannot request a wake yet and is blocked for
+    # resources, with T = 500 s (OFF nodes free from 200 + 300 s) on N = {0, 1, 2}. It
+    # wakes the OFF nodes only once node 0 is free, so a job on node 0 must end by
+    # T - wake = 200 s. C (4 GPUs, 250 s, at 210 s) would end at 460 s, by T: it used to
+    # backfill, kept H from waking the nodes until 460 s and delayed it to 760 s. It is
+    # refused: H wakes them when J ends at 400 s and starts at 700 s; C follows when H ends.
+    scenario = inputs(
+        (
+            _job(1, 4, 400_000),
+            _job(2, 24, 60_000, submit_ms=200_000),
+            _job(3, 4, 250_000, submit_ms=210_000),
+        ),
+        {"A": (0, 1, 2)},
+        events=(CurtailmentEvent(1, 0, 10_000, 100_000, 2_000),),
+        horizon_ms=5_000_000,
+    )
+    assert scenario.power.drain_empty_nodes
+    assert _starts(scenario, "easy", 5_000_000) == {1: 0, 2: 700_000, 3: 760_000}

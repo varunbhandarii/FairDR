@@ -21,7 +21,7 @@ from fairdr.policies.api import (
     Pause,
     Resume,
 )
-from fairdr.policies.backfill import easy_reservation, scheduler_estimate
+from fairdr.policies.backfill import easy_reservation, scheduler_estimate, wake_bound
 
 RANK_DIGITS = 24
 """Significant digits kept when ranking scores; ties then break on (tenant bytes, job_id)."""
@@ -441,8 +441,9 @@ def _backfill_candidate(
 ) -> JobView | None:
     """Under EASY dispatch, the first later queued job that would backfill behind a head
     blocked for resources if power allowed: it fits on ON nodes now (with the candidate
-    paused) and does not delay the head's reservation. It is returned when its admission,
-    priced like any other, fails the cap.
+    paused) and does not delay the head's reservation (on its nodes it ends by
+    ``wake_bound``). It is returned when its admission, priced like any other, fails the
+    cap.
 
     Under the default ``deferred_backfill``, a DEFERRED head stops its tenant's backfill.
     Under ``"reserved"`` it does not. A deferred head that keeps a gang (or a wake) is
@@ -459,6 +460,8 @@ def _backfill_candidate(
     if reservation is None:
         return None
     start, reserved = reservation
+    off = (node.node_id for node in view.nodes if node.state is NodeState.OFF)
+    bound = wake_bound(start, reserved, off, view.wake_ms)
     later = sorted(
         (
             entry
@@ -474,7 +477,7 @@ def _backfill_candidate(
         placement = tuple((node.node_id, slot) for node, slots, _ in chosen for slot in slots)
         estimate = scheduler_estimate(candidate.scheduler_estimate_ms)
         if any(node_id in reserved for node_id, _ in placement) and (
-            view.now_ms + estimate > start
+            view.now_ms + estimate > bound
         ):
             continue
         admitted = projected_admission_w(
