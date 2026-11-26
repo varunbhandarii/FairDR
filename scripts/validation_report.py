@@ -48,7 +48,8 @@ from fairdr.metrics.core import global_delay, run_metrics
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobState, Perturbation, TransitionKind
 from fairdr.rng import DrawKey, uniform_int
-from fairdr.workload.adapter import FIRST_NEW_ARRIVAL_MS, HeliosSliceAdapter
+from fairdr.workload.adapter import HeliosSliceAdapter
+from fairdr.workload.api import FIRST_NEW_ARRIVAL_MS
 from fairdr.workload.events import reference_power_at
 from tests.validation.dispatcher import DISPATCH, replay
 
