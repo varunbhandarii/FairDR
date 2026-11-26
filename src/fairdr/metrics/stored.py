@@ -10,6 +10,10 @@ into ``StoredRun.attribution`` and must all be present. ``waiting.csv`` (each br
 waiting-GPU step functions) is loaded when present; earlier exports lack it. Exports with
 shaken pairs also hold ``shakes.csv`` and two more window columns; earlier exports have
 neither. ``dose_placebos.csv`` (dose-matched placebo statistics) is loaded when present.
+
+``load_manifest`` reads a run's manifest and attribution settings alone, and
+``load_observations`` its final job observations alone, so that a run can be selected and
+checked, or serve as a zero-event reference, without reading its other files.
 """
 
 import csv
@@ -267,15 +271,11 @@ def _read[T](
     return tuple(rows)
 
 
-@dataclass(frozen=True, slots=True)
-class StoredRun:
-    """One exported run: its manifest, emitted records and final job observations."""
+class _Manifested:
+    """What a run's manifest says about it, for a class with a ``manifest`` field."""
 
-    path: Path
+    __slots__ = ()
     manifest: dict[str, Any]
-    records: SimRecords
-    observations: tuple[JobObservation, ...]
-    attribution: StoredAttribution | None = None
 
     @property
     def configuration(self) -> dict[str, Any]:
@@ -299,10 +299,68 @@ class StoredRun:
         return self.manifest["identity"].get("history_sha256")
 
 
-def load_run(path: Path) -> StoredRun:
+@dataclass(frozen=True, slots=True)
+class StoredRun(_Manifested):
+    """One exported run: its manifest, emitted records and final job observations."""
+
+    path: Path
+    manifest: dict[str, Any]
+    records: SimRecords
+    observations: tuple[JobObservation, ...]
+    attribution: StoredAttribution | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AttributionSettings:
+    """A run's forked attribution settings as its manifest records them, without the rows."""
+
+    window_ms: int | None
+    placebo_k: int
+    shake_k: int = 0
+    shake_kind: str = "hold"
+    dose_k: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class RunManifest(_Manifested):
+    """One exported run's manifest and attribution settings, without its records."""
+
+    path: Path
+    manifest: dict[str, Any]
+    attribution: AttributionSettings | None = None
+
+    @classmethod
+    def of(cls, run: StoredRun) -> "RunManifest":
+        """The manifest part of a loaded run."""
+        stored = run.attribution
+        if stored is None:
+            return cls(run.path, run.manifest)
+        settings = AttributionSettings(
+            stored.window_ms, stored.placebo_k, stored.shake_k, stored.shake_kind, stored.dose_k
+        )
+        return cls(run.path, run.manifest, settings)
+
+
+def _manifest(path: Path) -> dict[str, Any]:
     manifest = json.loads((path / "manifest.json").read_text(encoding="utf-8"))
     if not isinstance(manifest, dict) or "configuration" not in manifest:
         raise ValueError(f"{path}: manifest has no configuration")
+    return manifest
+
+
+def load_manifest(path: Path) -> RunManifest:
+    """A run's manifest and attribution settings, checked as ``load_run`` checks them."""
+    manifest = _manifest(path)
+    return RunManifest(path, manifest, _settings(path, manifest))
+
+
+def load_observations(path: Path) -> tuple[JobObservation, ...]:
+    """A run's final job observations, as ``load_run`` reads them."""
+    return _read(path / "observations.csv", JobObservation, _OBSERVATION)
+
+
+def load_run(path: Path) -> StoredRun:
+    manifest = _manifest(path)
     records = SimRecords(
         _read(path / "transitions.csv", TransitionRecord, _TRANSITION),
         _read(path / "charges.csv", DirectCharge, _CHARGE),
@@ -310,11 +368,11 @@ def load_run(path: Path) -> StoredRun:
     )
     if manifest.get("cap_violation_count") != len(records.violations):
         raise ValueError(f"{path}: manifest violation count disagrees with violations.csv")
-    observations = _read(path / "observations.csv", JobObservation, _OBSERVATION)
+    observations = load_observations(path)
     return StoredRun(path, manifest, records, observations, _attribution(path, manifest))
 
 
-def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | None:
+def _settings(path: Path, manifest: dict[str, Any]) -> AttributionSettings | None:
     settings = manifest.get("attribution", {"status": "not_computed"})
     if not isinstance(settings, dict) or settings.get("status") not in ("provided", "not_computed"):
         raise ValueError(f"{path}: invalid attribution settings in the manifest")
@@ -328,24 +386,32 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
     shake_k = settings.get("shake_k", 0)
     if type(shake_k) is not int:
         raise ValueError(f"{path}: attribution settings need an integer shake_k")
-    shaken = shake_k > 0 or (path / "shakes.csv").is_file()
     dose_k = settings.get("dose_k", 0)
     if type(dose_k) is not int:
         raise ValueError(f"{path}: attribution settings need an integer dose_k")
-    dosed = dose_k > 0 or (path / "dose_placebos.csv").is_file()
+    shake_kind = str(settings.get("shake_kind", "hold"))
+    return AttributionSettings(window_ms, placebo_k, shake_k, shake_kind, dose_k)
+
+
+def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | None:
+    settings = _settings(path, manifest)
+    if settings is None:
+        return None
+    shaken = settings.shake_k > 0 or (path / "shakes.csv").is_file()
+    dosed = settings.dose_k > 0 or (path / "dose_placebos.csv").is_file()
     return StoredAttribution(
-        window_ms,
-        placebo_k,
+        settings.window_ms,
+        settings.placebo_k,
         _read(path / "windows.csv", _window, _SHAKEN_WINDOW if shaken else _WINDOW),
         _read(path / "attributions.csv", AttributionRecord, _ATTRIBUTION),
         _read(path / "placebos.csv", PlaceboRecord, _PLACEBO),
         waiting=_read(path / "waiting.csv", WaitingRecord, _WAITING)
         if (path / "waiting.csv").is_file()
         else (),
-        shake_k=shake_k,
+        shake_k=settings.shake_k,
         shakes=_read(path / "shakes.csv", ShakeRecord, _SHAKE) if shaken else (),
-        shake_kind=str(settings.get("shake_kind", "hold")),
-        dose_k=dose_k,
+        shake_kind=settings.shake_kind,
+        dose_k=settings.dose_k,
         dose_placebos=_read(path / "dose_placebos.csv", DosePlaceboRecord, _DOSE) if dosed else (),
     )
 
