@@ -1,5 +1,5 @@
 from decimal import Decimal
-from typing import get_args
+from typing import Any, get_args
 
 import pytest
 
@@ -16,6 +16,7 @@ from fairdr.policies.baselines import (
     HyPPState,
     PerEventProportional,
     ProportionalState,
+    RandomVictim,
     RoundRobinBurden,
     RoundRobinState,
     TenantTier,
@@ -36,9 +37,11 @@ def test_every_policy_satisfies_the_protocol_and_has_a_config_name() -> None:
     fixed: CurtailmentPolicy[ChargeCursorState] = FixedPriority((TenantTier("A", 0),))
     round_robin: CurtailmentPolicy[RoundRobinState] = RoundRobinBurden()
     equal_cap: CurtailmentPolicy[ProportionalState] = EqualCapByEntitlement(scoring)
-    names = [
-        p.name for p in (fairdr, greedy, proportional, hypp, astraea, fixed, round_robin, equal_cap)
-    ]
+    policies: list[CurtailmentPolicy[Any]] = [fairdr, greedy, proportional, hypp, astraea]
+    policies += [fixed, round_robin, equal_cap]
+    random_victim: CurtailmentPolicy[ChargeCursorState] = RandomVictim(())
+    policies.append(random_victim)
+    names = [p.name for p in policies]
     assert sorted(names) == sorted(get_args(PolicyName.__value__))
 
 

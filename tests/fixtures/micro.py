@@ -245,3 +245,20 @@ def ec2() -> EngineInputs:
         (event(1, 60, 120, 3_240),),
         300,
     )
+
+
+def rv1() -> EngineInputs:
+    """Random victim RV1: A one 8-GPU gang, B two 4-GPU jobs, C two 2-GPU jobs; three
+    events each need 1,000 W of the 4,920 W drawn."""
+    return instance(
+        (TenantSpec("A", 8, (0,)), TenantSpec("B", 8, (1,)), TenantSpec("C", 8, (2,))),
+        (
+            job(1, "A", 8, 3_000),
+            job(2, "B", 4, 3_000),
+            job(3, "B", 4, 3_000),
+            job(4, "C", 2, 3_000),
+            job(5, "C", 2, 3_000),
+        ),
+        tuple(event(k + 1, 60 + 120 * k, 120 + 120 * k, 3_920) for k in range(3)),
+        500,
+    )
