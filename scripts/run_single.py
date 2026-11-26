@@ -34,6 +34,7 @@ def main() -> None:
             raw["policy"]["name"] = args.policy
         config = RunConfig.model_validate(raw)
         events = tuple(CurtailmentEvent(**event.model_dump()) for event in config.events)
+        draws: dict[int, int] = {}
         if args.reference:
             events = ()
         elif args.events:
@@ -42,6 +43,7 @@ def main() -> None:
                 required = {"seed", "event_id", "notice_ms", "start_ms", "end_ms", "target_w"}
                 if reader.fieldnames is None or not required.issubset(reader.fieldnames):
                     raise ValueError("Calibrated event CSV is missing required columns")
+                rows = [row for row in reader if int(row["seed"]) == config.root_seed]
                 events = tuple(
                     CurtailmentEvent(
                         *(
@@ -49,15 +51,17 @@ def main() -> None:
                             for field in ("event_id", "notice_ms", "start_ms", "end_ms", "target_w")
                         )
                     )
-                    for row in reader
-                    if int(row["seed"]) == config.root_seed
+                    for row in rows
                 )
+                draws = {
+                    int(row["event_id"]): int(row["P_ref"]) for row in rows if row.get("P_ref")
+                }
                 if not events:
                     raise ValueError("No calibrated events found for the selected seed")
         jobs = HeliosSliceAdapter.for_config(config).load(
             Path(config.workload_path), root_seed=config.root_seed
         )
-        result = run(config, jobs, events)
+        result = run(config, jobs, events, reference_draws=draws)
         print(write_result(result, args.output_root))
     except (ValueError, OSError, NotImplementedError) as error:
         parser.exit(2, f"Run unavailable: {error}\n")

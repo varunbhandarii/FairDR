@@ -315,13 +315,15 @@ def pl(j2_predicted_min: int = 3_000) -> EngineInputs:
     )
 
 
-def pl_anchor() -> EngineInputs:
+def pl_anchor(*, refill: bool = False) -> EngineInputs:
     """Planner anchor geometry: 3-hour events at 15:00 on consecutive days, each announced
     30 minutes ahead. J2 (2,220 min from 0) would finish at day 1, 13:00, before E2; J1
-    (2,000 min from 10:00) runs through E2 whatever happens."""
+    (2,000 min from 10:00) runs through E2 whatever happens. With ``refill``, B's J3 (8
+    GPUs, 1,000 min) waits behind J2 and would take its node as soon as J2 finishes."""
+    waiting = (job(3, "B", 8, 1_000),) if refill else ()
     return instance(
         TWO_NODES,
-        (job(1, "A", 8, 2_000, submit_min=600), job(2, "B", 8, 2_220)),
+        (job(1, "A", 8, 2_000, submit_min=600), job(2, "B", 8, 2_220), *waiting),
         (
             CurtailmentEvent(1, 870 * MINUTE, 900 * MINUTE, 1_080 * MINUTE, 2_160),
             CurtailmentEvent(2, 2_310 * MINUTE, 2_340 * MINUTE, 2_520 * MINUTE, 2_160),

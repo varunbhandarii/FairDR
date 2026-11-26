@@ -82,7 +82,7 @@ def with_dispatch(base: RunConfig, dispatch: str | None) -> RunConfig:
 
 def build(
     base: RunConfig, calendar: Sequence[CurtailmentEvent], root: Path, instance: Instance
-) -> tuple[RunConfig, EngineInputs]:
+) -> tuple[RunConfig, EngineInputs, dict[int, int]]:
     raw = base.model_dump()
     raw["topology"]["tenants"] = [
         tenant for tenant in raw["topology"]["tenants"] if tenant["tenant"] in instance.tenants
@@ -112,26 +112,27 @@ def build(
     initial = sum(
         inputs.power.host_w + node.gpu_count * inputs.power.bare_idle_w for node in inputs.nodes
     )
+    draws = {
+        event.event_id: reference_power_at(transitions, event.start_ms, initial)
+        for event in inputs.events
+    }
     calibrated = tuple(
-        replace(
-            event,
-            target_w=target_from_reference(
-                reference_power_at(transitions, event.start_ms, initial), 250
-            ),
-        )
+        replace(event, target_w=target_from_reference(draws[event.event_id], 250))
         for event in inputs.events
     )
-    return config, replace(inputs, events=calibrated)
+    return config, replace(inputs, events=calibrated), draws
 
 
-def policy_roster(config: RunConfig, inputs: EngineInputs) -> dict[str, CurtailmentPolicy[Any]]:
-    """Every configurable policy, built for this instance's calendar."""
+def policy_roster(
+    config: RunConfig, inputs: EngineInputs, draws: dict[int, int]
+) -> dict[str, CurtailmentPolicy[Any]]:
+    """Every configurable policy, built for this instance's calendar and reference draws."""
     roster: dict[str, CurtailmentPolicy[Any]] = {}
     for name in get_args(PolicyName.__value__):
         raw = config.model_dump()
         raw["policy"]["name"] = name
         roster[name] = build_policy(
-            RunConfig.model_validate(raw), inputs.tenants, config.root_seed, inputs.events
+            RunConfig.model_validate(raw), inputs.tenants, config.root_seed, inputs.events, draws
         )
     return roster
 
@@ -141,10 +142,11 @@ def score_policies(
     inputs: EngineInputs,
     reference: Sequence[JobObservation],
     window_ms: int | None,
+    draws: dict[int, int],
 ) -> dict[str, Any]:
     """Each roster policy's tenant slowdowns, M1 under both delays, cap validity and time."""
     policies: dict[str, Any] = {}
-    for name, policy in policy_roster(config, inputs).items():
+    for name, policy in policy_roster(config, inputs, draws).items():
         started = perf_counter_ns()
         outcome = evaluate_policy(inputs, policy, window_ms=window_ms, reference=reference)
         policies[name] = {
@@ -197,7 +199,7 @@ def run_instance(
     settings: SolverSettings,
     window_ms: int | None,
 ) -> dict[str, Any]:
-    config, inputs = build(base, calendar, root, instance)
+    config, inputs, draws = build(base, calendar, root, instance)
     limits = SearchLimits(max_jobs=150, max_candidates=14, max_options=3_000, max_leaves=20_000)
     exact: SearchResult | None = None
     for supersets, holds in SPACES:
@@ -219,7 +221,7 @@ def run_instance(
     exposure = exposure_set(
         inputs.jobs, reference, inputs.events, inputs.horizon_ms, window_ms=window_ms
     )
-    policies = score_policies(config, inputs, reference, window_ms)
+    policies = score_policies(config, inputs, reference, window_ms, draws)
     relaxation: BoundResult = lower_bound(inputs, reference, exposure, settings=settings)
     plain: BoundResult = lower_bound(
         inputs, reference, exposure, resume_rule=False, settings=settings

@@ -145,3 +145,20 @@ def test_proportional_factory_materializes_seeded_event_orders_from_the_calendar
     assert isinstance(policy, PerEventProportional)
     # Pinned keys (tests/unit/test_rng.py): E1 A before B, E2 B before A.
     assert policy.event_orders == (EventOrder(1, ("A", "B")), EventOrder(2, ("B", "A")))
+
+
+def test_the_forecast_arm_takes_each_events_reference_draw() -> None:
+    from fairdr.policies.baselines import EventLoad, HorizonPlanner
+
+    value = config(policy={"name": "horizon-planner"}, horizon_ms=10_000_000)
+    calendar = (
+        CurtailmentEvent(1, 0, 500_000, 900_000, 100),
+        CurtailmentEvent(2, 1_000_000, 2_000_000, 3_000_000, 100),
+    )
+    inputs = build_engine_inputs(value, jobs(), calendar)
+    planner = build_policy(value, inputs.tenants, 0, inputs.events, {1: 700, 2: 800})
+    assert isinstance(planner, HorizonPlanner)
+    assert planner.loads == (EventLoad(1, 700), EventLoad(2, 800))
+    assert build_policy(value, inputs.tenants, 0, inputs.events).loads == ()  # type: ignore[attr-defined]
+    with pytest.raises(ValueError, match="event 2"):
+        build_policy(value, inputs.tenants, 0, inputs.events, {1: 700})

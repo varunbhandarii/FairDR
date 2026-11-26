@@ -78,6 +78,9 @@ class PlannedRun:
     config: RunConfig
     events: tuple[CurtailmentEvent, ...]
     run_id: str
+    reference_draws: tuple[tuple[int, int], ...] = ()
+    """(event ID, reference draw) for the calendar's events, read by the horizon planner's
+    forecast only; not part of the identity."""
 
 
 class SweepFailedError(RuntimeError):
@@ -123,6 +126,22 @@ def load_calendar(path: Path) -> dict[int, tuple[CurtailmentEvent, ...]]:
     }
 
 
+def load_reference_draws(path: Path) -> dict[int, dict[int, int]]:
+    """Read each seed's reference draws (event ID to ``P_ref``) from a calibrated calendar
+    CSV; empty when the calendar has no ``P_ref`` column."""
+    draws: dict[int, dict[int, int]] = {}
+    with path.open(encoding="utf-8", newline="") as stream:
+        reader = csv.DictReader(stream)
+        if reader.fieldnames is None or "P_ref" not in reader.fieldnames:
+            return {}
+        for row in reader:
+            seed, event_id = int(row["seed"]), int(row["event_id"])
+            if event_id in draws.setdefault(seed, {}):
+                raise ValueError(f"Seed {seed} lists event {event_id} twice")
+            draws[seed][event_id] = int(row["P_ref"])
+    return draws
+
+
 def plan(
     sweep: SweepConfig,
     *,
@@ -132,11 +151,14 @@ def plan(
     calendar: Mapping[int, tuple[CurtailmentEvent, ...]] | None = None,
     reference: bool = False,
     history_sha256: Callable[[str], str] | None = None,
+    reference_draws: Mapping[int, Mapping[int, int]] | None = None,
 ) -> tuple[PlannedRun, ...]:
     """Expand the sweep and fix each run's calendar and identity, in run-identity order.
 
     A reference run has an empty calendar. Otherwise the calendar is the seed's rows of
-    ``calendar`` when given, else the sweep's configured events.
+    ``calendar`` when given, else the sweep's configured events. ``reference_draws``
+    (seed to event ID to ``P_ref``) travels with each run for the horizon planner's
+    forecast, which needs a draw for every event of its calendar.
     """
     if reference and calendar is not None:
         raise ValueError("A reference sweep has no calendar")
@@ -165,7 +187,16 @@ def plan(
         )
         if identity.run_id in planned:
             raise ValueError("Two runs of the sweep have the same identity")
-        planned[identity.run_id] = PlannedRun(effective, events, identity.run_id)
+        draws = dict((reference_draws or {}).get(config.root_seed, {}))
+        kept = tuple(
+            (event.event_id, draws[event.event_id]) for event in events if event.event_id in draws
+        )
+        if effective.policy.name == "horizon-planner" and len(kept) != len(events):
+            raise ValueError(
+                "The horizon planner's forecast needs each event's reference draw (P_ref); "
+                f"the calendar of seed {config.root_seed} lacks some"
+            )
+        planned[identity.run_id] = PlannedRun(effective, events, identity.run_id, kept)
     return tuple(planned[run_id] for run_id in sorted(planned))
 
 
@@ -232,6 +263,7 @@ def _execute(run: PlannedRun, output_root: Path, attribution: Attribution | None
             workload,
             history_bytes(worker.data_root, run.config),
         ),
+        reference_draws=dict(run.reference_draws),
     )
     if prepared.identity.run_id != run.run_id:
         raise ValueError("The run's inputs changed after the sweep was planned")
@@ -350,6 +382,7 @@ def run_sweep(
     reference: bool = False,
     attribution: Attribution | None = None,
     data_root: Path | None = None,
+    reference_draws: Mapping[int, Mapping[int, int]] | None = None,
 ) -> Path:
     """Run every planned run not already stored under ``out``; return the results index.
 
@@ -381,6 +414,7 @@ def run_sweep(
         history_sha256=history_sha256,
         calendar=calendar,
         reference=reference,
+        reference_draws=reference_draws,
     )
     out = out.resolve()
     out.mkdir(parents=True, exist_ok=True)
