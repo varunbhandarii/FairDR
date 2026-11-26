@@ -2,12 +2,16 @@ import csv
 from dataclasses import dataclass
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
 from fairdr.workload.events import (
+    DEPTH_PERCENT,
     CalibratedEvent,
     calibrate_targets,
     daily_calendar,
     reference_power_at,
+    target_from_basis_points,
     target_from_reference,
     write_calibrated_events_csv,
 )
@@ -87,6 +91,33 @@ def test_invalid_depth():
         target_from_reference(100_000, 1001)
 
 
+@given(power_w=st.integers(0, 10**12), permille=st.integers(0, 1000))
+def test_basis_points_ten_times_the_permille_give_the_permille_target(
+    power_w: int, permille: int
+) -> None:
+    expected = (power_w * (1000 - permille)) // 1000
+    assert target_from_basis_points(power_w, 10 * permille) == expected
+    assert target_from_reference(power_w, permille) == expected
+
+
+@given(power_w=st.integers(0, 10**12), depth=st.sampled_from(DEPTH_PERCENT))
+def test_grid_depths_in_basis_points_give_the_permille_target(power_w: int, depth: int) -> None:
+    assert target_from_basis_points(power_w, 100 * depth) == (power_w * (1000 - 10 * depth)) // 1000
+
+
+def test_a_depth_in_basis_points_rounds_down_exactly():
+    # 23.8 percent leaves 7620/10000 of the draw: 123,458 W gives 94,074.996, so 94,074.
+    assert target_from_basis_points(123_458, 2380) == 94_074
+    # 18.75 percent, between two permille steps, leaves 8125/10000.
+    assert target_from_basis_points(200_001, 1875) == 162_500
+    assert target_from_basis_points(100_000, 0) == 100_000
+    assert target_from_basis_points(100_000, 10_000) == 0
+    with pytest.raises(ValueError, match="basis points"):
+        target_from_basis_points(100_000, 10_001)
+    with pytest.raises(ValueError, match="negative"):
+        target_from_basis_points(-1, 2500)
+
+
 def test_reference_power_uses_last_prior_transition():
     transitions = [
         FakeTransition(time_ms=100, record_id=1, power_after_w=900),
@@ -164,6 +195,27 @@ def test_calibrate_targets():
     assert results[3].target_w == 60_750
 
     assert results[0].reference_run_id == "reference-0"
+
+    in_basis_points = calibrate_targets(
+        calendar,
+        seeds=range(2),
+        reference_runner=fake_reference_runner,
+        depth_basis_points=2500,
+    )
+    assert in_basis_points == results
+    assert calibrate_targets(calendar, range(2), fake_reference_runner) == results
+    finer = calibrate_targets(calendar, range(1), fake_reference_runner, depth_basis_points=1875)
+    assert [event.target_w for event in finer] == [81_250, 65_000]
+    with pytest.raises(ValueError, match="not both"):
+        calibrate_targets(
+            calendar,
+            range(1),
+            fake_reference_runner,
+            depth_permille=250,
+            depth_basis_points=2500,
+        )
+    with pytest.raises(ValueError, match="Invalid curtailment depth"):
+        calibrate_targets(calendar, range(1), fake_reference_runner, depth_basis_points=10_001)
 
 
 def test_write_calibrated_events_csv(tmp_path):
