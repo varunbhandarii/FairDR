@@ -31,11 +31,18 @@ POLICIES = (
 
 
 def plain(value: object) -> object:
-    """Dataclasses as (class name, fields), so states from the two module copies compare."""
+    """Dataclasses as (class name, fields), so states from the two module copies compare.
+
+    HyPPState's memory mark postdates the reference copy; under the infinite memory both
+    copies run it is always None, so it is left out."""
     if is_dataclass(value) and not isinstance(value, type):
         return (
             type(value).__name__,
-            tuple(plain(getattr(value, field.name)) for field in fields(value)),
+            tuple(
+                plain(getattr(value, field.name))
+                for field in fields(value)
+                if not (field.name == "memory_mark" and getattr(value, field.name) is None)
+            ),
         )
     if isinstance(value, tuple | list):
         return tuple(plain(entry) for entry in value)

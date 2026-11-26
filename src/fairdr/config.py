@@ -33,6 +33,9 @@ type PolicyName = Literal[
     "equal-cap",
     "random-victim",
     "themis-style",
+    "hypp-no-memory",
+    "hypp-daily-reset",
+    "hypp-decayed",
 ]
 type SchedulerEstimate = Literal["user-history", "recorded", "limit"]
 

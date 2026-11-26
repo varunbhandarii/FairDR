@@ -4,8 +4,9 @@ Greedy-rank baselines call fairdr.policies.common, never a copy of it."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from decimal import Decimal
+from decimal import ROUND_FLOOR, ROUND_HALF_EVEN, Context, Decimal, localcontext
 from fractions import Fraction
+from typing import Literal
 
 from fairdr.config import FairDRConfig
 from fairdr.metrics.fairshare import ideal_finish_ms
@@ -73,12 +74,17 @@ class TenantWattTime:
 
 @dataclass(frozen=True, slots=True)
 class HyPPState:
-    """Committed watt-time per tenant, which doubles as the tenant table."""
+    """Committed watt-time per tenant, which doubles as the tenant table.
+
+    ``memory_mark`` records where the commitments were last carried forward under a
+    finite memory horizon: the event ID for no memory, the day index for a daily reset,
+    the time in ms for exponential decay. It stays None under infinite memory."""
 
     watt_time: tuple[TenantWattTime, ...]
     last_charge_record_id: int | None
     completions: tuple[CompletionObservation, ...]
     prediction_fallback: bool
+    memory_mark: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -648,19 +654,81 @@ class EqualCapByEntitlement:
         )
 
 
+type HyPPMemory = Literal["infinite", "none", "day", "decay"]
+
+DAY_MS = 86_400_000
+HYPP_DECAY_HALF_LIFE_MS = 7 * DAY_MS
+"""The configured decayed variant's half-life: a week, between a daily reset and the run."""
+
+_HYPP_NAMES: dict[str, str] = {
+    "infinite": "hypp-cumulative-watts",
+    "none": "hypp-no-memory",
+    "day": "hypp-daily-reset",
+    "decay": "hypp-decayed",
+}
+_DECAY_CONTEXT = Context(prec=34, rounding=ROUND_HALF_EVEN)
+
+
 @dataclass(frozen=True, slots=True)
 class HyPPCumulativeWatts:
-    """Tenant-first min-max on committed watt-milliseconds per quota GPU. Each step takes
-    every tenant's greedy-rank maximum and picks the one whose tenant has the smallest
-    ratio after the pick, ties to the earlier tenant. Prune survivors commit their marginal
-    relief, replayed in selection order, times the event time it covers; the commitment
-    is never reconciled with what was delivered."""
+    """Tenant-first min-max on committed watt-milliseconds per quota GPU: the hard
+    (Gamma -> 0) limit of HyPP's Algorithm 1. Each step takes every tenant's greedy-rank
+    maximum and picks the one whose tenant has the smallest ratio after the pick, ties to
+    the earlier tenant. Prune survivors commit their marginal relief, replayed in
+    selection order, times the event time it covers; the commitment is never reconciled
+    with what was delivered.
+
+    ``memory`` sets how long commitments count. ``infinite`` (HyPP's billing period is
+    the whole run) never forgets. ``none`` clears them at each new event, leaving only
+    the water-filling within an event; ``day`` clears them when an event starts on a new
+    UTC day of the run clock (Carbon Responder's planning horizon); ``decay`` multiplies
+    them by 2^(-elapsed / half_life_ms) before each decision, floored to whole W·ms with
+    a fixed 34-digit Decimal context. A finite horizon is applied when a selection is
+    made, so the resume order between events uses the commitments as last carried."""
 
     config: FairDRConfig
+    memory: HyPPMemory = "infinite"
+    half_life_ms: int = HYPP_DECAY_HALF_LIFE_MS
+
+    def __post_init__(self) -> None:
+        if self.memory not in _HYPP_NAMES:
+            raise ValueError(f"Unknown HyPP memory horizon {self.memory!r}")
+        common._require_int("half_life_ms", self.half_life_ms, minimum=1)
 
     @property
     def name(self) -> str:
-        return "hypp-cumulative-watts"
+        return _HYPP_NAMES[self.memory]
+
+    def _carried(self, view: ClusterView, event: CurtailmentEvent, state: HyPPState) -> HyPPState:
+        """The commitments as this memory horizon carries them into a decision at
+        ``view.now_ms`` for ``event``."""
+        if self.memory == "infinite":
+            return state
+        if self.memory == "decay":
+            if state.memory_mark is None:
+                return replace(state, memory_mark=view.now_ms)
+            elapsed = view.now_ms - state.memory_mark
+            if elapsed == 0:
+                return state
+            with localcontext(_DECAY_CONTEXT):
+                factor = Decimal(2) ** (Decimal(-elapsed) / Decimal(self.half_life_ms))
+                rows = tuple(
+                    replace(
+                        row,
+                        committed_w_ms=int(
+                            (Decimal(row.committed_w_ms) * factor).to_integral_value(
+                                rounding=ROUND_FLOOR
+                            )
+                        ),
+                    )
+                    for row in state.watt_time
+                )
+            return replace(state, watt_time=rows, memory_mark=view.now_ms)
+        mark = event.event_id if self.memory == "none" else event.start_ms // DAY_MS
+        if state.memory_mark == mark:
+            return state
+        rows = tuple(replace(row, committed_w_ms=0) for row in state.watt_time)
+        return replace(state, watt_time=rows, memory_mark=mark)
 
     def init_state(self, tenants: Sequence[TenantSpec]) -> HyPPState:
         rows = tuple(
@@ -674,6 +742,7 @@ class HyPPCumulativeWatts:
         event = view.active_event
         if event is None:
             raise ValueError("Selection requires an announced or active event")
+        state = self._carried(view, event, state)
         hold_ms = max(0, event.end_ms - deadline_ms)
         pool = _candidates(view)
         tenant_of = {job.job_id: job.tenant for job in view.jobs}

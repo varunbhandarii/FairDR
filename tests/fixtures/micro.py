@@ -288,3 +288,14 @@ def th2() -> EngineInputs:
         (event(1, 160, 220, 7_920),),
         300,
     )
+
+
+def hm(windows: Sequence[tuple[int, int]]) -> EngineInputs:
+    """HyPP memory horizons: one long gang per tenant, an event per (start, end) window,
+    each needing one gang."""
+    return instance(
+        TWO_NODES,
+        (job(1, "A", 8, 30_000), job(2, "B", 8, 30_000)),
+        tuple(event(n, start, end, 2_160) for n, (start, end) in enumerate(windows, 1)),
+        windows[-1][1] + 60,
+    )
