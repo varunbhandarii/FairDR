@@ -19,7 +19,8 @@ def canonical_config(config: RunConfig) -> bytes:
 
     The attribution window enters the identity whenever it is set and the run has events:
     the default (to the next notice or the horizon) stays out, so existing identities keep
-    their value, and without events no window exists.
+    their value, and without events no window exists. Admission-aware FairDR is off by
+    default and enters the identity only when on, for the same reason.
     """
     document = config.model_dump(mode="json")
     if config.engine.dispatch == "fifo":
@@ -30,6 +31,8 @@ def canonical_config(config: RunConfig) -> bytes:
             document.pop("workload")
     if config.attribution == AttributionConfig() or not config.events:
         document.pop("attribution")
+    if not config.policy.admission_aware:
+        document["policy"].pop("admission_aware")
     if config.sweep_sha256 is None:
         document.pop("sweep_sha256")
     document["topology"]["tenants"].sort(key=lambda tenant: tenant["tenant"])

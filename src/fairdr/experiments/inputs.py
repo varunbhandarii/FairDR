@@ -9,6 +9,7 @@ from fairdr.core.engine import EngineInputs
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import NodeSpec, PowerModelSpec
 from fairdr.policies import baselines
+from fairdr.policies.admission import AdmissionAwareFairDR
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.common import _require_int
 from fairdr.policies.fairdr import FairDR
@@ -75,7 +76,9 @@ def build_policy(
     scoring = config.policy.scoring
     match config.policy.name:
         case "fairdr":
-            return FairDR(scoring)
+            return (
+                AdmissionAwareFairDR(scoring) if config.policy.admission_aware else FairDR(scoring)
+            )
         case "throughput-greedy":
             return baselines.ThroughputGreedy(scoring)
         case "per-event-proportional":

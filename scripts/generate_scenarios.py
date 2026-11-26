@@ -195,6 +195,8 @@ def render(config: RunConfig) -> str:
         del document["sweep_sha256"]
     if config.engine.dispatch == "fifo":
         del document["engine"]["dispatch"]
+    if not config.policy.admission_aware:
+        del document["policy"]["admission_aware"]
     ordered = {key: document[key] for key in KEY_ORDER if key in document}
     return "\n".join(_lines(ordered, 0)) + "\n"
 
