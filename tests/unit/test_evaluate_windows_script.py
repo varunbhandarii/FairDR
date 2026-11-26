@@ -1,12 +1,15 @@
-"""The window evaluation command on an exported Toy 1 run: both re-synchronized shares."""
+"""The window evaluation command on an exported Toy 1 run: both re-synchronized shares and
+the late-accrual share, pooled over runs."""
 
 import csv
 import importlib.util
+from fractions import Fraction
 from pathlib import Path
 from types import ModuleType
 
 import pytest
 
+from fairdr.metrics.window import WindowOption
 from tests.fixtures.toys import toy1
 from tests.golden.test_gated_headline import _export, _slice
 
@@ -51,7 +54,78 @@ def test_the_command_reports_exact_and_tolerant_shares(
         "2",
         str(1_008 * 60_000),
     )
+    # Late accrual over the final 6 h: all of A at 1 h and 3 h (the span starts before the
+    # cut), 520 GPU-min at 6 h (the span [110, 470) min misses [49, 110)), none later.
+    assert [
+        (rows[name]["late_abs_gpu_ms"], rows[name]["late_net_gpu_ms"])
+        for name in ("1 h", "3 h", "6 h", "12 h", "next notice")
+    ] == [
+        (str(504 * 60_000), str(504 * 60_000)),
+        (str(1_008 * 60_000), str(1_008 * 60_000)),
+        (str(520 * 60_000), str(520 * 60_000)),
+        ("0", "0"),
+        ("0", "0"),
+    ]
     summary = (out / "summary.md").read_text(encoding="utf-8")
     assert "| All runs | All runs, 1% | Re-synchronized pairs | 1% |" in summary
     assert "| next notice | 1.0000 | 1.0000 | 1.0000 | 2 / 2 | 2 / 2 |" in summary
+    assert "## Late accrual" in summary
+    assert "| All runs | All runs, net | Median run |" in summary
+    assert "| 3 h | 1.0000 | 1.0000 | 1.0000 | 1.0000 |" in summary
+    assert "| 6 h | 0.5159 | 0.5159 | 0.5159 | 0.5159 |" in summary
+    assert "| next notice | 0.0000 | 0.0000 | 0.0000 | 0.0000 |" in summary
     assert "Chosen" not in summary
+
+
+def test_combine_sums_the_late_accrual_rather_than_averaging_shares() -> None:
+    combine = _script()._combine
+    first = WindowOption(
+        None,
+        100,
+        40,
+        Fraction(2, 5),
+        5,
+        2,
+        60,
+        Fraction(3, 5),
+        3,
+        late_abs_gpu_ms=50,
+        late_share=Fraction(1, 2),
+        late_net_gpu_ms=50,
+        late_net_share=Fraction(1, 2),
+    )
+    second = WindowOption(
+        None,
+        300,
+        0,
+        Fraction(0),
+        5,
+        0,
+        0,
+        Fraction(0),
+        0,
+        late_abs_gpu_ms=30,
+        late_share=Fraction(1, 10),
+        late_net_gpu_ms=-30,
+        late_net_share=Fraction(1, 10),
+    )
+    empty = WindowOption(None, 0, 0, None, 5, 5, 0, None, 5)
+    (pooled,) = combine([(first,), (second,), (empty,)])
+    # Pooled over |A| = 400: |late| 80 gives 1/5, not the mean share 0.3; the signed net is
+    # 50 - 30 = 20, so the net share is 1/20, not (50 + 30) / 400.
+    assert pooled == WindowOption(
+        None,
+        400,
+        40,
+        Fraction(1, 10),
+        15,
+        7,
+        60,
+        Fraction(3, 20),
+        8,
+        late_abs_gpu_ms=80,
+        late_share=Fraction(1, 5),
+        late_net_gpu_ms=20,
+        late_net_share=Fraction(1, 20),
+    )
+    assert combine([(empty,)])[0].late_share is None

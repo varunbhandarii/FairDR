@@ -4,7 +4,8 @@ A null fork reproduces the main run; a counterfactual shares the curtailed run's
 up to its fork; two identical forks agree; the cuts leave the curtailed run unchanged; and
 direct time plus residuals never count a job's ledger time twice, including back-to-back
 events and pauses that outlast their window; and the attributed delay equals the waiting
-mass (the integral of the branches' waiting-GPU difference plus rollback jumps) at any time.
+mass (the integral of the branches' waiting-GPU difference plus rollback jumps) at any time,
+so the late accrual over a final span is the difference of two such values.
 """
 
 from collections.abc import Callable
@@ -22,7 +23,7 @@ from fairdr.core.engine import EngineInputs
 from fairdr.experiments.attribution import run_attribution
 from fairdr.metrics.attribution import ledger_time_ms, projected_completion, windows
 from fairdr.metrics.core import all_charges
-from fairdr.metrics.window import attributed_from_waiting
+from fairdr.metrics.window import attributed_from_waiting, late_accrual
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.baselines import ThroughputGreedy
@@ -160,6 +161,7 @@ def test_waiting_mass_equals_attributed_delay_at_any_time(
         counterfactual_rows = [row for row in rows if row.branch == "counterfactual"]
         sim = engine.run_until(engine.create_sim(inputs, POLICIES[name]()), window.cut_ms)
         snap = engine.snapshot(sim)
+        attributed: dict[int, dict[str, int]] = {}
         for fraction in fractions:
             end_ms = window.cut_ms + max(1, (window.end_ms - window.cut_ms) * fraction // 100)
             curtailed_branch = engine.run_until(engine.fork(snap), end_ms)
@@ -182,3 +184,19 @@ def test_waiting_mass_equals_attributed_delay_at_any_time(
                     attributed_from_waiting(curtailed_rows, counterfactual_rows, tenant, end_ms)
                     == expected
                 )
+                attributed.setdefault(end_ms, {})[tenant] = expected
+        # The late accrual over [lo, hi) is A(hi) - A(lo); a span reaching past the cut is
+        # all of A(hi).
+        for hi, at_hi in attributed.items():
+            for tenant, value in at_hi.items():
+                whole = hi - window.cut_ms + 1
+                assert (
+                    late_accrual(curtailed_rows, counterfactual_rows, tenant, hi, span_ms=whole)
+                    == value
+                )
+                for lo, at_lo in attributed.items():
+                    if lo < hi:
+                        late = late_accrual(
+                            curtailed_rows, counterfactual_rows, tenant, hi, span_ms=hi - lo
+                        )
+                        assert late == value - at_lo[tenant]
