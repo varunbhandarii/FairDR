@@ -343,6 +343,8 @@ def crn_table(values: dict[str, dict[tuple[str, int], float]]) -> list[dict[str,
     table: list[dict[str, Any]] = []
     for metric, value in values.items():
         seeds = sorted({seed for _, seed in value})
+        if len(seeds) < 2:
+            continue  # a variance needs two seeds
         for a, b in combinations(POLICIES, 2):
             if not all((p, s) in value for p in (a, b) for s in seeds):
                 continue
@@ -438,7 +440,8 @@ def hold_anomalies(
         "order_changed": 0,
         "linear_when_unchanged": 0,
         "nonlinear": 0,
-        "bound_violations": 0,
+        "bound_violations_order_changed": 0,
+        "bound_violations_order_unchanged": 0,
     }
     sim = engine.create_sim(inputs, build_policy(config, inputs.tenants, seed, inputs.events))
     ordered = sorted(inputs.events, key=lambda e: e.notice_ms)
@@ -486,14 +489,16 @@ def hold_anomalies(
                     )
                     orders.append(_changes(branch, prefix))
                 counts["pairs"] += 1
-                if not base_order == orders[0] == orders[1]:
+                unchanged = base_order == orders[0] == orders[1]
+                if not unchanged:
                     counts["order_changed"] += 1
                 elif stats[1] == 2 * stats[0]:
                     counts["linear_when_unchanged"] += 1
                 else:
                     counts["nonlinear"] += 1
                 if abs(stats[0]) > hold * exposed:
-                    counts["bound_violations"] += 1
+                    label = "unchanged" if unchanged else "changed"
+                    counts[f"bound_violations_order_{label}"] += 1
     return {"seed": seed, "policy": policy, "holds_ms": list(holds), **counts}
 
 
