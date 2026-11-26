@@ -118,6 +118,7 @@ def _export(
     placebos: int | None,
     *,
     seed: int = 0,
+    dose: int = 0,
 ) -> None:
     config = _config(policy, eta, inputs, seed)
     raw = (root.parent / "slice.csv").read_bytes()
@@ -137,6 +138,7 @@ def _export(
         window_ms=720 * MINUTE_MS,
         placebos=placebos,
         shakes=placebos,
+        dose_placebos=dose,
         root_seed=seed,
     )
     result = RunResult(

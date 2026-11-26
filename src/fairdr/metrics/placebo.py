@@ -22,6 +22,14 @@ them sharing the sign of ``I(u,e)``, the exact two-sided sign-test p-value is
 p-value is at most ``SIGN_LEVEL``: 15 of 19 shakes, p = 0.019. A pair is testable when
 ``m`` allows such a p-value at all (``m >= 6``). The floor gate stays as a diagnostic.
 
+The dose-matched floor is a specificity diagnostic. A tenant's matched dose at an event is
+the mean direct time of its jobs with positive direct time there, rounded to the nearest
+millisecond (halves up) and at least ``HOLD_MS``; a tenant without direct time has none.
+Dose placebos hold one of the tenant's jobs for that dose instead of 1 s, on the same
+offset grid, and must end by the window end; the floor test above applies to them
+unchanged. Gating on it (``gate = dose``) also removes real harm, so it is never the
+default.
+
 Direct harm and the residual are never gated: ``A*(j,e) = Ddir + R + G(u,e) * I``.
 """
 
@@ -30,7 +38,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, ShakeRecord
+from fairdr.metrics.api import AttributionRecord, DosePlaceboRecord, PlaceboRecord, ShakeRecord
 from fairdr.metrics.attribution import Window
 from fairdr.model.inputs import JobSpec, TenantSpec
 
@@ -50,8 +58,8 @@ SIGN_LEVEL = Fraction(1, 20)
 """Two-sided level of the shaken-pair sign test."""
 INPUT_SHAKE = -1
 """``held_job_id`` of an input shake (arrival jitter), which holds no job."""
-GATES = ("shaken", "floor")
-"""The shaken-pair gate (default) and the 1 s placebo floor gate."""
+GATES = ("shaken", "floor", "dose")
+"""The shaken-pair gate (default), the 1 s placebo floor gate and the dose-matched floor."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,29 +176,144 @@ def tenant_tests(
         if pair in statistics[key]:
             raise ValueError(f"Repeated placebo pair (job, offset) {pair} for {key}")
         statistics[key][pair] = placebo.statistic_gpu_ms
-    result: list[TenantTest] = []
+    return tuple(
+        _floor_test(event_id, name, observed, statistics[(event_id, name)].values(), k)
+        for (event_id, name), observed in indirect.items()
+    )
+
+
+def _floor_test(
+    event_id: int, name: str, observed: int, statistics: Iterable[int], k: int
+) -> TenantTest:
+    """The floor test of one pair's indirect harm against its placebo statistics."""
+    values = [abs(value) for value in statistics]
+    m = len(values)
+    testable = m >= k
+    if m:
+        at_least = sum(1 for value in values if value >= abs(observed))
+        floor = max(values)
+        p_value = Fraction(1 + at_least, m + 1)
+        rank = Fraction(m + 1 - at_least, m + 1)
+    else:
+        floor, p_value, rank = None, None, None
+    return TenantTest(
+        event_id=event_id,
+        tenant=name,
+        indirect_gpu_ms=observed,
+        placebo_count=m,
+        floor_gpu_ms=floor,
+        p_value=p_value,
+        percentile_rank=rank,
+        testable=testable,
+        gated_in=testable and floor is not None and abs(observed) > floor,
+    )
+
+
+def matched_hold_ms(direct_ms: Iterable[int]) -> int | None:
+    """The matched dose of one tenant at one event from its jobs' direct times.
+
+    The mean of the positive direct times, rounded to the nearest millisecond with halves
+    up and at least ``HOLD_MS``; ``None`` when no job has positive direct time.
+    """
+    positive = [value for value in direct_ms if value > 0]
+    if not positive:
+        return None
+    return max(HOLD_MS, (2 * sum(positive) + len(positive)) // (2 * len(positive)))
+
+
+@dataclass(frozen=True, slots=True)
+class DoseTest:
+    """The dose-matched floor test of one tenant's indirect harm at one event.
+
+    ``hold_ms`` is the tenant's matched dose, ``None`` without direct time at the event;
+    the remaining fields are those of the floor test on the dose placebos.
+    """
+
+    event_id: int
+    tenant: str
+    indirect_gpu_ms: int
+    hold_ms: int | None
+    placebo_count: int
+    floor_gpu_ms: int | None
+    p_value: Fraction | None
+    testable: bool
+    gated_in: bool
+
+
+def dose_tests(
+    jobs: Sequence[JobSpec],
+    tenants: Sequence[TenantSpec],
+    windows: Sequence[Window],
+    attributions: Iterable[AttributionRecord],
+    placebos: Iterable[DosePlaceboRecord],
+    *,
+    k: int = PLACEBO_K,
+) -> tuple[DoseTest, ...]:
+    """One dose-matched floor test per (event, configured tenant), as ``tenant_tests``.
+
+    Each dose placebo must hold a job of its tenant for exactly the tenant's matched dose,
+    recomputed here from the attribution rows, from a grid offset with the hold ending by
+    the window end, as a distinct (held job, offset) pair and branch.
+    """
+    if type(k) is not int or k < 1:
+        raise ValueError("The placebo count K must be a positive integer")
+    specs = _jobs(jobs)
+    names = _tenants(tenants)
+    by_event = {window.event_id: window for window in windows}
+    if len(by_event) != len(windows):
+        raise ValueError("Event IDs must be unique")
+    indirect = {(event_id, name): 0 for event_id in sorted(by_event) for name in names}
+    direct: dict[tuple[int, str], list[int]] = {key: [] for key in indirect}
+    for record in _attributions(attributions, specs).values():
+        key = (record.event_id, record.tenant)
+        if key not in indirect:
+            raise ValueError(f"Attribution row names unknown event {record.event_id}")
+        indirect[key] += specs[record.job_id].gpus * record.indirect_ms
+        direct[key].append(record.direct_ms)
+    holds = {key: matched_hold_ms(values) for key, values in direct.items()}
+    statistics: dict[tuple[int, str], dict[tuple[int, int], int]] = {key: {} for key in indirect}
+    branches: set[tuple[int, str, int]] = set()
+    for placebo in placebos:
+        key = (placebo.event_id, placebo.tenant)
+        if key not in statistics:
+            raise ValueError(f"Dose placebo names unknown event or tenant {key}")
+        held = specs.get(placebo.held_job_id)
+        if held is None or held.tenant != placebo.tenant:
+            raise ValueError(f"Dose placebo holds job {placebo.held_job_id} of another tenant")
+        if type(placebo.statistic_gpu_ms) is not int:
+            raise ValueError(f"Dose placebo statistic must be integer GPU-ms {key}")
+        if placebo.hold_ms != holds[key]:
+            raise ValueError(
+                f"Dose placebo hold {placebo.hold_ms} is not the matched dose {holds[key]} {key}"
+            )
+        offset = placebo.hold_offset_ms
+        window = by_event[placebo.event_id]
+        if type(offset) is not int or offset < 0 or offset % HOLD_OFFSET_STEP_MS:
+            raise ValueError(f"Dose placebo offset {offset} is off the grid {key}")
+        if offset > HOLD_OFFSET_MAX_MS or offset + placebo.hold_ms > window.end_ms - window.cut_ms:
+            raise ValueError(f"Dose placebo at offset {offset} is outside its window {key}")
+        branch = (placebo.event_id, placebo.tenant, placebo.branch)
+        if branch in branches:
+            raise ValueError(f"Repeated dose placebo branch {branch}")
+        branches.add(branch)
+        pair = (placebo.held_job_id, offset)
+        if pair in statistics[key]:
+            raise ValueError(f"Repeated dose placebo pair (job, offset) {pair} for {key}")
+        statistics[key][pair] = placebo.statistic_gpu_ms
+    result: list[DoseTest] = []
     for (event_id, name), observed in indirect.items():
-        values = [abs(value) for value in statistics[(event_id, name)].values()]
-        m = len(values)
-        testable = m >= k
-        if m:
-            at_least = sum(1 for value in values if value >= abs(observed))
-            floor = max(values)
-            p_value = Fraction(1 + at_least, m + 1)
-            rank = Fraction(m + 1 - at_least, m + 1)
-        else:
-            floor, p_value, rank = None, None, None
+        test = _floor_test(event_id, name, observed, statistics[(event_id, name)].values(), k)
         result.append(
-            TenantTest(
+            DoseTest(
                 event_id=event_id,
                 tenant=name,
                 indirect_gpu_ms=observed,
-                placebo_count=m,
-                floor_gpu_ms=floor,
-                p_value=p_value,
-                percentile_rank=rank,
-                testable=testable,
-                gated_in=testable and floor is not None and abs(observed) > floor,
+                hold_ms=holds[(event_id, name)],
+                placebo_count=test.placebo_count,
+                floor_gpu_ms=test.floor_gpu_ms,
+                p_value=test.p_value,
+                testable=test.testable,
+                gated_in=test.gated_in,
             )
         )
     return tuple(result)
@@ -199,7 +322,7 @@ def tenant_tests(
 def gated_delay_ms(
     jobs: Sequence[JobSpec],
     attributions: Iterable[AttributionRecord],
-    tests: Iterable["TenantTest | ShakenTest"],
+    tests: Iterable["TenantTest | ShakenTest | DoseTest"],
 ) -> dict[int, int]:
     """Per job, ``sum over e of A*(j,e) = Ddir + R + G(u,e) * I``; 0 without rows."""
     specs = _jobs(jobs)
@@ -253,7 +376,7 @@ def pooled_ranks(tests: Sequence[TenantTest]) -> tuple[PooledRank, ...]:
     return tuple(result)
 
 
-def gated_out_share(tests: Sequence["TenantTest | ShakenTest"]) -> Fraction | None:
+def gated_out_share(tests: Sequence["TenantTest | ShakenTest | DoseTest"]) -> Fraction | None:
     """The share of (tenant, event) pairs with nonzero indirect harm that were gated out."""
     harmed = [test for test in tests if test.indirect_gpu_ms != 0]
     if not harmed:

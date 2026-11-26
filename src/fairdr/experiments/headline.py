@@ -31,7 +31,7 @@ from fairdr.metrics.inference import (
     PairedComparison,
     compare_family,
 )
-from fairdr.metrics.placebo import ShakenTest, TenantTest
+from fairdr.metrics.placebo import DoseTest, ShakenTest, TenantTest
 from fairdr.metrics.stored import StoredRun, load_run, load_runs
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.model.records import JobObservation
@@ -53,9 +53,10 @@ def gated_metrics(
 ) -> ForkedMetrics:
     """The gated metrics of one stored run with attribution, against its reference.
 
-    ``gate`` is ``shaken`` (the shaken-pair sign test, default) or ``floor`` (the 1 s
-    placebo floor). A run without the selected gate's statistics has every pair untestable,
-    so only direct time and the residual count.
+    ``gate`` is ``shaken`` (the shaken-pair sign test, default), ``floor`` (the 1 s
+    placebo floor) or ``dose`` (the dose-matched floor, a specificity diagnostic). A run
+    without the selected gate's statistics has every pair untestable, so only direct time
+    and the residual count.
     """
     if run.attribution is None:
         raise ValueError(f"{run.path}: the run was exported without attribution")
@@ -74,6 +75,7 @@ def gated_metrics(
         run.attribution.attributions,
         run.attribution.placebos,
         run.attribution.shakes,
+        run.attribution.dose_placebos,
     )
 
 
@@ -209,6 +211,7 @@ RUN_COLUMNS = (
     "window_ms",
     "placebo_k",
     "shake_k",
+    "dose_k",
     "gate",
     "worst_tenant",
     "M1",
@@ -228,13 +231,21 @@ RUN_COLUMNS = (
     "testable",
     "gated_in",
     "gated_out_share",
+    "harmed_pairs",
+    "dose_gated_in",
 )
 
 
-def _gating(headline: RunHeadline) -> Sequence[TenantTest | ShakenTest]:
+def _gating(headline: RunHeadline) -> Sequence[TenantTest | ShakenTest | DoseTest]:
     """The tests of the gate the metrics used."""
     metrics = headline.metrics
-    return metrics.shaken if metrics.gate == "shaken" else metrics.tests
+    return {"shaken": metrics.shaken, "floor": metrics.tests, "dose": metrics.dose}[metrics.gate]
+
+
+def _dose_counts(headline: RunHeadline) -> tuple[int, int]:
+    """Pairs with nonzero indirect harm, and how many of them the dose-matched floor keeps."""
+    harmed = [test for test in headline.metrics.dose if test.indirect_gpu_ms != 0]
+    return len(harmed), sum(test.gated_in for test in harmed)
 
 
 def run_row(headline: RunHeadline) -> dict[str, str]:
@@ -253,6 +264,7 @@ def run_row(headline: RunHeadline) -> dict[str, str]:
         "window_ms": attribution.window_ms,
         "placebo_k": attribution.placebo_k,
         "shake_k": attribution.shake_k,
+        "dose_k": attribution.dose_k,
         "gate": headline.metrics.gate,
         "worst_tenant": run.worst_tenant,
         "M1": run.worst_slowdown,
@@ -272,6 +284,8 @@ def run_row(headline: RunHeadline) -> dict[str, str]:
         "testable": sum(test.testable for test in tests),
         "gated_in": sum(test.gated_in for test in tests),
         "gated_out_share": headline.metrics.gated_out_share,
+        "harmed_pairs": _dose_counts(headline)[0],
+        "dose_gated_in": _dose_counts(headline)[1],
     }
     return {name: _text(values[name]) for name in RUN_COLUMNS}
 
@@ -325,12 +339,20 @@ TEST_COLUMNS = (
     "sign_p",
     "shaken_testable",
     "shaken_gated_in",
+    "dose_hold_ms",
+    "dose_count",
+    "dose_floor_gpu_ms",
+    "dose_p_value",
+    "dose_testable",
+    "dose_gated_in",
 )
+DOSE_CELLS = TEST_COLUMNS[-6:]
 
 
 def placebo_test_rows(headline: RunHeadline) -> list[dict[str, str]]:
-    """Both gates' tests per event and tenant: the floor columns, then the shaken ones."""
+    """All tests per event and tenant: the 1 s floor, the shaken and the dose columns."""
     shaken = {(test.event_id, test.tenant): test for test in headline.metrics.shaken}
+    dose = {(test.event_id, test.tenant): test for test in headline.metrics.dose}
     return [
         {
             "run_id": headline.run_id,
@@ -344,9 +366,24 @@ def placebo_test_rows(headline: RunHeadline) -> list[dict[str, str]]:
             "testable": _text(test.testable),
             "gated_in": _text(test.gated_in),
             **_shaken_cells(shaken.get((test.event_id, test.tenant))),
+            **_dose_cells(dose.get((test.event_id, test.tenant))),
         }
         for test in headline.metrics.tests
     ]
+
+
+def _dose_cells(test: DoseTest | None) -> dict[str, str]:
+    if test is None:
+        return dict.fromkeys(DOSE_CELLS, "")
+    values = (
+        test.hold_ms,
+        test.placebo_count,
+        test.floor_gpu_ms,
+        test.p_value,
+        test.testable,
+        test.gated_in,
+    )
+    return {name: _text(value) for name, value in zip(DOSE_CELLS, values, strict=True)}
 
 
 def _shaken_cells(test: ShakenTest | None) -> dict[str, str]:
@@ -413,6 +450,8 @@ def summarize(
             "pairs": sum(len(_gating(item)) for item in items),
             "testable": sum(sum(t.testable for t in _gating(item)) for item in items),
             "gated_in": sum(sum(t.gated_in for t in _gating(item)) for item in items),
+            "harmed": sum(_dose_counts(item)[0] for item in items),
+            "dose_gated_in": sum(_dose_counts(item)[1] for item in items),
             "mean_x": {
                 tenant: sum((run.tenant_slowdown[tenant] for run in runs), Fraction(0)) / len(runs)
                 for tenant in tenants
@@ -454,14 +493,15 @@ def markdown(summary: dict[str, Any]) -> str:
         "placebo test gates it in. Means over seeds.",
         "",
         "| Policy | Runs | Invalid | Mean M1 | Mean M2 | Mean Jain (defined) "
-        "| Gated in / testable / pairs |",
-        "|---|---|---|---|---|---|---|",
+        "| Gated in / testable / pairs | Dose floor keeps / harmed |",
+        "|---|---|---|---|---|---|---|---|",
     ]
     for name, row in summary["labels"].items():
         lines.append(
             f"| {name} | {row['runs']} | {row['invalid']} | {_decimal(row['mean_M1'])} "
             f"| {_decimal(row['mean_M2'])} | {_decimal(row['mean_jain'])} ({row['jain_defined']}) "
-            f"| {row['gated_in']} / {row['testable']} / {row['pairs']} |"
+            f"| {row['gated_in']} / {row['testable']} / {row['pairs']} "
+            f"| {row['dose_gated_in']} / {row['harmed']} |"
         )
     tenants = sorted(
         {tenant for row in summary["labels"].values() for tenant in row["mean_x"]},

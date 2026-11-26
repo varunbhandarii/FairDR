@@ -74,6 +74,23 @@ class ShakeRecord:
 
 
 @dataclass(frozen=True, slots=True)
+class DosePlaceboRecord:
+    """Tenant-level statistic from one dose-matched placebo branch of one event.
+
+    The held job of the tenant was held for ``hold_ms``, the tenant's matched dose, from
+    ``hold_offset_ms`` after the notice in the counterfactual branch.
+    """
+
+    event_id: int
+    tenant: str
+    branch: int
+    held_job_id: int
+    statistic_gpu_ms: int
+    hold_offset_ms: int
+    hold_ms: int
+
+
+@dataclass(frozen=True, slots=True)
 class TenantMetrics:
     """One tenant's exported row.
 

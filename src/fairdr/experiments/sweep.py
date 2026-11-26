@@ -56,6 +56,7 @@ INDEX_COLUMNS = (
     "window_ms",
     "placebo_k",
     "shake_k",
+    "dose_k",
     "wall_time_ns",
 )
 
@@ -68,6 +69,7 @@ class Attribution:
     placebos: int
     shakes: int = 0
     shake_kind: str = "hold"
+    dose_placebos: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -226,6 +228,7 @@ def _execute(run: PlannedRun, output_root: Path, attribution: Attribution | None
         placebos=attribution.placebos,
         shakes=attribution.shakes,
         shake_kind=attribution.shake_kind,
+        dose_placebos=attribution.dose_placebos,
         root_seed=prepared.config.root_seed,
     )
     result = RunResult(
@@ -263,6 +266,7 @@ def _check_done(
             "placebo_k": attribution.placebos,
             "shake_k": attribution.shakes,
             "shake_kind": attribution.shake_kind,
+            "dose_k": attribution.dose_placebos,
         }
     )
     if stored != wanted:
@@ -300,6 +304,7 @@ def _row(run: PlannedRun, root: Path, error: str | None) -> list[object]:
         attribution.get("window_ms", ""),
         attribution.get("placebo_k", ""),
         attribution.get("shake_k", ""),
+        attribution.get("dose_k", ""),
         manifest["wall_time_ns"],
     ]
 

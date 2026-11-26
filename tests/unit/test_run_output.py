@@ -122,6 +122,7 @@ def test_attribution_exports_its_rows_windows_and_settings(tmp_path: Path) -> No
         "placebo_k": 0,
         "shake_k": 0,
         "shake_kind": "hold",
+        "dose_k": 0,
     }
     with (folder / "attributions.csv").open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -155,6 +156,9 @@ def test_attribution_exports_its_rows_windows_and_settings(tmp_path: Path) -> No
     assert (window["shaken_pairs"], window["shake_digests"]) == ("{}", "[]")
     assert (folder / "shakes.csv").read_text(encoding="utf-8").splitlines() == [
         "event_id,tenant,branch,held_job_id,hold_start_ms,indirect_gpu_ms"
+    ]
+    assert (folder / "dose_placebos.csv").read_text(encoding="utf-8").splitlines() == [
+        "event_id,tenant,branch,held_job_id,statistic_gpu_ms,hold_offset_ms,hold_ms"
     ]
 
 

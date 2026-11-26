@@ -9,7 +9,7 @@ also holds ``attributions.csv``, ``placebos.csv`` and ``windows.csv``; they are 
 into ``StoredRun.attribution`` and must all be present. ``waiting.csv`` (each branch's
 waiting-GPU step functions) is loaded when present; earlier exports lack it. Exports with
 shaken pairs also hold ``shakes.csv`` and two more window columns; earlier exports have
-neither.
+neither. ``dose_placebos.csv`` (dose-matched placebo statistics) is loaded when present.
 """
 
 import csv
@@ -19,7 +19,13 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, ShakeRecord, WaitingRecord
+from fairdr.metrics.api import (
+    AttributionRecord,
+    DosePlaceboRecord,
+    PlaceboRecord,
+    ShakeRecord,
+    WaitingRecord,
+)
 from fairdr.metrics.attribution import Window
 from fairdr.model.records import (
     CapViolation,
@@ -126,6 +132,9 @@ _SHAKE: dict[str, Parser] = {
 }
 _PLACEBO: dict[str, Parser] = {
     field.name: (str if field.name == "tenant" else _int) for field in fields(PlaceboRecord)
+}
+_DOSE: dict[str, Parser] = {
+    field.name: (str if field.name == "tenant" else _int) for field in fields(DosePlaceboRecord)
 }
 
 
@@ -234,6 +243,8 @@ class StoredAttribution:
     shake_k: int = 0
     shakes: tuple[ShakeRecord, ...] = ()
     shake_kind: str = "hold"
+    dose_k: int = 0
+    dose_placebos: tuple[DosePlaceboRecord, ...] = ()
 
 
 def _read[T](
@@ -316,6 +327,10 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
     if type(shake_k) is not int:
         raise ValueError(f"{path}: attribution settings need an integer shake_k")
     shaken = shake_k > 0 or (path / "shakes.csv").is_file()
+    dose_k = settings.get("dose_k", 0)
+    if type(dose_k) is not int:
+        raise ValueError(f"{path}: attribution settings need an integer dose_k")
+    dosed = dose_k > 0 or (path / "dose_placebos.csv").is_file()
     return StoredAttribution(
         window_ms,
         placebo_k,
@@ -328,6 +343,8 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
         shake_k=shake_k,
         shakes=_read(path / "shakes.csv", ShakeRecord, _SHAKE) if shaken else (),
         shake_kind=str(settings.get("shake_kind", "hold")),
+        dose_k=dose_k,
+        dose_placebos=_read(path / "dose_placebos.csv", DosePlaceboRecord, _DOSE) if dosed else (),
     )
 
 

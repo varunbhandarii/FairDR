@@ -16,6 +16,7 @@ from fairdr.experiments.attribution import AttributionResult
 from fairdr.experiments.single import RunResult
 from fairdr.metrics.api import (
     AttributionRecord,
+    DosePlaceboRecord,
     PlaceboRecord,
     ShakeRecord,
     TenantMetrics,
@@ -124,8 +125,8 @@ def write_result(
     """Commit a complete export under the first 16 identity characters; never repair a run.
 
     With ``attribution``, which must come from the same run, the export adds per-event
-    attribution rows, placebo statistics, shaken-pair statistics and window rows with
-    every branch digest.
+    attribution rows, placebo, shaken-pair and dose-matched placebo statistics, and window
+    rows with every branch digest.
     """
     if attribution is not None and (
         attribution.final_digest != result.final_digest
@@ -167,6 +168,7 @@ def write_result(
                 "placebo_k": attribution.placebo_k,
                 "shake_k": attribution.shake_k,
                 "shake_kind": attribution.shake_kind,
+                "dose_k": attribution.dose_k,
             }
         ),
     }
@@ -184,6 +186,7 @@ def write_result(
             _csv(staging / "attributions.csv", AttributionRecord, attribution.attributions)
             _csv(staging / "placebos.csv", PlaceboRecord, attribution.placebos)
             _csv(staging / "shakes.csv", ShakeRecord, attribution.shakes)
+            _csv(staging / "dose_placebos.csv", DosePlaceboRecord, attribution.dose_placebos)
             _windows(staging / "windows.csv", attribution)
             _csv(staging / "waiting.csv", WaitingRecord, attribution.waiting)
         (staging / "manifest.json").write_text(

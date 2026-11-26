@@ -30,6 +30,14 @@ Input shaking (``shake_kind="jitter"``, a sensitivity): shake ``k`` instead move
 ``shake.jitter``; arrivals stay inside ``[c_e, T_e)``), reruns the jittered inputs to the
 notice, and forks the curtailed and counterfactual branches from there. Arrivals before
 the notice are unchanged, so the prefix is the same as the evaluated run's.
+
+Dose-matched placebos (a specificity diagnostic): a tenant's matched dose is the mean of
+its jobs' positive direct times at the event (``matched_hold_ms``). Its eligible pairs are
+those of the 1 s placebos whose hold of that dose ends by ``T_e``, drawn on stream
+``dose.pick``. Branch ``k`` forks the notice snapshot with the event dropped and holds every
+tenant's ``k``-th pair for that tenant's own dose; the statistic is the placebo statistic
+with the dose in place of 1 s. Tenants hold disjoint nodes and the counterfactual has no
+cap inside the window, so holds of different tenants do not interact.
 """
 
 from collections.abc import Sequence
@@ -40,7 +48,13 @@ from fairdr.config import RunConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, ShakeRecord, WaitingRecord
+from fairdr.metrics.api import (
+    AttributionRecord,
+    DosePlaceboRecord,
+    PlaceboRecord,
+    ShakeRecord,
+    WaitingRecord,
+)
 from fairdr.metrics.attribution import (
     Window,
     charges_after_window_gpu_ms,
@@ -58,6 +72,7 @@ from fairdr.metrics.placebo import (
     PLACEBO_K,
     SHAKE_K,
     SHAKE_MS,
+    matched_hold_ms,
 )
 from fairdr.metrics.window import waiting_records
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
@@ -73,6 +88,7 @@ from fairdr.rng import DrawKey, uniform_int
 
 PLACEBO_STREAM = "placebo.pick"
 SHAKE_STREAM = "shake.pick"
+DOSE_STREAM = "dose.pick"
 JITTER_STREAM = "shake.jitter"
 JITTER_MS = 60_000
 """Arrival jitter of input shaking: up to one minute either way."""
@@ -108,7 +124,8 @@ class AttributionResult:
     ``shake_k`` the most shaken pairs, ``shake_kind`` their kind (60 s holds or arrival
     jitter), and ``placebo_hold_ms`` the placebo hold length.
     ``waiting`` holds each event's per-tenant waiting-GPU step functions over its window
-    in both branches (``fairdr.metrics.window``).
+    in both branches (``fairdr.metrics.window``). ``dose_k`` is the most dose-matched
+    placebo branches per event and ``dose_placebos`` their statistics.
     """
 
     window_ms: int
@@ -124,6 +141,8 @@ class AttributionResult:
     shakes: tuple[ShakeRecord, ...] = ()
     placebo_hold_ms: int = HOLD_MS
     shake_kind: str = "hold"
+    dose_k: int = 0
+    dose_placebos: tuple[DosePlaceboRecord, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +256,68 @@ def _placebos(
             records.append(PlaceboRecord(window.event_id, name, index, job_id, statistic, offset))
         digests.append(engine.digest(placebo))
     return tuple(records), tuple(digests)
+
+
+def _dose_placebos(
+    inputs: EngineInputs,
+    cut: _Cut,
+    running: dict[int, frozenset[int]],
+    holds: dict[str, int],
+    base: dict[int, int],
+    k: int,
+    root_seed: int,
+) -> tuple[DosePlaceboRecord, ...]:
+    """Run the dose-matched placebo branches: each tenant's job held for its own dose."""
+    window = cut.window
+    specs = {job.job_id: job for job in inputs.jobs}
+    tenants = [name for name in _tenant_names(inputs) if name in holds]
+    length = window.end_ms - window.cut_ms
+    picks = {
+        name: draw_pairs(
+            [
+                (job_id, offset)
+                for offset, active in sorted(running.items())
+                if offset + holds[name] <= length
+                for job_id in sorted(active)
+                if specs[job_id].tenant == name
+            ],
+            k,
+            root_seed=root_seed,
+            event_id=window.event_id,
+            tenant=name,
+            stream=DOSE_STREAM,
+        )
+        for name in tenants
+    }
+    records: list[DosePlaceboRecord] = []
+    for index in range(max((len(chosen) for chosen in picks.values()), default=0)):
+        held = [(name, *picks[name][index]) for name in tenants if index < len(picks[name])]
+        placebo: engine.Sim | None = None
+        for name, job_id, offset in held:
+            # Holds of different lengths are stacked one fork at a time on the same instant.
+            perturb = Perturbation(
+                (job_id,), holds[name], "execution_hold", start_offsets_ms=(offset,)
+            )
+            placebo = (
+                engine.fork(cut.snapshot, drop_event=window.event_id, perturb=perturb)
+                if placebo is None
+                else engine.fork(engine.snapshot(placebo), perturb=perturb)
+            )
+        assert placebo is not None
+        engine.run_until(placebo, window.end_ms)
+        moved = _completions(inputs.jobs, engine.observe_jobs(placebo), window.end_ms)
+        lag: dict[str, int] = dict.fromkeys(tenants, 0)
+        for job_id, completion in moved.items():
+            if specs[job_id].tenant in lag:
+                lag[specs[job_id].tenant] += specs[job_id].gpus * (completion - base[job_id])
+        for name, job_id, offset in held:
+            statistic = lag[name] - specs[job_id].gpus * holds[name]
+            records.append(
+                DosePlaceboRecord(
+                    window.event_id, name, index, job_id, statistic, offset, holds[name]
+                )
+            )
+    return tuple(records)
 
 
 def indirect_by_tenant(
@@ -378,6 +459,7 @@ def run_attribution(
     root_seed: int | None = None,
     placebo_hold_ms: int = HOLD_MS,
     shake_kind: str = "hold",
+    dose_placebos: int = 0,
 ) -> AttributionResult:
     """Run the curtailed branch to ``H`` and, per event, a counterfactual, its placebos and
     its shaken pairs.
@@ -387,6 +469,7 @@ def run_attribution(
     seed, and is required whenever either runs. ``placebo_hold_ms`` is the placebo hold
     length, 1 s unless a diagnostic varies it. ``shake_kind`` is ``hold`` (60 s holds from
     the event's end, the gate's default) or ``jitter`` (arrival jitter, a sensitivity).
+    ``dose_placebos`` is the most dose-matched placebo branches per event, at most 19.
     """
     if shake_kind not in SHAKE_KINDS:
         raise ValueError(f"Unknown shake kind {shake_kind!r}; use one of {SHAKE_KINDS}")
@@ -394,7 +477,9 @@ def run_attribution(
         raise ValueError(f"The placebo count must be an integer from 0 to {PLACEBO_K}")
     if type(shakes) is not int or not 0 <= shakes <= SHAKE_K:
         raise ValueError(f"The shake count must be an integer from 0 to {SHAKE_K}")
-    if (placebos or shakes) and root_seed is None:
+    if type(dose_placebos) is not int or not 0 <= dose_placebos <= PLACEBO_K:
+        raise ValueError(f"The dose placebo count must be an integer from 0 to {PLACEBO_K}")
+    if (placebos or shakes or dose_placebos) and root_seed is None:
         raise ValueError("Placebo and shake picks need the run's root seed")
     if type(placebo_hold_ms) is not int or placebo_hold_ms <= 0:
         raise ValueError("The placebo hold must be a positive integer")
@@ -435,6 +520,7 @@ def run_attribution(
     shaken_counts: dict[int, tuple[tuple[str, int], ...]] = {}
     shake_digests: dict[int, tuple[tuple[bytes, bytes], ...]] = {}
     shake_records: list[ShakeRecord] = []
+    dose_records: list[DosePlaceboRecord] = []
     for cut in cuts:
         window = cut.window
         branch = engine.fork(cut.snapshot, drop_event=window.event_id)
@@ -446,16 +532,24 @@ def run_attribution(
         )
         holds = shakes and shake_kind == "hold"
         shake_times = {cut.anchor_ms + offset for offset, _ in cut.running} if holds else set()
+        dose_times = (
+            {window.cut_ms + offset for offset in _placebo_offsets(window, HOLD_MS)}
+            if dose_placebos
+            else set()
+        )
+        dose_running: dict[int, frozenset[int]] = {}
         pairs: dict[str, list[tuple[int, int]]] = {name: [] for name in _tenant_names(inputs)}
         counterfactual_running: dict[int, frozenset[int]] = {}
         counterfactual_end: engine.Snapshot | None = None
-        stops = placebo_times | shake_times | ({cut.anchor_ms} if holds else set())
+        stops = placebo_times | shake_times | dose_times | ({cut.anchor_ms} if holds else set())
         for time_ms in sorted(stops):
             engine.run_until(branch, time_ms)
             if holds and time_ms == cut.anchor_ms:
                 counterfactual_end = engine.snapshot(branch)
-            if time_ms in placebo_times or time_ms in shake_times:
+            if time_ms in placebo_times or time_ms in shake_times or time_ms in dose_times:
                 active = running_jobs(inputs, branch)
+                if time_ms in dose_times:
+                    dose_running[time_ms - window.cut_ms] = active
                 if time_ms in placebo_times:
                     for job_id in sorted(active):
                         pairs[specs[job_id].tenant].append((job_id, time_ms - window.cut_ms))
@@ -492,6 +586,24 @@ def run_attribution(
         branch_records = engine.records(branch)
         branch_charges = all_charges(branch_records, observed[window.event_id])
         carried[window.event_id] = _inside(branch_charges, window)
+        if dose_placebos and root_seed is not None:
+            direct = direct_time_ms(charges, carried[window.event_id], window.cut_ms, window.end_ms)
+            by_tenant: dict[str, list[int]] = {}
+            for job in inputs.jobs:
+                if job.submit_ms < window.end_ms:
+                    by_tenant.setdefault(job.tenant, []).append(direct.get(job.job_id, 0))
+            doses = {name: matched_hold_ms(values) for name, values in by_tenant.items()}
+            dose_records.extend(
+                _dose_placebos(
+                    inputs,
+                    cut,
+                    dose_running,
+                    {name: hold for name, hold in doses.items() if hold is not None},
+                    _completions(inputs.jobs, observed[window.event_id], window.end_ms),
+                    dose_placebos,
+                    root_seed,
+                )
+            )
         for name, transitions, ledger in (
             ("curtailed", log.transitions, charges),
             ("counterfactual", branch_records.transitions, branch_charges),
@@ -548,6 +660,8 @@ def run_attribution(
         tuple(shake_records),
         placebo_hold_ms,
         shake_kind,
+        dose_placebos,
+        tuple(dose_records),
     )
 
 

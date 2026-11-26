@@ -10,7 +10,13 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from fractions import Fraction
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, ShakeRecord, TenantMetrics
+from fairdr.metrics.api import (
+    AttributionRecord,
+    DosePlaceboRecord,
+    PlaceboRecord,
+    ShakeRecord,
+    TenantMetrics,
+)
 from fairdr.metrics.attribution import windows
 from fairdr.metrics.core import (
     TAU_MS,
@@ -22,9 +28,11 @@ from fairdr.metrics.core import (
 from fairdr.metrics.placebo import (
     GATES,
     PLACEBO_K,
+    DoseTest,
     PooledRank,
     ShakenTest,
     TenantTest,
+    dose_tests,
     gated_delay_ms,
     gated_out_share,
     pooled_ranks,
@@ -45,6 +53,7 @@ class ForkedMetrics:
     gated_out_share: Fraction | None
     shaken: tuple[ShakenTest, ...] = ()
     gate: str = "shaken"
+    dose: tuple[DoseTest, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,8 +77,12 @@ class ForkedMetricsCalculator:
         attributions: Sequence[AttributionRecord],
         placebos: Sequence[PlaceboRecord],
         shakes: Sequence[ShakeRecord] = (),
+        dose_placebos: Sequence[DosePlaceboRecord] = (),
     ) -> ForkedMetrics:
-        """Gate with ``self.gate``: ``shaken`` (default) or ``floor``; both are reported."""
+        """Gate with ``self.gate``: ``shaken`` (default), ``floor`` or ``dose``.
+
+        All three tests are reported whatever the gate.
+        """
         if self.gate not in GATES:
             raise ValueError(f"Unknown gate {self.gate!r}; use one of {GATES}")
         plan = windows(self.events, self.horizon_ms, self.window_ms)
@@ -91,9 +104,12 @@ class ForkedMetricsCalculator:
             )
         tests = tenant_tests(self.jobs, self.tenants, plan, attributions, placebos, k=self.k)
         shaken = shaken_tests(self.jobs, self.tenants, plan, attributions, shakes)
-        gating: tuple[TenantTest, ...] | tuple[ShakenTest, ...] = (
-            shaken if self.gate == "shaken" else tests
-        )
+        dose = dose_tests(self.jobs, self.tenants, plan, attributions, dose_placebos, k=self.k)
+        gating: tuple[TenantTest, ...] | tuple[ShakenTest, ...] | tuple[DoseTest, ...] = {
+            "shaken": shaken,
+            "floor": tests,
+            "dose": dose,
+        }[self.gate]
         run = run_metrics(
             self.jobs,
             self.tenants,
@@ -107,7 +123,7 @@ class ForkedMetricsCalculator:
             attributed_delay_ms=gated_delay_ms(self.jobs, attributions, gating),
         )
         return ForkedMetrics(
-            run, tests, pooled_ranks(tests), gated_out_share(gating), shaken, self.gate
+            run, tests, pooled_ranks(tests), gated_out_share(gating), shaken, self.gate, dose
         )
 
     def summarize(
@@ -118,11 +134,14 @@ class ForkedMetricsCalculator:
         attributions: tuple[AttributionRecord, ...],
         placebos: tuple[PlaceboRecord, ...],
         shakes: tuple[ShakeRecord, ...] = (),
+        dose_placebos: tuple[DosePlaceboRecord, ...] = (),
     ) -> tuple[TenantMetrics, ...]:
         """Per-tenant rows whose ``attributed_slowdown`` is the gated ``x_u``.
 
         Every configured tenant gets a row; one without a finished exposure job has
         ``x_u = 0`` when its exposure set is empty and no bounded-slowdown mean.
         """
-        metrics = self.evaluate(reference, curtailed, observations, attributions, placebos, shakes)
+        metrics = self.evaluate(
+            reference, curtailed, observations, attributions, placebos, shakes, dose_placebos
+        )
         return tenant_metrics(metrics.run)
