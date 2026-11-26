@@ -120,6 +120,9 @@ def test_attribution_exports_its_rows_windows_and_settings(tmp_path: Path) -> No
         "status": "provided",
         "window_ms": 720 * 60_000,
         "placebo_k": 0,
+        "shake_k": 0,
+        "shake_kind": "hold",
+        "dose_k": 0,
     }
     with (folder / "attributions.csv").open(encoding="utf-8", newline="") as stream:
         reader = csv.DictReader(stream)
@@ -150,6 +153,19 @@ def test_attribution_exports_its_rows_windows_and_settings(tmp_path: Path) -> No
     )
     assert window["counterfactual_digest"] == forked.windows[0].counterfactual_digest.hex()
     assert (folder / "placebos.csv").read_text(encoding="utf-8").startswith("event_id,tenant,")
+    assert (window["shaken_pairs"], window["shake_digests"]) == ("{}", "[]")
+    assert (folder / "shakes.csv").read_text(encoding="utf-8").splitlines() == [
+        "event_id,tenant,branch,held_job_id,hold_start_ms,indirect_gpu_ms"
+    ]
+    assert (folder / "dose_placebos.csv").read_text(encoding="utf-8").splitlines() == [
+        "event_id,tenant,branch,held_job_id,statistic_gpu_ms,hold_offset_ms,hold_ms"
+    ]
+
+
+def test_a_placebo_with_another_hold_length_is_not_exported(tmp_path: Path) -> None:
+    value, forked = _toy_run()
+    with pytest.raises(ValueError, match="1 s hold"):
+        write_result(value, tmp_path, attribution=replace(forked, placebo_hold_ms=60_000))
 
 
 def test_an_attribution_from_another_run_is_refused(tmp_path: Path) -> None:

@@ -59,3 +59,53 @@ def test_the_command_writes_the_gated_tables(
         _script().main(
             [str(references), "--data-root", str(tmp_path), "--out", str(tmp_path / "x")]
         )
+
+
+def test_the_shaken_gate_warns_about_runs_exported_without_shakes(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
+    results = tmp_path / "results"
+    _export(results, toy1(), "throughput-greedy", "0", 0)
+    _export(results, toy1(events=False), "throughput-greedy", "0", None)
+    arguments = [str(results), "--data-root", str(tmp_path), "--out"]
+    _script().main([*arguments, str(tmp_path / "shaken")])
+    assert "1 runs were exported without shakes" in capsys.readouterr().err
+    _script().main([*arguments, str(tmp_path / "floor"), "--gate", "floor"])
+    assert capsys.readouterr().err == ""
+    _script().main([*arguments, str(tmp_path / "dose"), "--gate", "dose"])
+    assert "1 runs were exported without dose-matched placebos" in capsys.readouterr().err
+
+
+def test_the_dose_gate_reads_exported_dose_placebos_and_reports_the_diagnostic(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
+    results = tmp_path / "results"
+    for seed in (0, 1):
+        _export(results, toy1(), "throughput-greedy", "0", 19, seed=seed, dose=19)
+        _export(results, toy1(events=False), "throughput-greedy", "0", None, seed=seed)
+    arguments = [str(results), "--data-root", str(tmp_path), "--out"]
+    _script().main([*arguments, str(tmp_path / "dose"), "--gate", "dose"])
+    assert capsys.readouterr().err == ""
+    with (tmp_path / "dose" / "tests.csv").open(encoding="utf-8", newline="") as stream:
+        rows = [row for row in csv.DictReader(stream) if row["tenant"] == "B"]
+    # Toy 1 by hand: B's dose is 61.5 min and every dose placebo gives 29,520,000 GPU-ms.
+    assert {
+        (row["dose_hold_ms"], row["dose_count"], row["dose_floor_gpu_ms"], row["dose_gated_in"])
+        for row in rows
+    } == {("3690000", "19", "29520000", "false")}
+    with (tmp_path / "dose" / "runs.csv").open(encoding="utf-8", newline="") as stream:
+        runs = list(csv.DictReader(stream))
+    assert {(r["gate"], r["dose_k"], r["harmed_pairs"], r["dose_gated_in"]) for r in runs} == {
+        ("dose", "19", "1", "0")
+    }
+    summary = (tmp_path / "dose" / "summary.md").read_text(encoding="utf-8")
+    # Under the dose gate B's indirect harm is gated out in both runs: x_B = 47/40.
+    assert "| throughput-greedy | 2 | 0 | 1.1750 |" in summary
+    assert "| 0 / 2 / 4 | 0 / 2 |" in summary
+    # The shaken gate keeps it, and still reports the dose-matched diagnostic.
+    _script().main([*arguments, str(tmp_path / "shaken")])
+    summary = (tmp_path / "shaken" / "summary.md").read_text(encoding="utf-8")
+    assert "| throughput-greedy | 2 | 0 | 1.2250 |" in summary
+    assert "| 0 / 2 |" in summary

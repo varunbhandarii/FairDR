@@ -7,7 +7,9 @@ by their closed values, and nested records as compact JSON. Any deviation raises
 A run exported with forked attribution (manifest ``attribution.status`` = ``provided``)
 also holds ``attributions.csv``, ``placebos.csv`` and ``windows.csv``; they are loaded
 into ``StoredRun.attribution`` and must all be present. ``waiting.csv`` (each branch's
-waiting-GPU step functions) is loaded when present; earlier exports lack it.
+waiting-GPU step functions) is loaded when present; earlier exports lack it. Exports with
+shaken pairs also hold ``shakes.csv`` and two more window columns; earlier exports have
+neither. ``dose_placebos.csv`` (dose-matched placebo statistics) is loaded when present.
 """
 
 import csv
@@ -17,7 +19,13 @@ from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from fairdr.metrics.api import AttributionRecord, PlaceboRecord, WaitingRecord
+from fairdr.metrics.api import (
+    AttributionRecord,
+    DosePlaceboRecord,
+    PlaceboRecord,
+    ShakeRecord,
+    WaitingRecord,
+)
 from fairdr.metrics.attribution import Window
 from fairdr.model.records import (
     CapViolation,
@@ -119,8 +127,14 @@ _WAITING: dict[str, Parser] = {
     field.name: (str if field.name in ("branch", "tenant") else _int)
     for field in fields(WaitingRecord)
 }
+_SHAKE: dict[str, Parser] = {
+    field.name: (str if field.name == "tenant" else _int) for field in fields(ShakeRecord)
+}
 _PLACEBO: dict[str, Parser] = {
     field.name: (str if field.name == "tenant" else _int) for field in fields(PlaceboRecord)
+}
+_DOSE: dict[str, Parser] = {
+    field.name: (str if field.name == "tenant" else _int) for field in fields(DosePlaceboRecord)
 }
 
 
@@ -152,6 +166,16 @@ def _digests(text: str) -> tuple[str, ...]:
     return tuple(_digest(item) for item in value)
 
 
+def _digest_pairs(text: str) -> tuple[tuple[str, str], ...]:
+    value = json.loads(text)
+    if not isinstance(value, list) or not all(
+        isinstance(item, list) and len(item) == 2 and all(isinstance(d, str) for d in item)
+        for item in value
+    ):
+        raise ValueError(f"Invalid shake digests {text!r}")
+    return tuple((_digest(item[0]), _digest(item[1])) for item in value)
+
+
 @dataclass(frozen=True, slots=True)
 class StoredWindow:
     """One exported attribution window with its checks and branch digests."""
@@ -161,6 +185,8 @@ class StoredWindow:
     counterfactual_digest: str
     eligible_pairs: tuple[tuple[str, int], ...]
     placebo_digests: tuple[str, ...]
+    shaken_pairs: tuple[tuple[str, int], ...] = ()
+    shake_digests: tuple[tuple[str, str], ...] = ()
 
 
 def _window(
@@ -173,6 +199,8 @@ def _window(
     counterfactual_digest: str,
     eligible_pairs: tuple[tuple[str, int], ...],
     placebo_digests: tuple[str, ...],
+    shaken_pairs: tuple[tuple[str, int], ...] = (),
+    shake_digests: tuple[tuple[str, str], ...] = (),
 ) -> StoredWindow:
     return StoredWindow(
         Window(event_id, cut_ms, window_end_ms, clipped),
@@ -180,6 +208,8 @@ def _window(
         counterfactual_digest,
         eligible_pairs,
         placebo_digests,
+        shaken_pairs,
+        shake_digests,
     )
 
 
@@ -193,6 +223,11 @@ _WINDOW: dict[str, Parser] = {
     "eligible_pairs": _pairs,
     "placebo_digests": _digests,
 }
+_SHAKEN_WINDOW: dict[str, Parser] = {
+    **_WINDOW,
+    "shaken_pairs": _pairs,
+    "shake_digests": _digest_pairs,
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +240,11 @@ class StoredAttribution:
     attributions: tuple[AttributionRecord, ...]
     placebos: tuple[PlaceboRecord, ...]
     waiting: tuple[WaitingRecord, ...] = ()
+    shake_k: int = 0
+    shakes: tuple[ShakeRecord, ...] = ()
+    shake_kind: str = "hold"
+    dose_k: int = 0
+    dose_placebos: tuple[DosePlaceboRecord, ...] = ()
 
 
 def _read[T](
@@ -283,15 +323,28 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
     window_ms, placebo_k = settings.get("window_ms"), settings.get("placebo_k")
     if type(window_ms) is not int or type(placebo_k) is not int:
         raise ValueError(f"{path}: attribution settings need integer window_ms and placebo_k")
+    shake_k = settings.get("shake_k", 0)
+    if type(shake_k) is not int:
+        raise ValueError(f"{path}: attribution settings need an integer shake_k")
+    shaken = shake_k > 0 or (path / "shakes.csv").is_file()
+    dose_k = settings.get("dose_k", 0)
+    if type(dose_k) is not int:
+        raise ValueError(f"{path}: attribution settings need an integer dose_k")
+    dosed = dose_k > 0 or (path / "dose_placebos.csv").is_file()
     return StoredAttribution(
         window_ms,
         placebo_k,
-        _read(path / "windows.csv", _window, _WINDOW),
+        _read(path / "windows.csv", _window, _SHAKEN_WINDOW if shaken else _WINDOW),
         _read(path / "attributions.csv", AttributionRecord, _ATTRIBUTION),
         _read(path / "placebos.csv", PlaceboRecord, _PLACEBO),
-        _read(path / "waiting.csv", WaitingRecord, _WAITING)
+        waiting=_read(path / "waiting.csv", WaitingRecord, _WAITING)
         if (path / "waiting.csv").is_file()
         else (),
+        shake_k=shake_k,
+        shakes=_read(path / "shakes.csv", ShakeRecord, _SHAKE) if shaken else (),
+        shake_kind=str(settings.get("shake_kind", "hold")),
+        dose_k=dose_k,
+        dose_placebos=_read(path / "dose_placebos.csv", DosePlaceboRecord, _DOSE) if dosed else (),
     )
 
 

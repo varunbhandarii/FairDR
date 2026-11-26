@@ -23,7 +23,7 @@ from fairdr.metrics.core import (
     power_changes,
     run_metrics,
 )
-from fairdr.metrics.placebo import tenant_tests
+from fairdr.metrics.placebo import shaken_tests, tenant_tests
 from fairdr.model.records import DirectCharge, JobObservation, SimRecords, TransitionKind
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.baselines import ThroughputGreedy
@@ -246,11 +246,16 @@ def test_toy_reproduces_the_golden_files(toy: str, policy: ToyPolicy) -> None:
 
 
 def _attribute(
-    toy: str, policy: ToyPolicy, placebos: int
+    toy: str, policy: ToyPolicy, placebos: int, shakes: int = 0
 ) -> tuple[EngineInputs, AttributionResult]:
     inputs = TOYS[toy][0]()
     result = run_attribution(
-        inputs, _policy(policy), window_ms=TOY_WINDOW_MS, placebos=placebos, root_seed=0
+        inputs,
+        _policy(policy),
+        window_ms=TOY_WINDOW_MS,
+        placebos=placebos,
+        shakes=shakes,
+        root_seed=0,
     )
     return inputs, result
 
@@ -289,19 +294,25 @@ def test_toy_reproduces_the_attribution_oracle(toy: str, policy: ToyPolicy) -> N
 
 @pytest.mark.parametrize(("toy", "policy"), CASES)
 def test_toy_reproduces_the_placebo_floors(toy: str, policy: ToyPolicy) -> None:
-    inputs, result = _attribute(toy, policy, placebos=19)
+    inputs, result = _attribute(toy, policy, placebos=19, shakes=19)
     pairs = {
         (item.window.event_id, tenant): count
         for item in result.windows
         for tenant, count in item.eligible_pairs
     }
-    tests = tenant_tests(
-        inputs.jobs,
-        inputs.tenants,
-        tuple(item.window for item in result.windows),
-        result.attributions,
-        result.placebos,
-    )
+    shaken_pairs = {
+        (item.window.event_id, tenant): count
+        for item in result.windows
+        for tenant, count in item.shaken_pairs
+    }
+    plan = tuple(item.window for item in result.windows)
+    tests = tenant_tests(inputs.jobs, inputs.tenants, plan, result.attributions, result.placebos)
+    shaken = {
+        (test.event_id, test.tenant): test
+        for test in shaken_tests(
+            inputs.jobs, inputs.tenants, plan, result.attributions, result.shakes
+        )
+    }
     _assert_rows(
         GOLDEN / toy / policy.label / "floors.csv",
         (
@@ -312,6 +323,12 @@ def test_toy_reproduces_the_placebo_floors(toy: str, policy: ToyPolicy) -> None:
             "floor_gpu_ms",
             "testable",
             "gated_in",
+            "shaken_pairs",
+            "shake_count",
+            "same_sign",
+            "sign_p",
+            "shaken_testable",
+            "shaken_gated_in",
         ),
         [
             (
@@ -322,10 +339,20 @@ def test_toy_reproduces_the_placebo_floors(toy: str, policy: ToyPolicy) -> None:
                 "" if test.floor_gpu_ms is None else str(test.floor_gpu_ms),
                 str(test.testable).lower(),
                 str(test.gated_in).lower(),
+                str(shaken_pairs[(test.event_id, test.tenant)]),
+                str(shaken[(test.event_id, test.tenant)].shake_count),
+                str(shaken[(test.event_id, test.tenant)].same_sign),
+                _text_or_blank(shaken[(test.event_id, test.tenant)].p_value),
+                str(shaken[(test.event_id, test.tenant)].testable).lower(),
+                str(shaken[(test.event_id, test.tenant)].gated_in).lower(),
             )
             for test in tests
         ],
     )
+
+
+def _text_or_blank(value: object) -> str:
+    return "" if value is None else str(value)
 
 
 def test_every_golden_folder_has_a_case() -> None:

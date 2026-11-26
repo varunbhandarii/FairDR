@@ -53,7 +53,10 @@ PLACEBOS = A_PLACEBOS + B_PLACEBOS
 
 
 def _calculator() -> ForkedMetricsCalculator:
-    return ForkedMetricsCalculator(TOY1.jobs, TOY1.tenants, TOY1.events, TOY1.horizon_ms)
+    """The 1 s floor gate, which these Toy 1 placebo statistics test."""
+    return ForkedMetricsCalculator(
+        TOY1.jobs, TOY1.tenants, TOY1.events, TOY1.horizon_ms, gate="floor"
+    )
 
 
 def _evaluate(
@@ -236,7 +239,7 @@ def test_inconsistent_attribution_rows_are_rejected(rows: tuple[AttributionRecor
 def test_metrics_do_not_depend_on_input_order() -> None:
     expected = _evaluate()
     calculator = ForkedMetricsCalculator(
-        TOY1.jobs[::-1], TOY1.tenants[::-1], TOY1.events, TOY1.horizon_ms
+        TOY1.jobs[::-1], TOY1.tenants[::-1], TOY1.events, TOY1.horizon_ms, gate="floor"
     )
     shuffled = calculator.evaluate(
         TOY1_REFERENCE[::-1],
