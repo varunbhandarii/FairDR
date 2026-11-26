@@ -25,6 +25,7 @@ from fairdr.policies.baselines import (
     ThroughputGreedy,
 )
 from fairdr.policies.fairdr import FairDR, FairDRState
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 
 TOPOLOGY = {"tenants": [{"tenant": "A", "quota_gpus": 8, "node_ids": [0]}]}
 
@@ -55,6 +56,10 @@ def test_every_policy_satisfies_the_protocol_and_has_a_config_name() -> None:
     policies.append(horizon_planner)
     horizon_planner_no_forecast: CurtailmentPolicy[GreedyState] = HorizonPlanner(scoring, False)
     policies.append(horizon_planner_no_forecast)
+    least_debt_first: CurtailmentPolicy[FairDRState] = LeastDebtFirst(scoring)
+    policies.append(least_debt_first)
+    water_filling: CurtailmentPolicy[FairDRState] = WaterFilling(scoring)
+    policies.append(water_filling)
     names = [p.name for p in policies]
     assert sorted(names) == sorted(get_args(PolicyName.__value__))
 

@@ -22,15 +22,12 @@ from typing import Any
 
 from fairdr.config import RunConfig, load_config
 from fairdr.core import engine
-from fairdr.core.engine import EngineInputs
 from fairdr.experiments.attribution import run_attribution
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
 from fairdr.experiments.sweep import load_calendar
 from fairdr.metrics.core import TAU_MS, all_charges, isolated_runtime_ms
 from fairdr.metrics.forked import ForkedMetricsCalculator
 from fairdr.metrics.placebo import PLACEBO_K
-from fairdr.policies.api import CurtailmentPolicy
-from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.adapter import HeliosSliceAdapter
 from fairdr.workload.events import reference_power_at
 
@@ -56,8 +53,6 @@ def configured(base: RunConfig, seed: int, policy: str) -> RunConfig:
     raw = base.model_dump()
     raw["root_seed"] = seed
     name, _, option = policy.partition(" ")
-    if name in ("least-debt-first", "water-filling"):
-        name = "fairdr"
     raw["policy"]["name"] = name
     if option.startswith("eta="):
         raw["policy"]["scoring"]["eta"] = option.removeprefix("eta=")
@@ -66,14 +61,6 @@ def configured(base: RunConfig, seed: int, policy: str) -> RunConfig:
     elif option:
         raise ValueError(f"Unknown policy option {option!r}")
     return RunConfig.model_validate(raw)
-
-
-def make_policy(config: RunConfig, policy: str, inputs: EngineInputs) -> CurtailmentPolicy[Any]:
-    if policy == "least-debt-first":
-        return LeastDebtFirst(config.policy.scoring)
-    if policy == "water-filling":
-        return WaterFilling(config.policy.scoring)
-    return build_policy(config, inputs.tenants, config.root_seed, inputs.events)
 
 
 def one_run(task: tuple[str, str, int, str, int]) -> dict[str, Any]:
@@ -100,7 +87,7 @@ def one_run(task: tuple[str, str, int, str, int]) -> dict[str, Any]:
     )
     forked = run_attribution(
         inputs,
-        make_policy(config, policy, inputs),
+        build_policy(config, inputs.tenants, seed, inputs.events),
         placebos=placebos,
         shakes=placebos,
         root_seed=seed,

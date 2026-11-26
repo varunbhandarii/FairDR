@@ -99,12 +99,24 @@ def test_builder_preserves_model_options_for_engine_capability_validation() -> N
         "hypp-decayed",
         "horizon-planner",
         "horizon-planner-no-forecast",
+        "least-debt-first",
+        "water-filling",
     ],
 )
 def test_policy_factory_selects_existing_configured_class(name: str) -> None:
     value = config(policy={"name": name})
     inputs = build_engine_inputs(value, jobs(), ())
     assert build_policy(value, inputs.tenants, value.root_seed, inputs.events).name == name
+
+
+@pytest.mark.parametrize("name", ["least-debt-first", "water-filling"])
+def test_reference_policy_factories_take_the_configured_scoring(name: str) -> None:
+    from fairdr.policies.limits import LeastDebtFirst, WaterFilling
+
+    kind = LeastDebtFirst if name == "least-debt-first" else WaterFilling
+    value = config(policy={"name": name, "scoring": {"eta": "4", "queue_aware": True}})
+    inputs = build_engine_inputs(value, jobs(), ())
+    assert build_policy(value, inputs.tenants, 0, inputs.events) == kind(value.policy.scoring)
 
 
 def test_fixed_priority_factory_draws_tiers_from_the_tenant_tier_stream() -> None:

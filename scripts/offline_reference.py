@@ -6,12 +6,12 @@ sample's seed-0 calendar, optionally with a third evening event. Targets are rec
 on the slice: 25 percent below the slice's zero-event draw just before each start, as the
 sample calendar was calibrated. R1 runs in the default action space (supersets and
 holds), falling back to holds only, supersets only and the irredundant space when an
-instance exceeds the leaf limit. It scores every configurable policy (``PolicyName``, the
-baselines included) and the least-debt-first and water-filling reference policies, and it
-solves R2 with and without
-the resume rule, and with the admission rule added. ``--dispatch`` overrides the base's
-dispatcher; EASY backfill reads the scheduler history file beside the slice, and R2 then
-drops its FIFO-start order. Writes one JSON file per instance and prints a Markdown table.
+instance exceeds the leaf limit. It scores every configurable policy (``PolicyName``: the
+baselines and the least-debt-first and water-filling reference policies included), and it
+solves R2 with and without the resume rule, and with the admission rule added.
+``--dispatch`` overrides the base's dispatcher; EASY backfill reads the scheduler history
+file beside the slice, and R2 then drops its FIFO-start order. Writes one JSON file per
+instance and prints a Markdown table.
 """
 
 import argparse
@@ -43,7 +43,6 @@ from fairdr.offline.search import (
     search,
 )
 from fairdr.policies.api import CurtailmentPolicy
-from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.adapter import HeliosSliceAdapter
 from fairdr.workload.events import reference_power_at, target_from_reference
 
@@ -70,8 +69,6 @@ INSTANCES = (
 SPACES = ((True, True), (False, True), (True, False), (False, False))
 """(supersets, holds) in the order tried: the default first, the irredundant space last."""
 DISPATCHERS: tuple[str, ...] = get_args(EngineConfig.model_fields["dispatch"].annotation)
-REFERENCE_POLICIES = ("least-debt-first", "water-filling")
-"""Policies scored besides the configurable ones; they are not ``PolicyName`` values."""
 
 
 def with_dispatch(base: RunConfig, dispatch: str | None) -> RunConfig:
@@ -128,7 +125,7 @@ def build(
 
 
 def policy_roster(config: RunConfig, inputs: EngineInputs) -> dict[str, CurtailmentPolicy[Any]]:
-    """Every configurable policy, built for this instance's calendar, then the references."""
+    """Every configurable policy, built for this instance's calendar."""
     roster: dict[str, CurtailmentPolicy[Any]] = {}
     for name in get_args(PolicyName.__value__):
         raw = config.model_dump()
@@ -136,8 +133,6 @@ def policy_roster(config: RunConfig, inputs: EngineInputs) -> dict[str, Curtailm
         roster[name] = build_policy(
             RunConfig.model_validate(raw), inputs.tenants, config.root_seed, inputs.events
         )
-    roster["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
-    roster["water-filling"] = WaterFilling(config.policy.scoring)
     return roster
 
 

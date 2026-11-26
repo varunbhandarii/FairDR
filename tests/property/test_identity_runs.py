@@ -22,6 +22,7 @@ from fairdr.model.records import DirectCharge, JobObservation, SimRecords
 from fairdr.policies import baselines
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
 from fairdr.policies.fairdr import FairDR
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.attributes import event_tenant_orders
 from tests.fixtures.toys import MINUTE_MS, toy1, toy2
 
@@ -45,6 +46,8 @@ POLICIES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "hypp-decayed": lambda: baselines.HyPPCumulativeWatts(SCORING, "decay"),
     "horizon-planner": lambda: baselines.HorizonPlanner(SCORING, True, toy2().events),
     "horizon-planner-no-forecast": lambda: baselines.HorizonPlanner(SCORING, False),
+    "least-debt-first": lambda: LeastDebtFirst(SCORING),
+    "water-filling": lambda: WaterFilling(SCORING),
 }
 
 

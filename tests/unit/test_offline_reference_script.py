@@ -87,6 +87,7 @@ BASELINES = (
     "hypp-daily-reset",
     "hypp-decayed",
 )
+REFERENCES = ("least-debt-first", "water-filling")
 
 
 def test_the_roster_scores_every_configurable_policy_and_both_references(
@@ -113,8 +114,10 @@ def test_the_roster_scores_every_configurable_policy_and_both_references(
     event = CurtailmentEvent(1, 600_000, 1_200_000, 1_800_000, 0)
     config, inputs = script.build(base, (event,), tmp_path, script.Instance("ab", ("A", "B"), 1))
     roster = script.policy_roster(config, inputs)
-    assert list(roster) == [*get_args(PolicyName.__value__), *script.REFERENCE_POLICIES]
-    assert set(BASELINES) <= set(roster)
+    assert list(roster) == list(get_args(PolicyName.__value__))
+    assert len(roster) == 17
+    assert set(BASELINES) | set(REFERENCES) <= set(roster)
+    assert all(roster[name].name == name for name in roster)
     rows = script.score_policies(config, inputs, reference_observations(inputs), None)
     assert list(rows) == list(roster)
     for row in rows.values():
