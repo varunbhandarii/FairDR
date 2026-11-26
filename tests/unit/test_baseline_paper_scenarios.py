@@ -1,0 +1,158 @@
+"""Each baseline behaves as its source paper describes, on engine-driven micro-scenarios.
+
+Every expected value is derived by hand before the code runs; the derivations are in the
+comments and in the baseline research notes. Scenarios use ``tests.fixtures.micro``:
+pausing a g-GPU job frees 210 * g W, so each pick's relief and every HyPP key is exact.
+HyPP keys are committed W·min per quota GPU; commitments are stored in W·ms.
+"""
+
+from decimal import Decimal
+
+from fairdr.config import FairDRConfig
+from fairdr.policies.baselines import (
+    AstraeaStyle,
+    HyPPCumulativeWatts,
+    HyPPState,
+    PerEventProportional,
+    RoundRobinBurden,
+    TenantWattTime,
+    ThroughputGreedy,
+)
+from tests.fixtures.micro import MINUTE, a1, a2, c1, c3, h1, h2, h3, run, ti1, victims
+
+CONFIG = FairDRConfig(eta=Decimal(0))
+
+
+def committed_w_min(state: HyPPState) -> dict[str, int]:
+    """Commitments in W·min, checked to be whole minutes."""
+    result: dict[str, int] = {}
+    for row in state.watt_time:
+        assert row.committed_w_ms % MINUTE == 0
+        result[row.tenant] = row.committed_w_ms // MINUTE
+    return result
+
+
+# HyPP (Sun, Ren, Wu, IEEE TCC 8(1), Eq. 8 and Alg. 3): the tenant whose cumulative
+# reduction per budget stays smallest sheds next. Every pick below frees 1,680 W.
+
+
+def test_h1_hypp_currency_is_watt_time_not_event_count() -> None:
+    # Keys per quota GPU after the pick, in W·min:
+    # E1 (H 120): A 201,600/8 = 25,200 = B 25,200, tie to A.
+    # E2 to E5 (H 30): A (201,600 + 50,400)/8 = 31,500 against B 6,300, 12,600, 18,900
+    # and 25,200, so B sheds four times. E6: A 31,500 = B 252,000/8 = 31,500, tie to A.
+    outcome = run(h1(), HyPPCumulativeWatts(CONFIG))
+    assert victims(outcome) == [[1], [2], [2], [2], [2], [1]]
+    assert committed_w_min(outcome.state) == {"A": 252_000, "B": 201_600}
+
+
+def test_h1_round_robin_counts_events_and_throughput_greedy_never_switches() -> None:
+    # Round-robin alternates A, B, A, B, A, B whatever the durations. Throughput-greedy
+    # ranks J1 above J2 at every notice: 1,680 / (H/3,000) > 1,680 / (H/2,000).
+    assert victims(run(h1(), RoundRobinBurden())) == [[1], [2], [1], [2], [1], [2]]
+    assert victims(run(h1(), ThroughputGreedy(CONFIG))) == [[1]] * 6
+
+
+def test_h2_hypp_long_run_shares_follow_quota() -> None:
+    # A has quota 16, B quota 8; each pick commits 1,680 * 60 = 100,800 W·min.
+    # E1: A 6,300 < B 12,600. E2: A 12,600 = B 12,600, tie to A. E3: A 18,900 > B 12,600.
+    # E4: A 18,900 < B 25,200. E5: A 25,200 = B 25,200, tie to A. E6: A 31,500 > B 25,200.
+    # A's greedy-rank maximum is always J1 (service 5,000 over J3's 4,000).
+    outcome = run(h2(), HyPPCumulativeWatts(CONFIG))
+    assert victims(outcome) == [[1], [1], [2], [1], [1], [2]]
+    commitments = committed_w_min(outcome.state)
+    assert commitments == {"A": 403_200, "B": 201_600}
+    assert commitments["A"] // 16 == commitments["B"] // 8 == 25_200
+
+
+def test_h2_round_robin_ignores_quota() -> None:
+    # One turn each; within A, equal relief goes to the lower job ID, J1.
+    assert victims(run(h2(), RoundRobinBurden())) == [[1], [2], [1], [2], [1], [2]]
+
+
+def test_h3_hypp_water_fills_within_an_event_and_corrects_across_events() -> None:
+    # Each 2-GPU pick commits 420 * 60 = 25,200 W·min; keys are per 8 quota GPUs.
+    # E1: A 3,150 = B 3,150 -> A (J1); A 6,300 > B 3,150 -> B (J5); 6,300 = 6,300 -> A (J2).
+    # E2 from A 50,400, B 25,200: A 9,450 > B 6,300 -> B (J5); 9,450 = 9,450 -> A (J1);
+    # A 12,600 > B 9,450 -> B (J6). Both tenants end at 75,600 W·min.
+    outcome = run(h3(), HyPPCumulativeWatts(CONFIG))
+    assert outcome.picks == {1: [1, 5, 2], 2: [5, 1, 6]}
+    assert victims(outcome) == [[1, 2, 5], [1, 5, 6]]
+    assert outcome.state.watt_time == (
+        TenantWattTime("A", 8, 75_600 * MINUTE),
+        TenantWattTime("B", 8, 75_600 * MINUTE),
+    )
+
+
+# Carbon Responder CR2 (arXiv 2311.08589, Eq. 4) as adapted: each event's need is split by
+# current draw (HyPP's PropR2), with no memory across events. C1 needs R = 1,680 W.
+
+
+def test_c1_proportional_splits_by_draw_not_quota() -> None:
+    # Draws: A 16 * 240 = 3,840 W, B 8 * 240 = 1,920 W; shares 1,120 and 560 W.
+    # A, the larger draw, goes first: J1, J2, J3 free 1,260 >= 1,120, carry 140.
+    # B owes 560 - 140 = 420: J9 frees exactly 420. The projection reaches 4,320 = target.
+    outcome = run(c1(), PerEventProportional(CONFIG))
+    assert victims(outcome) == [[1, 2, 3, 9]]
+
+
+def test_c1_hypp_water_fills_by_quota_instead() -> None:
+    # Equal quotas of 16: picks alternate A (tie), B, A (tie), B; 2 jobs each.
+    outcome = run(c1(), HyPPCumulativeWatts(CONFIG))
+    assert outcome.picks == {1: [1, 9, 2, 10]}
+
+
+def test_c2_proportional_repeats_its_split_regardless_of_the_first_event() -> None:
+    # Nothing carries over: at E2 every job runs again and the split is C1's.
+    outcome = run(c1(events=2), PerEventProportional(CONFIG))
+    assert victims(outcome) == [[1, 2, 3, 9], [1, 2, 3, 9]]
+
+
+def test_c3_byte_order_ties_put_every_equal_draw_event_on_the_same_tenant() -> None:
+    # Regression record of the byte-order tie: equal draws of 1,920 W, shares 420 W each.
+    # A goes first and its single gang frees 1,680 W; the carry of 1,260 covers B. Every
+    # event lands on A, an artifact of indivisible gangs, not of memorylessness.
+    outcome = run(c3(), PerEventProportional(CONFIG))
+    assert victims(outcome) == [[1], [1], [1]]
+
+
+def test_c3_hypp_alternates_on_the_same_instance() -> None:
+    # E1 tie to A; E2 A 25,200 > B 12,600; E3 tie to A.
+    assert victims(run(c3(), HyPPCumulativeWatts(CONFIG))) == [[1], [2], [1]]
+
+
+# Astraea (Ye et al., TPDS 33(11), Eq. 12 with the Eq. 16 quota share; Alg. 1 Phase 1):
+# the most-served tenant, by attained GPU time per quota projected to the event's end, sheds.
+
+
+def test_a1_most_served_tenant_sheds_again_although_it_bore_the_last_event() -> None:
+    # E0 (30 to 90): only J1 runs; every policy pauses it. At E1's notice (150, end 220):
+    # A_A = 8 * (30 + 60) = 720 GPU-min, A_B = 8 * 50 = 400.
+    # rho_A = (720 + 8 * 70) / (8 * 220) = 8/11 > rho_B = (400 + 560) / 1,760 = 6/11.
+    assert victims(run(a1(), AstraeaStyle())) == [[1], [1]]
+
+
+def test_a1_burden_currencies_switch_to_b_instead() -> None:
+    # HyPP: A committed 1,680 * 60 = 100,800 W·min, so A 25,200 > B 12,600.
+    # Throughput-greedy: J2's rank 1,680 / (60/1,500) beats J1's 1,680 / (60/1,000).
+    # Round-robin: E0 was A's turn, E1 is B's.
+    for policy in (HyPPCumulativeWatts(CONFIG), ThroughputGreedy(CONFIG), RoundRobinBurden()):
+        assert victims(run(a1(), policy)) == [[1], [2]], policy.name
+
+
+def test_a2_within_the_tenant_the_job_with_most_attained_service_yields() -> None:
+    # Tiresias's continuous 2D-LAS key (Pseudocode 1, line 3): J1 1 * 150 = 150 GPU-min,
+    # J3 4 * 50 = 200 GPU-min, so J3 yields although J1 alone would cover the 210 W.
+    # Astraea's own job fairness (Eq. 15, Alg. 2) would pick J1: it ran its whole life
+    # (rho_job 1) while J3 queued for 100 of its 150 minutes (rho_job below one half).
+    outcome = run(a2(), AstraeaStyle())
+    assert victims(outcome) == [[3]]
+
+
+def test_ti1_continuous_las_sheds_the_most_attained_gang_until_attainment_crosses() -> None:
+    # Equal quotas and one gang each, so Astraea-style's tenant ratio orders tenants by
+    # attained service, which is continuous 2D-LAS. Attained GPU-min at the notices
+    # (J1, J2): 2,320/720, 3,440/2,320, 4,560/3,920, 5,680/5,520, then 6,800/7,120.
+    # Discretized Tiresias would put both in its second queue and preempt the later start,
+    # J2, at every event.
+    assert victims(run(ti1(), AstraeaStyle())) == [[1], [1], [1], [1], [2]]
