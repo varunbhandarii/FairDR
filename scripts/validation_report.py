@@ -566,9 +566,11 @@ def run_tasks(tasks: Sequence[Task], workers: int, log: Callable[[str], None]) -
 def compare(
     label: str, base: Sequence[Outcome], other: Sequence[Outcome], tau: int = BASE_TAU_MS
 ) -> dict[str, Any]:
+    """Rank and sign stability of ``other`` (scored at ``tau``) against the base runs
+    scored at the base tau."""
     row: dict[str, Any] = {"variant": label}
     for metric in ("m1", "m2"):
-        before, after = ranking(base, metric, tau), ranking(other, metric, tau)
+        before, after = ranking(base, metric, BASE_TAU_MS), ranking(other, metric, tau)
         names = [n for n in POLICIES if n in before and n in after]
         row[f"{metric}_tau_b"] = kendall_tau_b(
             [before[n] for n in names], [after[n] for n in names]
