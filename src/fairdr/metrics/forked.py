@@ -29,6 +29,7 @@ from fairdr.metrics.placebo import (
     GATES,
     PLACEBO_K,
     DoseTest,
+    Gating,
     PooledRank,
     ShakenTest,
     TenantTest,
@@ -38,6 +39,7 @@ from fairdr.metrics.placebo import (
     pooled_ranks,
     shaken_tests,
     tenant_tests,
+    ungated_pairs,
 )
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import JobObservation, SimRecords
@@ -79,7 +81,8 @@ class ForkedMetricsCalculator:
         shakes: Sequence[ShakeRecord] = (),
         dose_placebos: Sequence[DosePlaceboRecord] = (),
     ) -> ForkedMetrics:
-        """Gate with ``self.gate``: ``shaken`` (default), ``floor`` or ``dose``.
+        """Gate with ``self.gate``: ``shaken`` (default), ``floor``, ``dose`` or ``none``,
+        which gates every pair in (``A* = A + R``).
 
         All three tests are reported whatever the gate.
         """
@@ -105,10 +108,11 @@ class ForkedMetricsCalculator:
         tests = tenant_tests(self.jobs, self.tenants, plan, attributions, placebos, k=self.k)
         shaken = shaken_tests(self.jobs, self.tenants, plan, attributions, shakes)
         dose = dose_tests(self.jobs, self.tenants, plan, attributions, dose_placebos, k=self.k)
-        gating: tuple[TenantTest, ...] | tuple[ShakenTest, ...] | tuple[DoseTest, ...] = {
+        gating: tuple[Gating, ...] = {
             "shaken": shaken,
             "floor": tests,
             "dose": dose,
+            "none": ungated_pairs(tests),
         }[self.gate]
         run = run_metrics(
             self.jobs,

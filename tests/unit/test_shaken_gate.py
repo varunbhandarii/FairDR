@@ -100,6 +100,42 @@ def test_the_calculator_gates_with_the_shaken_test_by_default() -> None:
         )
 
 
+def test_the_gate_none_gates_every_pair_in_without_a_test() -> None:
+    calculator = ForkedMetricsCalculator(
+        TOY1.jobs, TOY1.tenants, TOY1.events, TOY1.horizon_ms, gate="none"
+    )
+    # Without shakes or placebos G = 1 still, so J4 keeps its 3 min of indirect harm: 49/40.
+    bare = calculator.evaluate(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, ())
+    assert (bare.gate, bare.run.tenant_slowdown["B"], bare.gated_out_share) == (
+        "none",
+        Fraction(49, 40),
+        0,
+    )
+    # Shakes that gate B's harm in make the shaken gate agree exactly; the tests are
+    # reported unchanged whatever the gate.
+    shakes = _shakes("B", 3, [1_440_000] * 13)
+    shaken = replace(calculator, gate="shaken").evaluate(
+        TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS, shakes
+    )
+    ungated = calculator.evaluate(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS, shakes)
+    assert all(test.gated_in for test in shaken.shaken if test.indirect_gpu_ms)
+    assert ungated.run == shaken.run
+    assert (ungated.tests, ungated.shaken, ungated.dose) == (
+        shaken.tests,
+        shaken.shaken,
+        shaken.dose,
+    )
+    # Shakes that do not gate it in leave the shaken gate below the ungated headline.
+    split = _shakes("B", 3, [1_440_000] * 7 + [-1_440_000] * 6)
+    assert replace(calculator, gate="shaken").evaluate(
+        TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS, split
+    ).run.tenant_slowdown["B"] == Fraction(47, 40)
+    assert (
+        calculator.evaluate(TOY1_REFERENCE, TOY1_LOG, TOY1_OBSERVED, ROWS, PLACEBOS, split).run
+        == ungated.run
+    )
+
+
 def test_input_shaking_moves_only_window_arrivals_and_gates_toy1() -> None:
     from dataclasses import replace as swap
 

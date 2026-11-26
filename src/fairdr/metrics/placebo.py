@@ -30,6 +30,10 @@ offset grid, and must end by the window end; the floor test above applies to the
 unchanged. Gating on it (``gate = dose``) also removes real harm, so it is never the
 default.
 
+``gate = none`` tests nothing and gates every pair in: ``G = 1``, so ``A* = A + R``. It is
+the headline of runs exported with the counterfactual branch only, without shakes or
+placebos, which no test could gate in.
+
 Direct harm and the residual are never gated: ``A*(j,e) = Ddir + R + G(u,e) * I``.
 """
 
@@ -58,8 +62,9 @@ SIGN_LEVEL = Fraction(1, 20)
 """Two-sided level of the shaken-pair sign test."""
 INPUT_SHAKE = -1
 """``held_job_id`` of an input shake (arrival jitter), which holds no job."""
-GATES = ("shaken", "floor", "dose")
-"""The shaken-pair gate (default), the 1 s placebo floor gate and the dose-matched floor."""
+GATES = ("shaken", "floor", "dose", "none")
+"""The shaken-pair gate (default), the 1 s placebo floor gate, the dose-matched floor and
+no gate (every indirect harm gated in)."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,10 +324,31 @@ def dose_tests(
     return tuple(result)
 
 
+@dataclass(frozen=True, slots=True)
+class UngatedPair:
+    """One tenant's indirect harm at one event under ``gate = none``: never tested, always
+    gated in."""
+
+    event_id: int
+    tenant: str
+    indirect_gpu_ms: int
+    testable: bool = False
+    gated_in: bool = True
+
+
+def ungated_pairs(tests: Iterable[TenantTest]) -> tuple[UngatedPair, ...]:
+    """Every (event, tenant) pair of the floor tests, gated in without a test."""
+    return tuple(UngatedPair(test.event_id, test.tenant, test.indirect_gpu_ms) for test in tests)
+
+
+type Gating = TenantTest | ShakenTest | DoseTest | UngatedPair
+"""The per-pair outcome a gate gives: ``gated_in`` is ``G(u,e)``."""
+
+
 def gated_delay_ms(
     jobs: Sequence[JobSpec],
     attributions: Iterable[AttributionRecord],
-    tests: Iterable["TenantTest | ShakenTest | DoseTest"],
+    tests: Iterable[Gating],
 ) -> dict[int, int]:
     """Per job, ``sum over e of A*(j,e) = Ddir + R + G(u,e) * I``; 0 without rows."""
     specs = _jobs(jobs)
@@ -376,7 +402,7 @@ def pooled_ranks(tests: Sequence[TenantTest]) -> tuple[PooledRank, ...]:
     return tuple(result)
 
 
-def gated_out_share(tests: Sequence["TenantTest | ShakenTest | DoseTest"]) -> Fraction | None:
+def gated_out_share(tests: Sequence[Gating]) -> Fraction | None:
     """The share of (tenant, event) pairs with nonzero indirect harm that were gated out."""
     harmed = [test for test in tests if test.indirect_gpu_ms != 0]
     if not harmed:
