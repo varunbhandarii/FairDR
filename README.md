@@ -101,8 +101,9 @@ the sample matrix and its calendars from `data/interim` and writes JSON:
 uv run python -m scripts.validation_report --seeds 5 --workers 4 --out data/results/validation
 ```
 
-`--dispatch easy` selects EASY backfill for the engine and the independent dispatcher
-once the engine supports it.
+`--dispatch easy` runs every section with EASY backfill and user-history scheduler
+estimates; the slices then need their `.scheduler.csv` history files, written by
+`scripts/materialize_helios.py`. The exact tests run under both dispatchers.
 
 ## Configuration
 

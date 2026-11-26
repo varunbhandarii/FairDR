@@ -42,6 +42,7 @@ from fairdr.policies.baselines import FixedPriority, TenantTier
 from fairdr.policies.fairdr import FairDR, FairDRState, TenantDebt
 from fairdr.workload.attributes import tenant_tiers
 from tests.validation.scenarios import (
+    DISPATCHES,
     GPUS_PER_NODE,
     HOUR,
     POLICIES,
@@ -50,6 +51,7 @@ from tests.validation.scenarios import (
     Shape,
     instances,
     policy,
+    with_dispatch,
 )
 
 FULL = Shape(periodic=True, drain=True)
@@ -79,6 +81,7 @@ def _times(inputs: EngineInputs, k: int) -> EngineInputs:
             ckpt_interval_ms=None if job.ckpt_interval_ms is None else job.ckpt_interval_ms * k,
             ckpt_stall_ms=job.ckpt_stall_ms * k,
             restore_ms=job.restore_ms * k,
+            scheduler_estimate_ms=_scale(job.scheduler_estimate_ms, k),
         )
         for job in inputs.jobs
     )
@@ -141,9 +144,11 @@ def _observation_times(observation: JobObservation, k: int) -> JobObservation:
     )
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(FULL), k=st.sampled_from((2, 5, 10)))
-def test_integer_time_scaling(inputs: EngineInputs, name: str, k: int) -> None:
+def test_integer_time_scaling(inputs: EngineInputs, name: str, k: int, dispatch: str) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     scaled = _times(inputs, k)
     log, observed, energy = _run(inputs, policy(name, inputs))
     log_k, observed_k, energy_k = _run(scaled, policy(name, scaled, _scoring_times(SCORING, k)))
@@ -236,9 +241,11 @@ def _violation_watts(violation: CapViolation, k: int) -> CapViolation:
     )
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(replace(FULL, permille_step=10)), k=st.sampled_from((2, 3, 7)))
-def test_integer_power_scaling(inputs: EngineInputs, name: str, k: int) -> None:
+def test_integer_power_scaling(inputs: EngineInputs, name: str, k: int, dispatch: str) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     scaled = _watts(inputs, k)
     log, observed, energy = _run(inputs, policy(name, inputs))
     log_k, observed_k, energy_k = _run(scaled, policy(name, scaled))
@@ -281,9 +288,13 @@ def _renamed_policy(name: str, inputs: EngineInputs) -> object:
     return FixedPriority(tuple(TenantTier(RENAMES[t.tenant], t.tier) for t in tiers))
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(FULL))
-def test_relabeling_tenants_in_byte_order_changes_nothing(inputs: EngineInputs, name: str) -> None:
+def test_relabeling_tenants_in_byte_order_changes_nothing(
+    inputs: EngineInputs, name: str, dispatch: str
+) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     log, observed, energy = _run(inputs, policy(name, inputs))
     renamed = _relabel(inputs)
     log_r, observed_r, energy_r = _run(renamed, _renamed_policy(name, inputs))
@@ -332,9 +343,13 @@ def _with_empty_tenant(inputs: EngineInputs) -> tuple[EngineInputs, int]:
 EMPTY_INVARIANT = tuple(POLICIES)
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", EMPTY_INVARIANT)
 @given(inputs=instances(Shape(periodic=True)))
-def test_an_empty_tenant_changes_nothing_at_eta_zero(inputs: EngineInputs, name: str) -> None:
+def test_an_empty_tenant_changes_nothing_at_eta_zero(
+    inputs: EngineInputs, name: str, dispatch: str
+) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     log, observed, energy = _run(inputs, policy(name, inputs, SCORING_ETA_0))
     wider, idle = _with_empty_tenant(inputs)
     chosen = policy(name, wider, SCORING_ETA_0)

@@ -24,6 +24,7 @@ from fairdr.model.records import JobState, NodeSpec, Perturbation, TransitionKin
 from fairdr.policies.api import Pause
 from tests.fixtures.engine_cases import Scripted
 from tests.validation.scenarios import (
+    DISPATCHES,
     GPUS_PER_NODE,
     HOUR,
     MINUTE,
@@ -32,6 +33,7 @@ from tests.validation.scenarios import (
     Shape,
     instances,
     policy,
+    with_dispatch,
 )
 
 NOTICES = (0, 1_000, MINUTE, 3 * MINUTE, 10 * MINUTE, 30 * MINUTE, HOUR, 2 * HOUR)
@@ -119,11 +121,13 @@ def _order(sim: engine.Sim, after: int) -> list[tuple[object, ...]]:
     ]
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(Shape(periodic=True)), data=st.data())
 def test_hold_effect_is_linear_while_the_order_of_changes_is_unchanged(
-    inputs: EngineInputs, name: str, data: st.DataObject
+    inputs: EngineInputs, name: str, data: st.DataObject, dispatch: str
 ) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     chosen = data.draw(st.sampled_from(inputs.events))
     later = [e.notice_ms for e in inputs.events if e.notice_ms > chosen.notice_ms]
     end = min([*later, chosen.end_ms + 6 * HOUR, inputs.horizon_ms])

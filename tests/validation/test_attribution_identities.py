@@ -28,6 +28,7 @@ from fairdr.metrics.core import all_charges, global_delay
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import JobState, NodeSpec, TransitionReason
 from tests.validation.scenarios import (
+    DISPATCHES,
     GPUS_PER_NODE,
     HOUR,
     MINUTE,
@@ -40,6 +41,7 @@ from tests.validation.scenarios import (
     rollback_ms,
     state_spans,
     time_in,
+    with_dispatch,
 )
 
 UNCONGESTED = Shape(tenant_gpu_cap=GPUS_PER_NODE)
@@ -60,22 +62,28 @@ def _quiet(inputs: EngineInputs) -> EngineInputs:
     return replace(inputs, jobs=tuple(sorted(jobs, key=lambda job: (job.submit_ms, job.job_id))))
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(UNCONGESTED).map(_quiet))
-def test_uncongested_cluster_has_no_indirect_delay(inputs: EngineInputs, name: str) -> None:
+def test_uncongested_cluster_has_no_indirect_delay(
+    inputs: EngineInputs, name: str, dispatch: str
+) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     result = run_attribution(inputs, policy(name, inputs))
     for record in result.attributions:
         assert record.indirect_ms == 0, record
         assert record.attributed_ms == record.direct_ms
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(UNCONGESTED))
 def test_uncongested_indirect_delay_is_the_wait_behind_a_deferred_queue_head(
-    inputs: EngineInputs, name: str
+    inputs: EngineInputs, name: str, dispatch: str
 ) -> None:
     """With arrivals during an event, the engine defers and charges only a tenant's FIFO
     head; jobs behind it wait QUEUED and uncharged. That wait is the whole indirect delay."""
+    inputs = with_dispatch(inputs, dispatch)
     result = run_attribution(inputs, policy(name, inputs))
     sim = engine.create_sim(inputs, policy(name, inputs))
     tenant_of = {job.job_id: job.tenant for job in inputs.jobs}
@@ -194,11 +202,13 @@ def _periodic_stall_ms(sim: engine.Sim, start_ms: int, end_ms: int) -> int:
     return total
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=single_jobs(periodic=False))
 def test_single_job_delay_is_its_pause_stall_restore_and_rollback(
-    inputs: EngineInputs, name: str
+    inputs: EngineInputs, name: str, dispatch: str
 ) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     result = run_attribution(inputs, policy(name, inputs), window_ms=inputs.horizon_ms)
     charges = all_charges(result.records, result.observations)
     (row,) = result.attributions
@@ -210,11 +220,13 @@ def test_single_job_delay_is_its_pause_stall_restore_and_rollback(
     assert row.indirect_ms == 0
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", ["fairdr", "throughput-greedy", "round-robin-burden"])
 @given(inputs=single_jobs(periodic=True))
 def test_single_job_with_periodic_checkpoints_adds_the_change_in_periodic_stall(
-    inputs: EngineInputs, name: str
+    inputs: EngineInputs, name: str, dispatch: str
 ) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     result = run_attribution(inputs, policy(name, inputs), window_ms=inputs.horizon_ms)
     (row,) = result.attributions
     (event,) = inputs.events
@@ -234,11 +246,13 @@ def test_single_job_with_periodic_checkpoints_adds_the_change_in_periodic_stall(
 TIMES = (HOUR, 3 * HOUR, 6 * HOUR, 12 * HOUR)
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(Shape(periodic=True, drain=True)), data=st.data())
 def test_waiting_mass_identity_at_several_cut_offs(
-    inputs: EngineInputs, name: str, data: st.DataObject
+    inputs: EngineInputs, name: str, data: st.DataObject, dispatch: str
 ) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     event = data.draw(st.sampled_from(inputs.events))
     later = [e.notice_ms for e in inputs.events if e.notice_ms > event.notice_ms]
     last = min([*later, inputs.horizon_ms])
@@ -286,11 +300,13 @@ def test_waiting_mass_identity_at_several_cut_offs(
             assert attributed == mass, (tenant.tenant, offset)
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(Shape(periodic=True, drain=True, events=(1, 1))))
 def test_one_event_window_to_the_horizon_equals_the_global_difference(
-    inputs: EngineInputs, name: str
+    inputs: EngineInputs, name: str, dispatch: str
 ) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     result = run_attribution(inputs, policy(name, inputs), window_ms=inputs.horizon_ms)
     (item,) = result.windows
     assert item.window.end_ms == inputs.horizon_ms

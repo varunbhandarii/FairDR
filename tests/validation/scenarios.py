@@ -64,6 +64,9 @@ POLICIES: dict[str, PolicyFactory] = {
 """Every principled policy on the sweep grid, built from the scenario's tenants."""
 
 
+DISPATCHES = ("fifo", "easy")
+
+
 def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING) -> Any:
     return POLICIES[name](inputs.tenants, scoring)
 
@@ -83,7 +86,10 @@ def full_draw_w(inputs: EngineInputs) -> int:
 class Shape:
     """Instance options. ``tenant_gpu_cap`` bounds each tenant's total job GPUs (a value
     of at most one node's GPUs makes the cluster uncongested); ``periodic`` enables
-    periodic checkpoints; ``events`` is the inclusive range of event counts."""
+    periodic checkpoints; ``events`` is the inclusive range of event counts; ``dispatch``
+    is the engine's dispatcher. Jobs carry scheduler estimates from 1 minute to 5 hours,
+    often below their service so they overrun, and with ``limit_estimates`` sometimes
+    none (the 14-day limit)."""
 
     tenants: tuple[tuple[str, int], ...] = (("A", 2), ("B", 1), ("C", 1))
     max_jobs: int = 10
@@ -93,6 +99,8 @@ class Shape:
     drain: bool = False
     events: tuple[int, int] = (1, 2)
     permille_step: int = 1
+    dispatch: str = "fifo"
+    limit_estimates: bool = True
 
 
 @st.composite
@@ -121,6 +129,9 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
         service = draw(st.integers(1, 240)) * MINUTE + draw(st.integers(0, 59)) * 1_000
         interval = draw(st.sampled_from((20, 30, 45))) * MINUTE if shape.periodic else None
         permille = draw(st.integers(70, 100)) * 10 if shape.permille_step == 10 else None
+        estimate = draw(st.integers(1, 300)) * MINUTE + draw(st.integers(0, 59_999))
+        if shape.limit_estimates and draw(st.integers(0, 3)) == 0:
+            estimate = None
         jobs.append(
             JobSpec(
                 job_id=job_id,
@@ -136,6 +147,7 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
                 restore_ms=draw(st.sampled_from((0, 40_000, 60_000))),
                 active_power_frac_permille=permille or draw(st.integers(700, 870)),
                 priority_tier=0,
+                scheduler_estimate_ms=estimate,
             )
         )
     if not jobs:
@@ -148,6 +160,7 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
         (),
         0,
         20 * HOUR,
+        "easy" if shape.dispatch == "easy" else "fifo",
     )
     floor, full = idle_floor_w(inputs), full_draw_w(inputs)
     events: list[CurtailmentEvent] = []
@@ -228,3 +241,10 @@ def run(inputs: EngineInputs, name: str, t_ms: int | None = None, **kwargs: Any)
     """A fresh run of the named policy, advanced to ``t_ms`` (the horizon by default)."""
     sim = engine.create_sim(inputs, policy(name, inputs, **kwargs))
     return engine.run_until(sim, inputs.horizon_ms if t_ms is None else t_ms)
+
+
+def with_dispatch(inputs: EngineInputs, dispatch: str) -> EngineInputs:
+    """The same instance under the named dispatcher."""
+    if dispatch not in DISPATCHES:
+        raise ValueError(f"Unknown dispatch {dispatch!r}")
+    return replace(inputs, dispatch="easy" if dispatch == "easy" else "fifo")
