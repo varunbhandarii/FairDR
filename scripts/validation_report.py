@@ -6,19 +6,22 @@ Sections (the exact tests live under tests/validation):
    zero-event starts and finishes on the two-day sample and the full window.
 2. Common random numbers: within-seed correlation of the policies' M1 and M2 across the
    sample matrix, and Var(d) against Var(A) + Var(B) for every policy pair.
-3. Random victim against the principled policies: skipped until that baseline is merged.
+3. Random victim against the other policies: per policy, the share of seeds in which it
+   does better, equally or worse than the random-victim floor on M1 and M2.
 4. Input shaking: +-1 to 5 min on 10 percent of new arrivals, one shake per seed.
 5. Arrival feedback: a user's next submission, when it followed the previous job's
    completion, is delayed by that job's extra delay, and the user's later jobs move with it;
-   the shifts are iterated until they reproduce themselves.
+   the shifts are iterated with damping 0.5 (each round moves halfway to the shifts the
+   previous round's delays imply) for up to 10 rounds, and convergence is reported.
 6. Sensitivity of the policy ranking (Kendall tau-b) to tau, signal-checkpoint stall,
    restore, host power and bare idle draw; power variants recalibrate their targets.
 7. Hold linearity anomalies on the sample (exact test 13, counted on real windows).
 
 Runs use the sample matrix's base configuration and calendars; M1 and M2 come from the
 ungated attributed delay (Ddir + R + I summed over events), so they need no placebos.
-``--dispatch easy`` selects EASY backfill for both the engine and the independent
-dispatcher once the engine supports it.
+``--dispatch easy`` runs every section with EASY backfill (``engine.dispatch: easy``) and
+user-history scheduler estimates, which need each slice's ``.scheduler.csv`` history file;
+the independent dispatcher replays the same rule.
 """
 
 import argparse
@@ -45,7 +48,8 @@ from fairdr.metrics.core import global_delay, run_metrics
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobState, Perturbation, TransitionKind
 from fairdr.rng import DrawKey, uniform_int
-from fairdr.workload.adapter import FIRST_NEW_ARRIVAL_MS, HeliosSliceAdapter
+from fairdr.workload.adapter import HeliosSliceAdapter
+from fairdr.workload.api import FIRST_NEW_ARRIVAL_MS
 from fairdr.workload.events import reference_power_at
 from tests.validation.dispatcher import DISPATCH, replay
 
@@ -64,7 +68,17 @@ POLICIES = (
     "astraea-style",
     "fixed-priority",
     "round-robin-burden",
+    "equal-cap",
+    "random-victim",
+    "themis-style",
+    "hypp-no-memory",
+    "hypp-daily-reset",
+    "hypp-decayed",
+    "horizon-planner",
+    "horizon-planner-no-forecast",
 )
+"""Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR."""
+FLOOR = "random-victim"
 TAUS_MS = (5_000, 10_000, 60_000)
 BASE_TAU_MS = 10_000
 DEPTH_PERMILLE = 250
@@ -74,10 +88,20 @@ MINUTE = 60_000
 # ------------------------------------------------------------------------------- inputs
 
 
-def sample_config(seed: int, policy: str, overrides: dict[str, dict[str, Any]]) -> RunConfig:
+def with_dispatch(config: RunConfig, dispatch: str) -> RunConfig:
+    """The run under the dispatcher being checked, whatever the scenario configures."""
+    raw = config.model_dump()
+    raw["engine"] = {**raw["engine"], "dispatch": dispatch}
+    return RunConfig.model_validate(raw)
+
+
+def sample_config(
+    seed: int, policy: str, overrides: dict[str, dict[str, Any]], dispatch: str = "fifo"
+) -> RunConfig:
     raw = json.loads(SAMPLE.read_text(encoding="utf-8"))["base"]
     raw["root_seed"] = seed
     raw["policy"] = {**raw["policy"], "name": policy}
+    raw["engine"] = {**raw.get("engine", {}), "dispatch": dispatch}
     for section, values in overrides.items():
         raw[section] = {**raw[section], **values}
     return RunConfig.model_validate(raw)
@@ -173,6 +197,7 @@ class Task:
     recalibrate: bool = False
     shake: bool = False
     shifts: dict[int, int] = field(default_factory=dict)  # arrival feedback, by job ID
+    dispatch: str = "fifo"
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,7 +217,7 @@ class Outcome:
 
 def evaluate(task: Task) -> Outcome:
     started = time.perf_counter()
-    config = sample_config(task.seed, task.policy, task.overrides)
+    config = sample_config(task.seed, task.policy, task.overrides, task.dispatch)
     jobs = load_jobs(config)
     if task.shake:
         jobs = shake(jobs, task.seed, config.horizon_ms)
@@ -302,12 +327,60 @@ def signs(outcomes: Sequence[Outcome], metric: str, tau: int) -> dict[tuple[str,
     return result
 
 
+def random_victim(outcomes: Sequence[Outcome]) -> list[dict[str, Any]]:
+    """Each policy against the random-victim floor, seed by seed, at tau = 10 s."""
+    value = {
+        (metric, o.policy, o.seed): Fraction(getattr(o, metric)[BASE_TAU_MS])
+        for o in outcomes
+        for metric in ("m1", "m2")
+    }
+    seeds = sorted({o.seed for o in outcomes if o.policy == FLOOR})
+    rows = []
+    for name in POLICIES:
+        if name == FLOOR:
+            continue
+        row: dict[str, Any] = {"policy": name}
+        for metric in ("m1", "m2"):
+            shared = [s for s in seeds if (metric, name, s) in value]
+            gaps = [value[(metric, name, s)] - value[(metric, FLOOR, s)] for s in shared]
+            row[f"{metric}_better"] = sum(gap < 0 for gap in gaps)
+            row[f"{metric}_equal"] = sum(gap == 0 for gap in gaps)
+            row[f"{metric}_worse"] = sum(gap > 0 for gap in gaps)
+            row[f"{metric}_mean_gap"] = float(mean_fraction(gaps)) if gaps else math.nan
+        rows.append(row)
+    return rows
+
+
 def crn(matrix: Path) -> list[dict[str, Any]]:
+    """Common random numbers on the sample matrix's gated M1 and M2 (FIFO, 30 seeds)."""
     rows = list(csv.DictReader(matrix.open(encoding="utf-8", newline="")))
+    return crn_table(
+        {
+            metric: {(r["policy"], int(r["seed"])): float(Fraction(r[metric])) for r in rows}
+            for metric in ("M1", "M2")
+        }
+    )
+
+
+def crn_outcomes(outcomes: Sequence[Outcome]) -> list[dict[str, Any]]:
+    """The same on this run's own base outcomes (ungated, at tau = 10 s)."""
+    return crn_table(
+        {
+            label: {
+                (o.policy, o.seed): float(Fraction(getattr(o, metric)[BASE_TAU_MS]))
+                for o in outcomes
+            }
+            for label, metric in (("M1", "m1"), ("M2", "m2"))
+        }
+    )
+
+
+def crn_table(values: dict[str, dict[tuple[str, int], float]]) -> list[dict[str, Any]]:
     table: list[dict[str, Any]] = []
-    for metric in ("M1", "M2"):
-        value = {(r["policy"], int(r["seed"])): float(Fraction(r[metric])) for r in rows}
+    for metric, value in values.items():
         seeds = sorted({seed for _, seed in value})
+        if len(seeds) < 2:
+            continue  # a variance needs two seeds
         for a, b in combinations(POLICIES, 2):
             if not all((p, s) in value for p in (a, b) for s in seeds):
                 continue
@@ -335,13 +408,10 @@ def crn(matrix: Path) -> list[dict[str, Any]]:
 
 def dispatcher_check(dispatch: str) -> list[dict[str, Any]]:
     rows = []
-    for label, configured in (
-        ("sample", sample_config(0, "throughput-greedy", {})),
-        ("full window", load_config(FULL)),
+    for label, config in (
+        ("sample", sample_config(0, "throughput-greedy", {}, dispatch)),
+        ("full window", with_dispatch(load_config(FULL), dispatch)),
     ):
-        # The engine runs the dispatcher under test, whatever the scenario configures.
-        engine_config = configured.engine.model_copy(update={"dispatch": dispatch})
-        config = configured.model_copy(update={"engine": engine_config})
         started = time.perf_counter()
         jobs = load_jobs(config)
         inputs = build_engine_inputs(config, jobs, ())
@@ -392,10 +462,12 @@ def _completions(branch: engine.Sim, specs: dict[int, JobSpec], end: int) -> dic
     }
 
 
-def hold_anomalies(seed: int, policy: str, holds: Sequence[int]) -> dict[str, Any]:
+def hold_anomalies(
+    seed: int, policy: str, holds: Sequence[int], dispatch: str = "fifo"
+) -> dict[str, Any]:
     """Exact test 13 on the sample: for every job running at each event's notice, the
     unheld, h and 2h counterfactual forks; linear when their change order matches."""
-    config = sample_config(seed, policy, {})
+    config = sample_config(seed, policy, {}, dispatch)
     jobs = load_jobs(config)
     inputs = build_engine_inputs(config, jobs, calendar(seed))
     specs = {job.job_id: job for job in inputs.jobs}
@@ -404,7 +476,8 @@ def hold_anomalies(seed: int, policy: str, holds: Sequence[int]) -> dict[str, An
         "order_changed": 0,
         "linear_when_unchanged": 0,
         "nonlinear": 0,
-        "bound_violations": 0,
+        "bound_violations_order_changed": 0,
+        "bound_violations_order_unchanged": 0,
     }
     sim = engine.create_sim(inputs, build_policy(config, inputs.tenants, seed, inputs.events))
     ordered = sorted(inputs.events, key=lambda e: e.notice_ms)
@@ -452,14 +525,16 @@ def hold_anomalies(seed: int, policy: str, holds: Sequence[int]) -> dict[str, An
                     )
                     orders.append(_changes(branch, prefix))
                 counts["pairs"] += 1
-                if not base_order == orders[0] == orders[1]:
+                unchanged = base_order == orders[0] == orders[1]
+                if not unchanged:
                     counts["order_changed"] += 1
                 elif stats[1] == 2 * stats[0]:
                     counts["linear_when_unchanged"] += 1
                 else:
                     counts["nonlinear"] += 1
                 if abs(stats[0]) > hold * exposed:
-                    counts["bound_violations"] += 1
+                    label = "unchanged" if unchanged else "changed"
+                    counts[f"bound_violations_order_{label}"] += 1
     return {"seed": seed, "policy": policy, "holds_ms": list(holds), **counts}
 
 
@@ -492,9 +567,11 @@ def run_tasks(tasks: Sequence[Task], workers: int, log: Callable[[str], None]) -
 def compare(
     label: str, base: Sequence[Outcome], other: Sequence[Outcome], tau: int = BASE_TAU_MS
 ) -> dict[str, Any]:
+    """Rank and sign stability of ``other`` (scored at ``tau``) against the base runs
+    scored at the base tau."""
     row: dict[str, Any] = {"variant": label}
     for metric in ("m1", "m2"):
-        before, after = ranking(base, metric, tau), ranking(other, metric, tau)
+        before, after = ranking(base, metric, BASE_TAU_MS), ranking(other, metric, tau)
         names = [n for n in POLICIES if n in before and n in after]
         row[f"{metric}_tau_b"] = kendall_tau_b(
             [before[n] for n in names], [after[n] for n in names]
@@ -510,12 +587,18 @@ def compare(
 
 
 def arrival_feedback(
-    base: Sequence[Outcome], workers: int, log: Callable[[str], None], rounds: int = 5
+    base: Sequence[Outcome],
+    workers: int,
+    log: Callable[[str], None],
+    dispatch: str,
+    rounds: int = 10,
 ) -> tuple[list[Outcome], list[dict[str, Any]]]:
-    """Iterate arrival feedback to a fixed point: each round shifts the workload by the
-    extra delays of the previous round's runs, until no shift changes or ``rounds`` ends."""
+    """Damped arrival feedback: each round moves every shift halfway (rounded half to even)
+    toward the shifts that the previous round's extra delays imply, then reruns; it stops
+    when no shift changes or after ``rounds`` rounds."""
     jobs = {
-        seed: load_jobs(sample_config(seed, POLICIES[0], {})) for seed in {o.seed for o in base}
+        seed: load_jobs(sample_config(seed, POLICIES[0], {}, dispatch))
+        for seed in {o.seed for o in base}
     }
     finishes = {(o.policy, o.seed): o.finishes for o in base}
     delays = {(o.policy, o.seed): o.delays for o in base}
@@ -523,16 +606,29 @@ def arrival_feedback(
     history: list[dict[str, Any]] = []
     outcomes: list[Outcome] = []
     for round_index in range(1, rounds + 1):
-        new = {key: feedback_shifts(jobs[key[1]], delays[key], finishes[key]) for key in finishes}
+        new: dict[tuple[str, int], dict[int, int]] = {}
+        steps: list[int] = []
+        for key in finishes:
+            target = feedback_shifts(jobs[key[1]], delays[key], finishes[key])
+            old = shifts[key]
+            moved: dict[int, int] = {}
+            for job_id in set(target) | set(old):
+                before = old.get(job_id, 0)
+                after = before + round(Fraction(target.get(job_id, 0) - before, 2))
+                steps.append(abs(after - before))
+                if after:
+                    moved[job_id] = after
+            new[key] = moved
         changed = sum(new[key] != shifts[key] for key in new)
-        moved = [value for values in new.values() for value in values.values()]
+        values = [value for values in new.values() for value in values.values()]
         history.append(
             {
                 "round": round_index,
                 "runs_with_changed_shifts": changed,
-                "shifted_jobs_per_run": len(moved) / len(new),
-                "median_shift_h": statistics.median(moved) / 3_600_000 if moved else 0.0,
-                "max_shift_h": max(moved, default=0) / 3_600_000,
+                "max_step_h": max(steps, default=0) / 3_600_000,
+                "shifted_jobs_per_run": len(values) / len(new),
+                "median_shift_h": statistics.median(values) / 3_600_000 if values else 0.0,
+                "max_shift_h": max(values, default=0) / 3_600_000,
             }
         )
         if changed == 0:
@@ -540,7 +636,14 @@ def arrival_feedback(
         shifts = new
         outcomes = run_tasks(
             [
-                Task("feedback", "arrival feedback", seed, name, shifts=shifts[(name, seed)])
+                Task(
+                    "feedback",
+                    "arrival feedback",
+                    seed,
+                    name,
+                    shifts=shifts[(name, seed)],
+                    dispatch=dispatch,
+                )
                 for name, seed in shifts
             ],
             workers,
@@ -559,8 +662,6 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--skip", nargs="*", default=(), help="Sections to skip (1-7)")
     args = parser.parse_args()
-    if args.dispatch == "easy":
-        parser.exit(2, "EASY backfill is not in the engine yet; rerun after it merges\n")
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
@@ -575,15 +676,18 @@ def main() -> None:
     if "2" not in args.skip:
         log("2. common random numbers")
         report["crn"] = crn(MATRIX)
-    report["random_victim"] = "skipped: the random-victim baseline is not merged yet"
-
     seeds = range(args.seeds)
-    base_tasks = [Task("base", "base", s, p) for s in seeds for p in POLICIES]
+    dispatch = args.dispatch
+    base_tasks = [Task("base", "base", s, p, dispatch=dispatch) for s in seeds for p in POLICIES]
     log("base runs")
     base = run_tasks(base_tasks, args.workers, log)
     report["base"] = [
         {k: v for k, v in asdict(o).items() if k not in ("delays", "finishes")} for o in base
     ]
+    report["crn_own_runs"] = crn_outcomes(base)
+    if "3" not in args.skip:
+        log("3. random victim")
+        report["random_victim"] = random_victim(base)
     comparisons = []
     for tau in TAUS_MS:
         if tau != BASE_TAU_MS:
@@ -591,12 +695,14 @@ def main() -> None:
     tasks: list[Task] = []
     if "4" not in args.skip:
         tasks += [
-            Task("shake", "shaken arrivals", s, p, shake=True) for s in seeds for p in POLICIES
+            Task("shake", "shaken arrivals", s, p, shake=True, dispatch=dispatch)
+            for s in seeds
+            for p in POLICIES
         ]
     if "6" not in args.skip:
         for label, (overrides, recalibrate) in SENSITIVITY.items():
             tasks += [
-                Task("sensitivity", label, s, p, overrides, recalibrate)
+                Task("sensitivity", label, s, p, overrides, recalibrate, dispatch=dispatch)
                 for s in seeds
                 for p in POLICIES
             ]
@@ -604,7 +710,7 @@ def main() -> None:
     variants = run_tasks(tasks, args.workers, log)
     if "5" not in args.skip:
         log("5. arrival feedback")
-        fed, report["feedback_iterations"] = arrival_feedback(base, args.workers, log)
+        fed, report["feedback_iterations"] = arrival_feedback(base, args.workers, log, dispatch)
         variants += fed
     for label in dict.fromkeys(o.variant for o in variants):
         comparisons.append(compare(label, base, [o for o in variants if o.variant == label]))
@@ -615,7 +721,8 @@ def main() -> None:
     if "7" not in args.skip:
         log("7. hold anomalies")
         report["holds"] = [
-            hold_anomalies(0, name, (1_000, MINUTE)) for name in ("fairdr", "throughput-greedy")
+            hold_anomalies(0, name, (1_000, MINUTE), dispatch)
+            for name in ("fairdr", "throughput-greedy")
         ]
     report["seconds"] = round(time.perf_counter() - started, 1)
     (out / "validation.json").write_text(json.dumps(report, indent=2, default=str) + "\n", "utf-8")

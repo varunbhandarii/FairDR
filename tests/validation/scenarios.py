@@ -6,7 +6,7 @@ lie between the idle floor and full draw, so caps sometimes bind, sometimes not,
 sometimes infeasible. Every quantity is an integer.
 """
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
@@ -28,7 +28,7 @@ from fairdr.model.records import (
 from fairdr.policies import baselines
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.fairdr import FairDR
-from fairdr.workload.attributes import tenant_tiers
+from fairdr.workload.attributes import event_tenant_orders, tenant_tiers
 
 MINUTE = 60_000
 HOUR = 60 * MINUTE
@@ -48,24 +48,65 @@ POWER = PowerModelSpec(
 SCORING = FairDRConfig(eta=Decimal(1))
 SCORING_ETA_0 = FairDRConfig(eta=Decimal(0))
 
-PolicyFactory = Callable[[Sequence[TenantSpec], FairDRConfig], CurtailmentPolicy[Any]]
+PolicyFactory = Callable[[EngineInputs, FairDRConfig, int], CurtailmentPolicy[Any]]
+"""Builds a policy from the scenario, the scoring parameters and a time scale ``k``: the
+policies' own time constants (HyPP's decay half-life, the planner's look-ahead) are
+multiplied by ``k`` so the time-scaling test can scale them with every other time."""
+
+ROOT_SEED = 0
+"""Seed of the seeded construction parameters: fixed-priority tiers and per-event orders."""
+
+
+def _names(inputs: EngineInputs) -> tuple[str, ...]:
+    return tuple(tenant.tenant for tenant in inputs.tenants)
+
+
+def _orders(inputs: EngineInputs) -> tuple[baselines.EventOrder, ...]:
+    """Each event's seeded tenant order, as ``build_policy`` draws it."""
+    return event_tenant_orders(
+        ROOT_SEED, _names(inputs), (event.event_id for event in inputs.events)
+    )
+
 
 POLICIES: dict[str, PolicyFactory] = {
-    "fairdr": lambda tenants, scoring: FairDR(scoring),
-    "throughput-greedy": lambda tenants, scoring: baselines.ThroughputGreedy(scoring),
-    "per-event-proportional": lambda tenants, scoring: baselines.PerEventProportional(scoring),
-    "hypp-cumulative-watts": lambda tenants, scoring: baselines.HyPPCumulativeWatts(scoring),
-    "astraea-style": lambda tenants, scoring: baselines.AstraeaStyle(),
-    "fixed-priority": lambda tenants, scoring: baselines.FixedPriority(
-        tenant_tiers(0, (tenant.tenant for tenant in tenants))
+    "fairdr": lambda inputs, scoring, k: FairDR(scoring),
+    "throughput-greedy": lambda inputs, scoring, k: baselines.ThroughputGreedy(scoring),
+    "per-event-proportional": lambda inputs, scoring, k: baselines.PerEventProportional(
+        scoring, _orders(inputs)
     ),
-    "round-robin-burden": lambda tenants, scoring: baselines.RoundRobinBurden(),
+    "hypp-cumulative-watts": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(scoring),
+    "astraea-style": lambda inputs, scoring, k: baselines.AstraeaStyle(),
+    "fixed-priority": lambda inputs, scoring, k: baselines.FixedPriority(
+        tenant_tiers(ROOT_SEED, _names(inputs))
+    ),
+    "round-robin-burden": lambda inputs, scoring, k: baselines.RoundRobinBurden(),
+    "equal-cap": lambda inputs, scoring, k: baselines.EqualCapByEntitlement(
+        scoring, _orders(inputs)
+    ),
+    "random-victim": lambda inputs, scoring, k: baselines.RandomVictim(_orders(inputs)),
+    "themis-style": lambda inputs, scoring, k: baselines.ThemisStyle(scoring),
+    "hypp-no-memory": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(scoring, "none"),
+    "hypp-daily-reset": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(scoring, "day"),
+    "hypp-decayed": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(
+        scoring, "decay", baselines.HYPP_DECAY_HALF_LIFE_MS * k
+    ),
+    "horizon-planner": lambda inputs, scoring, k: baselines.HorizonPlanner(
+        scoring, True, inputs.events, baselines.DAY_MS * k
+    ),
+    "horizon-planner-no-forecast": lambda inputs, scoring, k: baselines.HorizonPlanner(
+        scoring, False, (), baselines.DAY_MS * k
+    ),
 }
-"""Every principled policy on the sweep grid, built from the scenario's tenants."""
+"""Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR, built
+from the scenario as ``build_policy`` builds it: seeded parameters from ``ROOT_SEED``, the
+horizon planner's calendar from the scenario's events."""
 
 
-def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING) -> Any:
-    return POLICIES[name](inputs.tenants, scoring)
+DISPATCHES = ("fifo", "easy")
+
+
+def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING, k: int = 1) -> Any:
+    return POLICIES[name](inputs, scoring, k)
 
 
 def idle_floor_w(inputs: EngineInputs) -> int:
@@ -83,7 +124,10 @@ def full_draw_w(inputs: EngineInputs) -> int:
 class Shape:
     """Instance options. ``tenant_gpu_cap`` bounds each tenant's total job GPUs (a value
     of at most one node's GPUs makes the cluster uncongested); ``periodic`` enables
-    periodic checkpoints; ``events`` is the inclusive range of event counts."""
+    periodic checkpoints; ``events`` is the inclusive range of event counts; ``dispatch``
+    is the engine's dispatcher. Jobs carry scheduler estimates from 1 minute to 5 hours,
+    often below their service so they overrun, and with ``limit_estimates`` sometimes
+    none (the 14-day limit)."""
 
     tenants: tuple[tuple[str, int], ...] = (("A", 2), ("B", 1), ("C", 1))
     max_jobs: int = 10
@@ -93,6 +137,8 @@ class Shape:
     drain: bool = False
     events: tuple[int, int] = (1, 2)
     permille_step: int = 1
+    dispatch: str = "fifo"
+    limit_estimates: bool = True
 
 
 @st.composite
@@ -121,6 +167,9 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
         service = draw(st.integers(1, 240)) * MINUTE + draw(st.integers(0, 59)) * 1_000
         interval = draw(st.sampled_from((20, 30, 45))) * MINUTE if shape.periodic else None
         permille = draw(st.integers(70, 100)) * 10 if shape.permille_step == 10 else None
+        estimate = draw(st.integers(1, 300)) * MINUTE + draw(st.integers(0, 59_999))
+        if shape.limit_estimates and draw(st.integers(0, 3)) == 0:
+            estimate = None
         jobs.append(
             JobSpec(
                 job_id=job_id,
@@ -136,6 +185,7 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
                 restore_ms=draw(st.sampled_from((0, 40_000, 60_000))),
                 active_power_frac_permille=permille or draw(st.integers(700, 870)),
                 priority_tier=0,
+                scheduler_estimate_ms=estimate,
             )
         )
     if not jobs:
@@ -148,6 +198,7 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
         (),
         0,
         20 * HOUR,
+        "easy" if shape.dispatch == "easy" else "fifo",
     )
     floor, full = idle_floor_w(inputs), full_draw_w(inputs)
     events: list[CurtailmentEvent] = []
@@ -228,3 +279,10 @@ def run(inputs: EngineInputs, name: str, t_ms: int | None = None, **kwargs: Any)
     """A fresh run of the named policy, advanced to ``t_ms`` (the horizon by default)."""
     sim = engine.create_sim(inputs, policy(name, inputs, **kwargs))
     return engine.run_until(sim, inputs.horizon_ms if t_ms is None else t_ms)
+
+
+def with_dispatch(inputs: EngineInputs, dispatch: str) -> EngineInputs:
+    """The same instance under the named dispatcher."""
+    if dispatch not in DISPATCHES:
+        raise ValueError(f"Unknown dispatch {dispatch!r}")
+    return replace(inputs, dispatch="easy" if dispatch == "easy" else "fifo")

@@ -18,6 +18,7 @@ from fairdr.core.engine import EngineInputs
 from fairdr.metrics.core import validity
 from fairdr.model.records import JobState, TransitionKind
 from tests.validation.scenarios import (
+    DISPATCHES,
     POLICIES,
     Shape,
     idle_floor_w,
@@ -25,15 +26,18 @@ from tests.validation.scenarios import (
     run,
     state_spans,
     time_in,
+    with_dispatch,
 )
 
 IN_SYSTEM = frozenset(set(JobState) - {JobState.NOT_ARRIVED, JobState.DONE})
 FULL = Shape(periodic=True, drain=True)
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(FULL))
-def test_littles_law_per_tenant(inputs: EngineInputs, name: str) -> None:
+def test_littles_law_per_tenant(inputs: EngineInputs, name: str, dispatch: str) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     sim = run(inputs, name)
     horizon = inputs.horizon_ms
     spans = state_spans(engine.records(sim), horizon)
@@ -53,9 +57,11 @@ def test_littles_law_per_tenant(inputs: EngineInputs, name: str) -> None:
         )
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(FULL))
-def test_running_gpus_never_exceed_quota(inputs: EngineInputs, name: str) -> None:
+def test_running_gpus_never_exceed_quota(inputs: EngineInputs, name: str, dispatch: str) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     sim = run(inputs, name)
     quota = {tenant.tenant: tenant.quota_gpus for tenant in inputs.tenants}
     owner = {node.node_id: node.tenant for node in inputs.nodes}
@@ -74,11 +80,13 @@ def test_running_gpus_never_exceed_quota(inputs: EngineInputs, name: str) -> Non
         assert all(used[name] <= quota[name] for name in used), record
 
 
+@pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(Shape(periodic=True, events=(1, 1))), below=st.integers(1, 2_000))
 def test_target_below_the_idle_floor_is_an_invalid_run(
-    inputs: EngineInputs, name: str, below: int
+    inputs: EngineInputs, name: str, below: int, dispatch: str
 ) -> None:
+    inputs = with_dispatch(inputs, dispatch)
     (event,) = inputs.events
     target = max(0, idle_floor_w(inputs) - below)
     inputs = replace(inputs, events=(replace(event, target_w=target),))
