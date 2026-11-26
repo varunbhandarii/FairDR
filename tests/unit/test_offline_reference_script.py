@@ -1,12 +1,16 @@
-"""The instance script's dispatcher override and the scheduler history it then needs."""
+"""The instance script's dispatcher override, the history it then needs, and its roster."""
 
 import importlib.util
+from fractions import Fraction
 from pathlib import Path
 from types import ModuleType
+from typing import get_args
 
 import pytest
 
-from fairdr.config import RunConfig
+from fairdr.config import PolicyName, RunConfig
+from fairdr.model.inputs import CurtailmentEvent
+from fairdr.offline.search import reference_observations
 from fairdr.workload.estimates import history_path
 
 SCRIPT = Path(__file__).parents[2] / "scripts" / "offline_reference.py"
@@ -64,3 +68,57 @@ def test_easy_instances_read_the_scheduler_history(tmp_path: Path) -> None:
     _, inputs = script.build(easy, (), tmp_path, instance)
     assert inputs.dispatch == "easy"
     assert [job.scheduler_estimate_ms for job in inputs.jobs] == [3_000_000, 500_000]
+
+
+TWO_TENANTS = (
+    "job_id,tenant,user,submit_ms,service_ms,gpus,recorded_nodes,carry_over,state\n"
+    "1,A,u,1000,4000000,8,1,false,COMPLETED\n"
+    "2,B,v,1000,4000000,8,1,false,COMPLETED\n"
+    "3,A,u,2000,600000,4,1,false,COMPLETED\n"
+    "4,B,v,3000,600000,4,1,false,COMPLETED\n"
+)
+BASELINES = (
+    "equal-cap",
+    "random-victim",
+    "themis-style",
+    "horizon-planner",
+    "horizon-planner-no-forecast",
+    "hypp-no-memory",
+    "hypp-daily-reset",
+    "hypp-decayed",
+)
+
+
+def test_the_roster_scores_every_configurable_policy_and_both_references(
+    tmp_path: Path,
+) -> None:
+    script = _script()
+    (tmp_path / "slice.csv").write_text(TWO_TENANTS, encoding="utf-8", newline="")
+    base = RunConfig.model_validate(
+        {
+            "workload_path": "slice.csv",
+            "topology": {
+                "tenants": [
+                    {"tenant": "A", "quota_gpus": 8, "node_ids": [0]},
+                    {"tenant": "B", "quota_gpus": 8, "node_ids": [1]},
+                ]
+            },
+            "power": {"drain_empty_nodes": False},
+            "checkpoint": {"interval_ms": None},
+            "policy": {"name": "throughput-greedy"},
+            "horizon_ms": 40_000_000,
+        }
+    )
+    # One event while both wide jobs run; the script recalibrates its target on the slice.
+    event = CurtailmentEvent(1, 600_000, 1_200_000, 1_800_000, 0)
+    config, inputs = script.build(base, (event,), tmp_path, script.Instance("ab", ("A", "B"), 1))
+    roster = script.policy_roster(config, inputs)
+    assert list(roster) == [*get_args(PolicyName.__value__), *script.REFERENCE_POLICIES]
+    assert set(BASELINES) <= set(roster)
+    rows = script.score_policies(config, inputs, reference_observations(inputs), None)
+    assert list(rows) == list(roster)
+    for row in rows.values():
+        assert set(row["global"]) == {"A", "B"}
+        assert row["valid"]
+        # The recalibrated target forces every policy to pause one of the wide jobs.
+        assert any(Fraction(value) > 0 for value in row["global"].values())

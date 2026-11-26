@@ -6,8 +6,9 @@ sample's seed-0 calendar, optionally with a third evening event. Targets are rec
 on the slice: 25 percent below the slice's zero-event draw just before each start, as the
 sample calendar was calibrated. R1 runs in the default action space (supersets and
 holds), falling back to holds only, supersets only and the irredundant space when an
-instance exceeds the leaf limit. Besides the configured policies it scores the
-least-debt-first and water-filling reference policies, and it solves R2 with and without
+instance exceeds the leaf limit. It scores every configurable policy (``PolicyName``, the
+baselines included) and the least-debt-first and water-filling reference policies, and it
+solves R2 with and without
 the resume rule, and with the admission rule added. ``--dispatch`` overrides the base's
 dispatcher; EASY backfill reads the scheduler history file beside the slice, and R2 then
 drops its FIFO-start order. Writes one JSON file per instance and prints a Markdown table.
@@ -30,6 +31,7 @@ from fairdr.experiments.inputs import build_engine_inputs, build_policy
 from fairdr.experiments.sweep import load_calendar
 from fairdr.metrics.core import WINDOW_MS, exposure_set
 from fairdr.model.inputs import CurtailmentEvent
+from fairdr.model.records import JobObservation
 from fairdr.offline.bound import BoundResult, SolverSettings, lower_bound
 from fairdr.offline.objective import TenantValues, worst
 from fairdr.offline.scripted import InstanceTooLargeError
@@ -68,6 +70,8 @@ INSTANCES = (
 SPACES = ((True, True), (False, True), (True, False), (False, False))
 """(supersets, holds) in the order tried: the default first, the irredundant space last."""
 DISPATCHERS: tuple[str, ...] = get_args(EngineConfig.model_fields["dispatch"].annotation)
+REFERENCE_POLICIES = ("least-debt-first", "water-filling")
+"""Policies scored besides the configurable ones; they are not ``PolicyName`` values."""
 
 
 def with_dispatch(base: RunConfig, dispatch: str | None) -> RunConfig:
@@ -120,6 +124,42 @@ def build(
         for event in inputs.events
     )
     return config, replace(inputs, events=calibrated)
+
+
+def policy_roster(config: RunConfig, inputs: EngineInputs) -> dict[str, CurtailmentPolicy[Any]]:
+    """Every configurable policy, built for this instance's calendar, then the references."""
+    roster: dict[str, CurtailmentPolicy[Any]] = {}
+    for name in get_args(PolicyName.__value__):
+        raw = config.model_dump()
+        raw["policy"]["name"] = name
+        roster[name] = build_policy(
+            RunConfig.model_validate(raw), inputs.tenants, config.root_seed, inputs.events
+        )
+    roster["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
+    roster["water-filling"] = WaterFilling(config.policy.scoring)
+    return roster
+
+
+def score_policies(
+    config: RunConfig,
+    inputs: EngineInputs,
+    reference: Sequence[JobObservation],
+    window_ms: int | None,
+) -> dict[str, Any]:
+    """Each roster policy's tenant slowdowns, M1 under both delays, cap validity and time."""
+    policies: dict[str, Any] = {}
+    for name, policy in policy_roster(config, inputs).items():
+        started = perf_counter_ns()
+        outcome = evaluate_policy(inputs, policy, window_ms=window_ms, reference=reference)
+        policies[name] = {
+            "forked": _values(outcome.forked),
+            "global": _values(outcome.global_values),
+            "m1_forked": str(worst(outcome.forked)),
+            "m1_global": str(worst(outcome.global_values)),
+            "valid": outcome.valid,
+            "wall_s": (perf_counter_ns() - started) / 1e9,
+        }
+    return policies
 
 
 def base_commit(root: Path) -> str:
@@ -183,28 +223,7 @@ def run_instance(
     exposure = exposure_set(
         inputs.jobs, reference, inputs.events, inputs.horizon_ms, window_ms=window_ms
     )
-    policies: dict[str, Any] = {}
-    candidates: dict[str, CurtailmentPolicy[Any]] = {}
-    for name in get_args(PolicyName.__value__):
-        raw = config.model_dump()
-        raw["policy"]["name"] = name
-        policy_config = RunConfig.model_validate(raw)
-        candidates[name] = build_policy(
-            policy_config, inputs.tenants, config.root_seed, inputs.events
-        )
-    candidates["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
-    candidates["water-filling"] = WaterFilling(config.policy.scoring)
-    for name, policy in candidates.items():
-        started = perf_counter_ns()
-        outcome = evaluate_policy(inputs, policy, window_ms=window_ms, reference=reference)
-        policies[name] = {
-            "forked": _values(outcome.forked),
-            "global": _values(outcome.global_values),
-            "m1_forked": str(worst(outcome.forked)),
-            "m1_global": str(worst(outcome.global_values)),
-            "valid": outcome.valid,
-            "wall_s": (perf_counter_ns() - started) / 1e9,
-        }
+    policies = score_policies(config, inputs, reference, window_ms)
     relaxation: BoundResult = lower_bound(inputs, reference, exposure, settings=settings)
     plain: BoundResult = lower_bound(
         inputs, reference, exposure, resume_rule=False, settings=settings
