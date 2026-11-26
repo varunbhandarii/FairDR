@@ -2,8 +2,10 @@
 
 import hashlib
 import json
+from collections.abc import Iterable
 from dataclasses import replace
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -11,8 +13,14 @@ import pytest
 import yaml
 
 from fairdr.config import RunConfig
-from fairdr.workload.events import DAY_MS, HOUR_MS, CalendarSpec
-from scripts.calibrate_events import calibrate
+from fairdr.workload.events import (
+    DAY_MS,
+    DEPTH_PERCENT,
+    HOUR_MS,
+    CalendarSpec,
+    write_calibrated_events_csv,
+)
+from scripts.calibrate_events import calibrate, depth_basis_points, main
 
 SAMPLE = CalendarSpec(
     frequency=2,
@@ -57,20 +65,42 @@ def write_reference(
     )
 
 
-def setup(tmp_path: Path, document: dict[str, Any]) -> Path:
+def setup(
+    tmp_path: Path,
+    document: dict[str, Any],
+    seeds: Iterable[int] = (0, 1),
+    power_w: int = 200000,
+) -> Path:
     slice_bytes = b"job_id\n1\n"
     (tmp_path / "data").mkdir()
     (tmp_path / "data" / "jobs.csv").write_bytes(slice_bytes)
     path = tmp_path / "run.yaml"
     path.write_text(yaml.safe_dump(document), encoding="utf-8")
     config = RunConfig.model_validate(document)
-    for seed in (0, 1):
-        write_reference(tmp_path / "references", config, seed, slice_bytes)
+    for seed in seeds:
+        write_reference(tmp_path / "references", config, seed, slice_bytes, power_w=power_w)
     return path
 
 
-def run(tmp_path: Path, path: Path, spec: CalendarSpec = SAMPLE) -> Any:
-    return calibrate(path, tmp_path / "references", spec, date(2020, 9, 21), 2, 25, root=tmp_path)
+def run(
+    tmp_path: Path,
+    path: Path,
+    spec: CalendarSpec = SAMPLE,
+    *,
+    seeds: int = 2,
+    first_seed: int = 0,
+    depth: int | Decimal | str = 25,
+) -> Any:
+    return calibrate(
+        path,
+        tmp_path / "references",
+        spec,
+        date(2020, 9, 21),
+        seeds,
+        depth,
+        root=tmp_path,
+        first_seed=first_seed,
+    )
 
 
 def test_a_window_shorter_than_the_run_horizon_calibrates_against_that_horizon(
@@ -213,3 +243,111 @@ def test_easy_references_need_the_history_file_and_the_same_estimate_rule(
     (tmp_path / "data" / "jobs.scheduler.csv").unlink()
     with pytest.raises(ValueError, match="scheduler history file"):
         run(tmp_path, path)
+
+
+def test_a_seed_range_gives_the_rows_of_the_full_range_that_contains_it(tmp_path: Path) -> None:
+    path = setup(tmp_path, DOCUMENT, range(6))
+    full = run(tmp_path, path, seeds=6)
+    part = run(tmp_path, path, seeds=3, first_seed=3)
+    assert [event.seed for event in part] == [3, 3, 4, 4, 5, 5]
+    assert part == tuple(event for event in full if event.seed >= 3)
+    write_calibrated_events_csv(full, tmp_path / "full.csv")
+    write_calibrated_events_csv(part, tmp_path / "part.csv")
+    full_lines = (tmp_path / "full.csv").read_bytes().splitlines(keepends=True)
+    part_lines = (tmp_path / "part.csv").read_bytes().splitlines(keepends=True)
+    assert part_lines == [full_lines[0], *full_lines[7:]]
+    # The default first seed is 0, so --seeds alone keeps its meaning.
+    assert run(tmp_path, path, seeds=3) == full[:6]
+    # A seed without its reference is refused, never skipped.
+    with pytest.raises(ValueError, match="seed 6; found 0"):
+        run(tmp_path, path, seeds=2, first_seed=5)
+    with pytest.raises(ValueError, match="nonnegative"):
+        run(tmp_path, path, first_seed=-1)
+
+
+def test_a_seed_range_still_needs_references_with_the_same_arrival_shake(tmp_path: Path) -> None:
+    path = setup(tmp_path, DOCUMENT, range(4))
+    shaken = {**DOCUMENT, "workload": {"arrival_shake": True}}
+    path.write_text(yaml.safe_dump(shaken), encoding="utf-8")
+    with pytest.raises(ValueError, match="seed 2; found 0"):
+        run(tmp_path, path, first_seed=2, depth="23.8")
+    config = RunConfig.model_validate(shaken)
+    slice_bytes = (tmp_path / "data" / "jobs.csv").read_bytes()
+    for seed in (2, 3):
+        write_reference(tmp_path / "references", config, seed, slice_bytes, None, "shaken", 300000)
+    events = run(tmp_path, path, first_seed=2, depth="23.8")
+    assert [event.reference_power_w for event in events] == [300002, 50000, 300003, 50000]
+    assert {event.reference_run_id for event in events} == {"shaken-2", "shaken-3"}
+    # Seeds 0 and 1 have unshaken references only.
+    with pytest.raises(ValueError, match="seed 0; found 0"):
+        run(tmp_path, path, seeds=4, depth="23.8")
+
+
+@pytest.mark.parametrize("depth", ["23.8", "23.80", "23.800", Decimal("23.8"), Decimal("23.80")])
+def test_a_depth_off_the_grid_gives_the_exact_target(tmp_path: Path, depth: str | Decimal) -> None:
+    # 23.8 percent, the 2-hour duration-scaled depth, leaves 7620/10000 of P_ref:
+    # 123,457 W gives 94,074.234 and 123,458 W gives 94,074.996, both floored to 94,074;
+    # 50,000 W gives 38,100 exactly.
+    events = run(tmp_path, setup(tmp_path, DOCUMENT, power_w=123457), depth=depth)
+    assert [event.reference_power_w for event in events] == [123457, 50000, 123458, 50000]
+    assert [event.target_w for event in events] == [94074, 38100, 94074, 38100]
+
+
+def test_a_depth_with_hundredths_gives_the_exact_target(tmp_path: Path) -> None:
+    # 18.75 percent lies between two permille steps: 8125/10000 of 200,001 W is
+    # 162,500.8125, floored to 162,500; of 50,000 W it is 40,625 exactly.
+    events = run(tmp_path, setup(tmp_path, DOCUMENT), depth="18.75")
+    assert [event.target_w for event in events] == [162500, 40625, 162500, 40625]
+
+
+HEADER = "seed,event_id,notice_ms,start_ms,end_ms,P_ref,target_w,reference_run_id\n"
+SAMPLE_TIMES = ((1, 52_200_000, 54_000_000, 68_400_000), (2, 138_600_000, 140_400_000, 154_800_000))
+
+
+@pytest.mark.parametrize("depth", DEPTH_PERCENT)
+def test_grid_depths_write_the_bytes_of_the_permille_rule(tmp_path: Path, depth: int) -> None:
+    path = setup(tmp_path, DOCUMENT)
+    expected = HEADER
+    for seed in (0, 1):
+        powers = (200000 + seed, 50000)
+        for (event_id, notice, start, end), power in zip(SAMPLE_TIMES, powers, strict=True):
+            # The rule before depths off the grid: floor(P_ref * (1000 - 10 d) / 1000).
+            target = power * (1000 - 10 * depth) // 1000
+            expected += f"{seed},{event_id},{notice},{start},{end},{power},{target},"
+            expected += f"reference-{seed}\n"
+    for spelling in (depth, str(depth), f"{depth}.00", Decimal(depth)):
+        output = tmp_path / f"events-{spelling}.csv"
+        write_calibrated_events_csv(run(tmp_path, path, depth=spelling), output)
+        assert output.read_bytes() == expected.encode("utf-8")
+
+
+def test_depths_are_read_exactly_or_refused() -> None:
+    assert depth_basis_points(25) == 2500
+    assert depth_basis_points("23.8") == 2380
+    assert depth_basis_points("18.75") == 1875
+    assert depth_basis_points(Decimal("21.2")) == 2120
+    assert depth_basis_points("0.01") == 1
+    assert depth_basis_points("99.99") == 9999
+    refused = ("23.805", "0", "0.00", "100", "-5", "1e1", "nan", " 25", "25.", ".5", "\u0662\u0665")
+    for text in refused:
+        with pytest.raises(ValueError):
+            depth_basis_points(text)
+    with pytest.raises(ValueError):
+        depth_basis_points(Decimal("23.805"))
+    with pytest.raises(TypeError, match="float"):
+        depth_basis_points(23.8)  # type: ignore[arg-type]
+    with pytest.raises(TypeError):
+        depth_basis_points(True)
+
+
+def test_the_command_refuses_a_depth_it_cannot_read_exactly(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    arguments = ["--config", str(tmp_path / "run.yaml"), "--depth-percent"]
+    with pytest.raises(SystemExit) as raised:
+        main([*arguments, "23.805"])
+    assert raised.value.code == 2
+    assert "at most two decimals" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main([*arguments, "100"])
+    assert "strictly between 0 and 100" in capsys.readouterr().err

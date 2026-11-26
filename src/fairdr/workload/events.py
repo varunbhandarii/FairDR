@@ -175,13 +175,25 @@ def target_from_reference(
 ) -> int:
     """Calculate a curtailment target from baseline power."""
 
-    if reference_power_w < 0:
-        raise ValueError("Reference power cannot be negative")
-
     if not 0 <= depth_permille <= 1000:
         raise ValueError("Depth must be between 0 and 1000 permille")
 
-    return (reference_power_w * (1000 - depth_permille)) // 1000
+    return target_from_basis_points(reference_power_w, 10 * depth_permille)
+
+
+def target_from_basis_points(reference_power_w: int, depth_basis_points: int) -> int:
+    """The target for a depth in basis points (hundredths of a percent), in exact integers.
+
+    ``floor(P_ref * (10000 - depth) / 10000)``: the permille rule at a finer step, so a
+    depth of ``10 * d`` basis points gives exactly the target of ``d`` permille.
+    """
+    if reference_power_w < 0:
+        raise ValueError("Reference power cannot be negative")
+
+    if not 0 <= depth_basis_points <= 10_000:
+        raise ValueError("Depth must be between 0 and 10000 basis points")
+
+    return (reference_power_w * (10_000 - depth_basis_points)) // 10_000
 
 
 class PowerTransition(Protocol):
@@ -245,14 +257,26 @@ def calibrate_targets(
     calendar: tuple[EventTime, ...],
     seeds: range,
     reference_runner: Callable,
-    depth_permille: int = 250,
+    depth_permille: int | None = None,
+    *,
+    depth_basis_points: int | None = None,
 ) -> tuple[CalibratedEvent, ...]:
     """Calibrate event targets using zero-event reference runs.
 
     reference_runner(seed) returns:
         (transitions, initial_power_w, reference_run_id)
+
+    The depth is given in permille or in basis points, not both; the default is 250
+    permille.
     """
-    if not 0 <= depth_permille <= 1000:
+    if depth_basis_points is None:
+        permille = 250 if depth_permille is None else depth_permille
+        if not 0 <= permille <= 1000:
+            raise ValueError("Invalid curtailment depth")
+        depth_basis_points = 10 * permille
+    elif depth_permille is not None:
+        raise ValueError("Give the depth in permille or in basis points, not both")
+    if not 0 <= depth_basis_points <= 10_000:
         raise ValueError("Invalid curtailment depth")
 
     results = []
@@ -275,9 +299,9 @@ def calibrate_targets(
                     start_ms=event.start_ms,
                     end_ms=event.end_ms,
                     reference_power_w=reference_power,
-                    target_w=target_from_reference(
+                    target_w=target_from_basis_points(
                         reference_power,
-                        depth_permille,
+                        depth_basis_points,
                     ),
                     reference_run_id=run_id,
                 )

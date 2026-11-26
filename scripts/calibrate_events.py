@@ -9,13 +9,20 @@ every event must end before the run configuration's horizon. Example for the ful
 
 For the two-day sample, pass --window-start 2020-09-21 --cluster-starts 2020-09-21
 2020-09-22 --first-day 2020-09-21 --frequency 2 with its own configuration.
+
+--seeds N calibrates seeds 0 to N - 1; add --first-seed A for seeds A to A + N - 1, which
+need zero-event references of exactly those seeds. --depth-percent takes any depth
+strictly between 0 and 100 with at most two decimals, such as 23.8 for the 2-hour
+duration-scaled depth; the target arithmetic stays in exact integers.
 """
 
 import argparse
 import csv
 import hashlib
 import json
+import re
 from datetime import date
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -38,6 +45,42 @@ from fairdr.workload.events import (
 
 ROOT = Path(__file__).resolve().parents[1]
 REFERENCE_FIELDS = ("workload_path", "topology", "policy", "power", "checkpoint", "engine")
+DEPTH_TEXT = re.compile(r"([0-9]+)(?:\.([0-9]{1,2})0*)?")
+"""A depth in percent: ASCII digits with at most two decimals, trailing zeros aside."""
+
+
+def depth_basis_points(depth_percent: int | Decimal | str) -> int:
+    """A depth in percent as exact integer basis points (hundredths of a percent).
+
+    The depth must lie strictly between 0 and 100 percent with at most two decimals, such
+    as the grid's 25 (2500) or the duration-scaled 23.8 (2380). Text and decimals are read
+    digit by digit, never through a float, and floats are refused.
+    """
+    if type(depth_percent) is int:
+        text = str(depth_percent)
+    elif isinstance(depth_percent, Decimal):
+        text = format(depth_percent, "f")
+    elif isinstance(depth_percent, str):
+        text = depth_percent
+    else:
+        raise TypeError("Give the depth as an integer, a Decimal or text, not a float")
+    match = DEPTH_TEXT.fullmatch(text)
+    if match is None:
+        raise ValueError(f"Depth {text!r} percent must be a number with at most two decimals")
+    whole, decimals = match.groups()
+    basis_points = int(whole) * 100 + int((decimals or "").ljust(2, "0"))
+    if not 0 < basis_points < 10_000:
+        raise ValueError(f"Depth {text} percent must lie strictly between 0 and 100")
+    return basis_points
+
+
+def depth_argument(text: str) -> Decimal:
+    """The --depth-percent value, checked by ``depth_basis_points``."""
+    try:
+        depth_basis_points(text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+    return Decimal(text)
 
 
 def reference_fields(configuration: dict) -> dict | None:
@@ -150,13 +193,22 @@ def calibrate(
     spec: CalendarSpec,
     window_start: date,
     seeds: int,
-    depth_percent: int,
+    depth_percent: int | Decimal | str,
     *,
     root: Path = ROOT,
+    first_seed: int = 0,
 ) -> tuple[CalibratedEvent, ...]:
-    """Targets for seeds 0 to ``seeds - 1`` from references made with ``config_path``."""
+    """Targets for seeds ``first_seed`` to ``first_seed + seeds - 1`` from references made
+    with ``config_path``; ``depth_percent`` is read by ``depth_basis_points``.
+
+    Each seed's rows depend only on its own reference, so a range of seeds gives exactly
+    the rows of any wider range that contains it.
+    """
     if seeds <= 0:
         raise ValueError("seeds must be positive")
+    if first_seed < 0:
+        raise ValueError("first_seed must be nonnegative")
+    basis_points = depth_basis_points(depth_percent)
     config = load_config(config_path)
     workload = root / config.workload_path
     if not workload.is_file():
@@ -173,9 +225,9 @@ def calibrate(
 
     calibrated = calibrate_targets(
         calendar=calendar,
-        seeds=range(seeds),
+        seeds=range(first_seed, first_seed + seeds),
         reference_runner=reference_runner,
-        depth_permille=depth_percent * 10,
+        depth_basis_points=basis_points,
     )
     if len(calibrated) != seeds * len(calendar):
         raise ValueError(f"Expected {seeds * len(calendar)} calibrated events")
@@ -195,7 +247,13 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--references", type=Path, default=Path("data/results"))
     parser.add_argument("--output", type=Path, default=Path("data/interim/events_calibrated.csv"))
-    parser.add_argument("--seeds", type=int, default=30, help="Seeds 0 to SEEDS - 1")
+    parser.add_argument(
+        "--seeds",
+        type=int,
+        default=30,
+        help="Number of seeds: FIRST_SEED to FIRST_SEED + SEEDS - 1",
+    )
+    parser.add_argument("--first-seed", type=int, default=0, help="First seed (default 0)")
     parser.add_argument(
         "--window-start",
         type=date.fromisoformat,
@@ -203,7 +261,14 @@ def main(argv: list[str] | None = None) -> None:
         help="Date of the workload window's time zero, trace-local midnight",
     )
     parser.add_argument("--frequency", type=int, choices=FREQUENCIES, default=anchor.frequency)
-    parser.add_argument("--depth-percent", type=int, choices=DEPTH_PERCENT, default=25)
+    parser.add_argument(
+        "--depth-percent",
+        type=depth_argument,
+        default=Decimal(25),
+        metavar="PERCENT",
+        help="Depth as a share of the reference draw, strictly between 0 and 100 with at most "
+        f"two decimals (sweep grid: {', '.join(map(str, DEPTH_PERCENT))}; default 25)",
+    )
     parser.add_argument(
         "--duration-hours", type=int, choices=DURATION_HOURS, default=anchor.duration_hours
     )
@@ -238,11 +303,16 @@ def main(argv: list[str] | None = None) -> None:
             args.window_start,
             args.seeds,
             args.depth_percent,
+            first_seed=args.first_seed,
         )
     except (ValueError, OSError) as error:
         parser.exit(2, f"Calibration unavailable: {error}\n")
     write_calibrated_events_csv(calibrated, args.output)
-    print(f"Generated {len(calibrated)} calibrated events for {args.seeds} seeds")
+    last = args.first_seed + args.seeds - 1
+    print(
+        f"Generated {len(calibrated)} calibrated events for {args.seeds} seeds "
+        f"({args.first_seed} to {last})"
+    )
     print(f"Depth {args.depth_percent}%, output {args.output}")
 
 
