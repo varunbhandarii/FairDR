@@ -21,7 +21,11 @@ Runs use the sample matrix's base configuration and calendars; M1 and M2 come fr
 ungated attributed delay (Ddir + R + I summed over events), so they need no placebos.
 ``--dispatch easy`` runs every section with EASY backfill (``engine.dispatch: easy``) and
 user-history scheduler estimates, which need each slice's ``.scheduler.csv`` history file;
-the independent dispatcher replays the same rule.
+the independent dispatcher replays the same rule. ``--deferred-backfill`` sets
+``engine.deferred_backfill`` in every EASY configuration: ``blocked`` (the default) stops a
+tenant's backfill while its head is deferred, ``reserved`` backfills around it. FIFO accepts
+only ``blocked``. Zero-event runs have no deferred heads, so the dispatcher check is the same
+under both.
 """
 
 import argparse
@@ -81,6 +85,7 @@ POLICIES = (
 )
 """Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR."""
 FLOOR = "random-victim"
+DEFERRED_BACKFILL = ("blocked", "reserved")
 TAUS_MS = (5_000, 10_000, 60_000)
 BASE_TAU_MS = 10_000
 DEPTH_PERMILLE = 250
@@ -90,20 +95,38 @@ MINUTE = 60_000
 # ------------------------------------------------------------------------------- inputs
 
 
-def with_dispatch(config: RunConfig, dispatch: str) -> RunConfig:
+def engine_settings(dispatch: str, deferred_backfill: str = "blocked") -> dict[str, str]:
+    """The engine's dispatcher and deferred-head rule. The rule acts only under EASY; FIFO
+    accepts only the default ``blocked``, as the engine configuration does."""
+    if dispatch not in DISPATCH:
+        raise ValueError(f"Unknown dispatch {dispatch!r}")
+    if deferred_backfill not in DEFERRED_BACKFILL:
+        raise ValueError(f"Unknown deferred backfill {deferred_backfill!r}")
+    if dispatch != "easy" and deferred_backfill != "blocked":
+        raise ValueError(f"deferred_backfill {deferred_backfill!r} needs dispatch 'easy'")
+    return {"dispatch": dispatch, "deferred_backfill": deferred_backfill}
+
+
+def with_dispatch(
+    config: RunConfig, dispatch: str, deferred_backfill: str = "blocked"
+) -> RunConfig:
     """The run under the dispatcher being checked, whatever the scenario configures."""
     raw = config.model_dump()
-    raw["engine"] = {**raw["engine"], "dispatch": dispatch}
+    raw["engine"] = {**raw["engine"], **engine_settings(dispatch, deferred_backfill)}
     return RunConfig.model_validate(raw)
 
 
 def sample_config(
-    seed: int, policy: str, overrides: dict[str, dict[str, Any]], dispatch: str = "fifo"
+    seed: int,
+    policy: str,
+    overrides: dict[str, dict[str, Any]],
+    dispatch: str = "fifo",
+    deferred_backfill: str = "blocked",
 ) -> RunConfig:
     raw = json.loads(SAMPLE.read_text(encoding="utf-8"))["base"]
     raw["root_seed"] = seed
     raw["policy"] = {**raw["policy"], "name": policy}
-    raw["engine"] = {**raw.get("engine", {}), "dispatch": dispatch}
+    raw["engine"] = {**raw.get("engine", {}), **engine_settings(dispatch, deferred_backfill)}
     for section, values in overrides.items():
         raw[section] = {**raw[section], **values}
     return RunConfig.model_validate(raw)
@@ -211,6 +234,7 @@ class Task:
     shake: bool = False
     shifts: dict[int, int] = field(default_factory=dict)  # arrival feedback, by job ID
     dispatch: str = "fifo"
+    deferred_backfill: str = "blocked"
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,7 +254,9 @@ class Outcome:
 
 def evaluate(task: Task) -> Outcome:
     started = time.perf_counter()
-    config = sample_config(task.seed, task.policy, task.overrides, task.dispatch)
+    config = sample_config(
+        task.seed, task.policy, task.overrides, task.dispatch, task.deferred_backfill
+    )
     jobs = load_jobs(config)
     if task.shake:
         jobs = shake(jobs, task.seed, config.horizon_ms)
@@ -422,11 +448,11 @@ def crn_table(values: dict[str, dict[tuple[str, int], float]]) -> list[dict[str,
 # -------------------------------------------------------------------------- dispatcher
 
 
-def dispatcher_check(dispatch: str) -> list[dict[str, Any]]:
+def dispatcher_check(dispatch: str, deferred_backfill: str = "blocked") -> list[dict[str, Any]]:
     rows = []
     for label, config in (
-        ("sample", sample_config(0, "throughput-greedy", {}, dispatch)),
-        ("full window", with_dispatch(load_config(FULL), dispatch)),
+        ("sample", sample_config(0, "throughput-greedy", {}, dispatch, deferred_backfill)),
+        ("full window", with_dispatch(load_config(FULL), dispatch, deferred_backfill)),
     ):
         started = time.perf_counter()
         jobs = load_jobs(config)
@@ -479,11 +505,15 @@ def _completions(branch: engine.Sim, specs: dict[int, JobSpec], end: int) -> dic
 
 
 def hold_anomalies(
-    seed: int, policy: str, holds: Sequence[int], dispatch: str = "fifo"
+    seed: int,
+    policy: str,
+    holds: Sequence[int],
+    dispatch: str = "fifo",
+    deferred_backfill: str = "blocked",
 ) -> dict[str, Any]:
     """Exact test 13 on the sample: for every job running at each event's notice, the
     unheld, h and 2h counterfactual forks; linear when their change order matches."""
-    config = sample_config(seed, policy, {}, dispatch)
+    config = sample_config(seed, policy, {}, dispatch, deferred_backfill)
     jobs = load_jobs(config)
     inputs = build_engine_inputs(config, jobs, calendar(seed))
     specs = {job.job_id: job for job in inputs.jobs}
@@ -607,13 +637,14 @@ def arrival_feedback(
     workers: int,
     log: Callable[[str], None],
     dispatch: str,
+    deferred_backfill: str = "blocked",
     rounds: int = 10,
 ) -> tuple[list[Outcome], list[dict[str, Any]]]:
     """Damped arrival feedback: each round moves every shift halfway (rounded half to even)
     toward the shifts that the previous round's extra delays imply, then reruns; it stops
     when no shift changes or after ``rounds`` rounds."""
     jobs = {
-        seed: load_jobs(sample_config(seed, POLICIES[0], {}, dispatch))
+        seed: load_jobs(sample_config(seed, POLICIES[0], {}, dispatch, deferred_backfill))
         for seed in {o.seed for o in base}
     }
     finishes = {(o.policy, o.seed): o.finishes for o in base}
@@ -659,6 +690,7 @@ def arrival_feedback(
                     name,
                     shifts=shifts[(name, seed)],
                     dispatch=dispatch,
+                    deferred_backfill=deferred_backfill,
                 )
                 for name, seed in shifts
             ],
@@ -670,31 +702,53 @@ def arrival_feedback(
     return outcomes, history
 
 
-def main() -> None:
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dispatch", choices=DISPATCH, default="fifo")
+    parser.add_argument(
+        "--deferred-backfill",
+        choices=DEFERRED_BACKFILL,
+        default="blocked",
+        help="engine.deferred_backfill for every EASY configuration (FIFO takes blocked)",
+    )
     parser.add_argument("--seeds", type=int, default=5, help="Seeds 0..n-1 for sections 4-6")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--skip", nargs="*", default=(), help="Sections to skip (1-7)")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.dispatch != "easy" and args.deferred_backfill != "blocked":
+        parser.error("--deferred-backfill reserved needs --dispatch easy")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
     out: Path = args.out
     out.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    report: dict[str, Any] = {"dispatch": args.dispatch, "seeds": list(range(args.seeds))}
+    deferred = args.deferred_backfill
+    report: dict[str, Any] = {
+        "dispatch": args.dispatch,
+        "deferred_backfill": deferred,
+        "seeds": list(range(args.seeds)),
+    }
 
     def log(message: str) -> None:
         print(f"[{time.perf_counter() - started:7.1f} s] {message}", flush=True)
 
     if "1" not in args.skip:
         log("1. independent dispatcher")
-        report["dispatcher"] = dispatcher_check(args.dispatch)
+        report["dispatcher"] = dispatcher_check(args.dispatch, deferred)
     if "2" not in args.skip:
         log("2. common random numbers")
         report["crn"] = crn(MATRIX)
     seeds = range(args.seeds)
     dispatch = args.dispatch
-    base_tasks = [Task("base", "base", s, p, dispatch=dispatch) for s in seeds for p in POLICIES]
+    base_tasks = [
+        Task("base", "base", s, p, dispatch=dispatch, deferred_backfill=deferred)
+        for s in seeds
+        for p in POLICIES
+    ]
     log("base runs")
     base = run_tasks(base_tasks, args.workers, log)
     report["base"] = [
@@ -711,14 +765,31 @@ def main() -> None:
     tasks: list[Task] = []
     if "4" not in args.skip:
         tasks += [
-            Task("shake", "shaken arrivals", s, p, shake=True, dispatch=dispatch)
+            Task(
+                "shake",
+                "shaken arrivals",
+                s,
+                p,
+                shake=True,
+                dispatch=dispatch,
+                deferred_backfill=deferred,
+            )
             for s in seeds
             for p in POLICIES
         ]
     if "6" not in args.skip:
         for label, (overrides, recalibrate) in SENSITIVITY.items():
             tasks += [
-                Task("sensitivity", label, s, p, overrides, recalibrate, dispatch=dispatch)
+                Task(
+                    "sensitivity",
+                    label,
+                    s,
+                    p,
+                    overrides,
+                    recalibrate,
+                    dispatch=dispatch,
+                    deferred_backfill=deferred,
+                )
                 for s in seeds
                 for p in POLICIES
             ]
@@ -726,7 +797,9 @@ def main() -> None:
     variants = run_tasks(tasks, args.workers, log)
     if "5" not in args.skip:
         log("5. arrival feedback")
-        fed, report["feedback_iterations"] = arrival_feedback(base, args.workers, log, dispatch)
+        fed, report["feedback_iterations"] = arrival_feedback(
+            base, args.workers, log, dispatch, deferred
+        )
         variants += fed
     for label in dict.fromkeys(o.variant for o in variants):
         comparisons.append(compare(label, base, [o for o in variants if o.variant == label]))
@@ -737,7 +810,7 @@ def main() -> None:
     if "7" not in args.skip:
         log("7. hold anomalies")
         report["holds"] = [
-            hold_anomalies(0, name, (1_000, MINUTE), dispatch)
+            hold_anomalies(0, name, (1_000, MINUTE), dispatch, deferred)
             for name in ("fairdr", "throughput-greedy")
         ]
     report["seconds"] = round(time.perf_counter() - started, 1)

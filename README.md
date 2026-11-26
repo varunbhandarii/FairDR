@@ -104,8 +104,10 @@ uv run python -m scripts.validation_report --seeds 5 --workers 4 --out data/resu
 
 `--dispatch easy` runs every section with EASY backfill and user-history scheduler
 estimates; the slices then need their `.scheduler.csv` history files, written by
-`scripts/materialize_helios.py`. The exact tests and the report cover every policy
-`build_policy` constructs, and the exact tests run under both dispatchers.
+`scripts/materialize_helios.py`. `--deferred-backfill reserved` (with `--dispatch easy`)
+sets `engine.deferred_backfill: reserved` in every configuration the report builds; the
+default is `blocked`. The exact tests and the report cover every policy `build_policy`
+constructs, and the exact tests run under both dispatchers.
 
 ## Configuration
 
