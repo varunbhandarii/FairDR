@@ -36,6 +36,7 @@ from tests.validation.scenarios import (
     POWER,
     WAITING,
     Shape,
+    idle_floor_w,
     instances,
     policy,
     rollback_ms,
@@ -82,7 +83,8 @@ def test_uncongested_indirect_delay_is_the_wait_behind_a_deferred_queue_head(
     inputs: EngineInputs, name: str, dispatch: str
 ) -> None:
     """With arrivals during an event, the engine defers and charges only a tenant's FIFO
-    head; jobs behind it wait QUEUED and uncharged. That wait is the whole indirect delay."""
+    head; jobs behind it wait QUEUED and uncharged (under EASY ``reserved`` some backfill
+    around it instead). That wait is the whole indirect delay."""
     inputs = with_dispatch(inputs, dispatch)
     result = run_attribution(inputs, policy(name, inputs))
     sim = engine.create_sim(inputs, policy(name, inputs))
@@ -128,6 +130,34 @@ def test_uncongested_indirect_delay_is_the_wait_behind_a_deferred_queue_head(
                         for a, b in _merged(deferred)
                     )
                     assert covered == min(high, window.end_ms) - max(low, window.cut_ms)
+
+
+def test_reserved_backfills_a_short_follower_around_a_deferred_head() -> None:
+    """The cap admits one GPU but not a full node: the wide head is deferred to the event's
+    end. Under ``blocked`` its short follower waits behind it; under ``reserved`` the
+    follower starts at once and ends before the head's reservation."""
+    head = JobSpec(1, "A", "u0", HOUR, HOUR, HOUR, 8, 1, None, 0, 0, 800, 0, HOUR)
+    follower = JobSpec(
+        2, "A", "u1", HOUR + 1_000, 10 * MINUTE, 10 * MINUTE, 1, 1, None, 0, 0, 800, 0, 10 * MINUTE
+    )
+    quiet = EngineInputs(
+        (head, follower),
+        (TenantSpec("A", GPUS_PER_NODE, (0,)),),
+        (NodeSpec(0, "A", GPUS_PER_NODE),),
+        POWER,
+        (),
+        0,
+        20 * HOUR,
+        "easy",
+    )
+    event = CurtailmentEvent(1, 30 * MINUTE, 30 * MINUTE, 150 * MINUTE, idle_floor_w(quiet) + 400)
+    starts = {}
+    for dispatch in ("easy", "easy-reserved"):
+        inputs = with_dispatch(replace(quiet, events=(event,)), dispatch)
+        sim = engine.run_until(engine.create_sim(inputs, policy("fairdr", inputs)), 20 * HOUR)
+        starts[dispatch] = {o.job_id: o.first_start_ms for o in engine.observe_jobs(sim)}
+    assert starts["easy"] == {1: 150 * MINUTE, 2: 210 * MINUTE}
+    assert starts["easy-reserved"] == {1: 150 * MINUTE, 2: HOUR + 1_000}
 
 
 def _merged(spans: list[tuple[int, int]]) -> list[tuple[int, int]]:

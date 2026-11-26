@@ -6,7 +6,7 @@ lie between the idle floor and full draw, so caps sometimes bind, sometimes not,
 sometimes infeasible. Every quantity is an integer.
 """
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
@@ -105,7 +105,10 @@ from the scenario as ``build_policy`` builds it: seeded parameters from ``ROOT_S
 horizon planner's calendar from the scenario's events."""
 
 
-DISPATCHES = ("fifo", "easy")
+DISPATCHES = ("fifo", "easy", "easy-reserved")
+"""FIFO; EASY whose deferred head stops its tenant's backfill (``deferred_backfill:
+blocked``); and EASY that backfills around a deferred head (``reserved``), the experiments'
+setting."""
 
 
 def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING, k: int = 1) -> Any:
@@ -130,7 +133,11 @@ class Shape:
     periodic checkpoints; ``events`` is the inclusive range of event counts; ``dispatch``
     is the engine's dispatcher. Jobs carry scheduler estimates from 1 minute to 5 hours,
     often below their service so they overrun, and with ``limit_estimates`` sometimes
-    none (the 14-day limit)."""
+    none (the 14-day limit). ``deferred_queue`` adds, when the tenant's GPU cap allows, a
+    full-node job arriving during the first event with one to three short one-GPU jobs
+    queued behind it: the cap tends to defer the wide head and admit the narrow followers,
+    which is where EASY ``reserved`` (backfill around a deferred head) departs from
+    ``blocked``."""
 
     tenants: tuple[tuple[str, int], ...] = (("A", 2), ("B", 1), ("C", 1))
     max_jobs: int = 10
@@ -142,6 +149,7 @@ class Shape:
     permille_step: int = 1
     dispatch: str = "fifo"
     limit_estimates: bool = True
+    deferred_queue: bool = True
 
 
 @st.composite
@@ -213,7 +221,54 @@ def instances(draw: st.DrawFn, shape: Shape | None = None) -> EngineInputs:
         target = draw(st.integers(floor - floor // 10, full))
         events.append(CurtailmentEvent(event_id, notice, start, end, target))
         time = end // MINUTE + draw(st.integers(0, 120))
-    return replace(inputs, events=tuple(events))
+    if shape.deferred_queue and draw(st.booleans()):
+        first_id = max(job.job_id for job in jobs) + 1
+        jobs.extend(_deferred_queue(draw, shape, tenants, used, events[0], first_id))
+        jobs.sort(key=lambda job: (job.submit_ms, job.job_id))
+    return replace(inputs, jobs=tuple(jobs), events=tuple(events))
+
+
+def _deferred_queue(
+    draw: st.DrawFn,
+    shape: Shape,
+    tenants: Sequence[TenantSpec],
+    used: dict[str, int],
+    event: CurtailmentEvent,
+    first_id: int,
+) -> list[JobSpec]:
+    """A full-node head arriving during ``event`` and short one-GPU jobs queued behind it."""
+    tenant = draw(st.sampled_from(tenants))
+    count = draw(st.integers(1, 3))
+    if shape.tenant_gpu_cap is not None and used[tenant.tenant] + GPUS_PER_NODE + count > (
+        shape.tenant_gpu_cap
+    ):
+        return []
+    used[tenant.tenant] += GPUS_PER_NODE + count
+    arrival = event.start_ms + draw(st.integers(0, (event.end_ms - event.start_ms) // 2))
+    interval = draw(st.sampled_from((20, 30, 45))) * MINUTE if shape.periodic else None
+    jobs = []
+    for index in range(count + 1):
+        head = index == 0
+        service = draw(st.integers(30, 120) if head else st.integers(2, 30)) * MINUTE
+        jobs.append(
+            JobSpec(
+                job_id=first_id + index,
+                tenant=tenant.tenant,
+                user=f"u{index % 3}",
+                submit_ms=arrival + index * 1_000,
+                service_ms=service,
+                predicted_service_ms=service,
+                gpus=GPUS_PER_NODE if head else 1,
+                nodes=1,
+                ckpt_interval_ms=interval,
+                ckpt_stall_ms=draw(st.sampled_from((0, 3_600))),
+                restore_ms=draw(st.sampled_from((0, 40_000))),
+                active_power_frac_permille=draw(st.integers(70, 87)) * 10,
+                priority_tier=0,
+                scheduler_estimate_ms=service + draw(st.integers(0, 5)) * MINUTE,
+            )
+        )
+    return jobs
 
 
 # ---------------------------------------------------------------------------- step functions
@@ -285,7 +340,11 @@ def run(inputs: EngineInputs, name: str, t_ms: int | None = None, **kwargs: Any)
 
 
 def with_dispatch(inputs: EngineInputs, dispatch: str) -> EngineInputs:
-    """The same instance under the named dispatcher."""
+    """The same instance under the named dispatcher and deferred-head rule."""
     if dispatch not in DISPATCHES:
         raise ValueError(f"Unknown dispatch {dispatch!r}")
-    return replace(inputs, dispatch="easy" if dispatch == "easy" else "fifo")
+    return replace(
+        inputs,
+        dispatch="fifo" if dispatch == "fifo" else "easy",
+        deferred_backfill="reserved" if dispatch == "easy-reserved" else "blocked",
+    )

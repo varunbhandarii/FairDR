@@ -9,7 +9,14 @@ from hypothesis import given
 from fairdr.core.engine import EngineInputs, observe_jobs
 from fairdr.model.inputs import JobSpec
 from tests.validation.dispatcher import backfill_bound, corrected_ms, progress_ms, replay
-from tests.validation.scenarios import DISPATCHES, MINUTE, Shape, instances, run
+from tests.validation.scenarios import (
+    DISPATCHES,
+    MINUTE,
+    Shape,
+    instances,
+    run,
+    with_dispatch,
+)
 
 
 @pytest.mark.parametrize("dispatch", DISPATCHES)
@@ -18,12 +25,13 @@ from tests.validation.scenarios import DISPATCHES, MINUTE, Shape, instances, run
 def test_independent_dispatcher_matches_zero_event_runs(
     data: EngineInputs, name: str, dispatch: str
 ) -> None:
-    quiet = replace(data, events=(), dispatch="easy" if dispatch == "easy" else "fifo")
+    # Without events no head is ever deferred, so both EASY rules replay as plain EASY.
+    quiet = replace(with_dispatch(data, dispatch), events=())
     observed = {o.job_id: o for o in observe_jobs(run(quiet, name))}
-    mine = replay(quiet.jobs, quiet.tenants, quiet.nodes, quiet.horizon_ms, dispatch=dispatch)
+    mine = replay(quiet.jobs, quiet.tenants, quiet.nodes, quiet.horizon_ms, dispatch=quiet.dispatch)
     assert mine.start_ms == {job_id: o.first_start_ms for job_id, o in observed.items()}
     assert mine.finish_ms == {job_id: o.finish_ms for job_id, o in observed.items()}
-    if dispatch == "easy":
+    if quiet.dispatch == "easy":
         fifo = replay(quiet.jobs, quiet.tenants, quiet.nodes, quiet.horizon_ms)
         hypothesis.event("backfill moved a start" if fifo != mine else "same as FIFO")
 
