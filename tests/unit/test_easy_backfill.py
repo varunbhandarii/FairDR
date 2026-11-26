@@ -5,18 +5,11 @@ job's service equals its scheduler estimate so the reservations come out exact."
 from dataclasses import replace
 from pathlib import Path
 
-from fairdr.core.engine import (
-    SCHEDULER_LIMIT_MS,
-    EngineInputs,
-    corrected_estimate,
-    create_sim,
-    observe_jobs,
-    records,
-    run_until,
-)
+from fairdr.core.engine import EngineInputs, create_sim, observe_jobs, records, run_until
 from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import TransitionReason
+from fairdr.policies.backfill import SCHEDULER_LIMIT_MS, corrected_estimate
 from fairdr.workload.estimates import LIMIT_MS
 from tests.fixtures.engine_cases import DEFAULT_POWER, Scripted, inputs, job
 

@@ -43,6 +43,7 @@ from fairdr.policies import baselines
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
 from fairdr.policies.common import projected_admission_w
 from fairdr.policies.fairdr import FairDR
+from tests.fixtures.engine_cases import assert_reservations_match
 from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
 
 MINUTE = 60_000
@@ -284,6 +285,12 @@ class EngineMachine(RuleBasedStateMachine):
             shared = projected_admission_w(view, job.job_id, placement, deadline_ms=deadline)
             assert _projected_admission(self.sim, index, placement, deadline) == shared
             assert _fits_power(self.sim, index, placement) is (shared <= target)
+
+    @invariant()
+    def the_engine_reservation_matches_the_view_reservation(self) -> None:
+        if self.sim is None or self.sim.inputs.dispatch != "easy":
+            return
+        assert_reservations_match(self.sim)
 
     @invariant()
     def the_twin_follows_the_same_trajectory(self) -> None:

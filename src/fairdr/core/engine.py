@@ -50,6 +50,7 @@ from fairdr.policies.api import (
     Resume,
     TenantUsageView,
 )
+from fairdr.policies.backfill import corrected_estimate, earliest_start, scheduler_estimate
 
 IntArray = NDArray[np.int64]
 HeapEntry = tuple[int, int, int, int, int, int]
@@ -83,10 +84,6 @@ class EngineInputs:
     resume_ramp_ms: int
     horizon_ms: int
     dispatch: Literal["fifo", "easy"] = "fifo"
-
-
-SCHEDULER_LIMIT_MS = 1_209_600_000
-"""The 14-day run-time limit, the scheduler's estimate for a job without its own."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1149,23 +1146,7 @@ def _dispatch(sim: Sim) -> None:
 
 def _estimate_ms(sim: Sim, index: int) -> int:
     """The scheduler's run-time estimate: the job's own, else the 14-day limit."""
-    estimate = sim._jobs[index].scheduler_estimate_ms
-    return SCHEDULER_LIMIT_MS if estimate is None else estimate
-
-
-def corrected_estimate(estimate_ms: int, progress_ms: int) -> int:
-    """A running job's estimate, corrected once it has been outlived.
-
-    A job whose useful work has reached its estimate gets the estimate doubled until it
-    exceeds the work done, capped at the 14-day limit (the prediction correction of
-    Tsafrir, Etsion and Feitelson, 2007). The corrected estimate is at most twice the work
-    done, so an overdue job still releases its slots soon in the reservation, rather than
-    now (which would forbid every backfill on its nodes) or after 14 days (which would turn
-    its nodes back into strict FIFO). A job past the limit is expected to end now."""
-    estimate = estimate_ms
-    while estimate <= progress_ms and estimate < SCHEDULER_LIMIT_MS:
-        estimate *= 2
-    return max(progress_ms, min(estimate, SCHEDULER_LIMIT_MS))
+    return scheduler_estimate(sim._jobs[index].scheduler_estimate_ms)
 
 
 def _estimated_end(sim: Sim, index: int) -> int:
@@ -1221,43 +1202,7 @@ def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
         end = _estimated_end(sim, index)
         for node_id, _ in sim._allocations[index]:
             releases.append((end, node_id, 1))
-    times = sorted({sim.now_ms, *(time for time, _, _ in releases)})
-    pending = sorted(releases)
-    cursor = 0
-    for time in times:
-        while cursor < len(pending) and pending[cursor][0] <= time:
-            _, node_id, count = pending[cursor]
-            if node_id in free:
-                free[node_id] += count
-            cursor += 1
-        nodes = _fit_counts(free, job.gpus, width)
-        if nodes is not None:
-            return time, nodes
-    return None
-
-
-def _fit_counts(free: dict[int, int], gpus: int, width: int) -> frozenset[int] | None:
-    """Nodes the placement rule would use given free-slot counts: best fit for a gang of
-    at most one node; otherwise whole free nodes in node-ID order, then a best-fit
-    remainder."""
-    if gpus <= width:
-        fitting = [(count, node_id) for node_id, count in free.items() if count >= gpus]
-        return frozenset((min(fitting)[1],)) if fitting else None
-    whole, remainder = divmod(gpus, width)
-    full = sorted(node_id for node_id, count in free.items() if count == width)
-    if len(full) < whole:
-        return None
-    chosen = set(full[:whole])
-    if remainder:
-        fitting = [
-            (count, node_id)
-            for node_id, count in free.items()
-            if node_id not in chosen and count >= remainder
-        ]
-        if not fitting:
-            return None
-        chosen.add(min(fitting)[1])
-    return frozenset(chosen)
+    return earliest_start(free, releases, sim.now_ms, job.gpus, width)
 
 
 def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool) -> None:
@@ -2049,6 +1994,7 @@ def _view(sim: Sim) -> ClusterView:
                 int(sim._state_enter[index]),
                 None if sim._checkpoint_end[index] < 0 else int(sim._checkpoint_end[index]),
                 None if sim._pause_event[index] < 0 else int(sim._pause_event[index]),
+                job.scheduler_estimate_ms,
             )
         )
         allocations.append(JobAllocationView(job.job_id, sim._allocations[index], active))
@@ -2099,6 +2045,8 @@ def _view(sim: Sim) -> ClusterView:
             for name in sorted(sim._tenant_usage, key=lambda value: value.encode())
         ),
         sim.inputs.resume_ramp_ms,
+        sim.inputs.dispatch,
+        sim.inputs.power.wake_ms,
     )
     sim._view_cache = result
     sim._view_cache_version = sim._version

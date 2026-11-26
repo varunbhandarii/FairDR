@@ -2,7 +2,7 @@
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
 from fairdr.model.inputs import CurtailmentEvent, TenantSpec
 from fairdr.model.records import (
@@ -40,6 +40,7 @@ class JobView:
     state_enter_ms: int
     checkpoint_end_ms: int | None
     pause_cause_event_id: int | None
+    scheduler_estimate_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +88,8 @@ class ClusterView:
     new_completions: tuple[CompletionObservation, ...]
     tenant_usage: tuple[TenantUsageView, ...]
     resume_ramp_ms: int
+    dispatch: Literal["fifo", "easy"] = "fifo"
+    wake_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
