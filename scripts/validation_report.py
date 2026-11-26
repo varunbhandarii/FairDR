@@ -334,10 +334,13 @@ def crn(matrix: Path) -> list[dict[str, Any]]:
 
 def dispatcher_check(dispatch: str) -> list[dict[str, Any]]:
     rows = []
-    for label, config in (
+    for label, configured in (
         ("sample", sample_config(0, "throughput-greedy", {})),
         ("full window", load_config(FULL)),
     ):
+        # The engine runs the dispatcher under test, whatever the scenario configures.
+        engine_config = configured.engine.model_copy(update={"dispatch": dispatch})
+        config = configured.model_copy(update={"engine": engine_config})
         started = time.perf_counter()
         jobs = load_jobs(config)
         inputs = build_engine_inputs(config, jobs, ())

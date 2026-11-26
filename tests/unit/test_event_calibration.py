@@ -29,22 +29,30 @@ DOCUMENT: dict[str, Any] = {
 }
 
 
-def write_reference(references: Path, config: RunConfig, seed: int, slice_bytes: bytes) -> None:
-    folder = references / f"reference-{seed}"
+def write_reference(
+    references: Path,
+    config: RunConfig,
+    seed: int,
+    slice_bytes: bytes,
+    history: bytes | None = None,
+    name: str = "reference",
+    power_w: int = 200000,
+) -> None:
+    folder = references / f"{name}-{seed}"
     folder.mkdir(parents=True)
     configuration = config.model_copy(update={"root_seed": seed}).model_dump(mode="json")
-    manifest = {
-        "configuration": configuration,
-        "identity": {
-            "run_id": f"run-{seed}",
-            "inputs_sha256": hashlib.sha256(slice_bytes).hexdigest(),
-        },
+    identity = {
+        "run_id": f"{name}-{seed}",
+        "inputs_sha256": hashlib.sha256(slice_bytes).hexdigest(),
     }
+    if history is not None:
+        identity["history_sha256"] = hashlib.sha256(history).hexdigest()
+    manifest = {"configuration": configuration, "identity": identity}
     (folder / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     (folder / "transitions.csv").write_text(
         "record_id,time_ms,power_before_w,power_after_w\n"
-        f"1,0,100000,{200000 + seed}\n"
-        f"2,{DAY_MS + 14 * HOUR_MS},{200000 + seed},50000\n",
+        f"1,0,100000,{power_w + seed}\n"
+        f"2,{DAY_MS + 14 * HOUR_MS},{power_w + seed},50000\n",
         encoding="utf-8",
     )
 
@@ -136,4 +144,53 @@ def test_curtailed_unreadable_and_duplicate_references_are_handled(tmp_path: Pat
     for name in ("manifest.json", "transitions.csv"):
         (duplicate / name).write_bytes((references / "reference-0" / name).read_bytes())
     with pytest.raises(ValueError, match="found 2"):
+        run(tmp_path, path)
+
+
+EASY = {**DOCUMENT, "engine": {"dispatch": "easy"}, "workload": {"scheduler_estimate": "recorded"}}
+HISTORY = b"job_id,elapsed_ms,user_history_ms\n1,0,\n"
+OTHER_HISTORY = b"job_id,elapsed_ms,user_history_ms\n1,0,60000\n"
+
+
+def setup_easy(tmp_path: Path) -> Path:
+    """EASY references for seeds 0 and 1 under two histories that differ in one estimate."""
+    slice_bytes = b"job_id\n1\n"
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "jobs.csv").write_bytes(slice_bytes)
+    (tmp_path / "data" / "jobs.scheduler.csv").write_bytes(HISTORY)
+    path = tmp_path / "run.yaml"
+    path.write_text(yaml.safe_dump(EASY), encoding="utf-8")
+    config = RunConfig.model_validate(EASY)
+    for seed in (0, 1):
+        write_reference(tmp_path / "references", config, seed, slice_bytes, HISTORY, "first")
+        write_reference(
+            tmp_path / "references", config, seed, slice_bytes, OTHER_HISTORY, "second", 300000
+        )
+    return path
+
+
+def test_easy_references_that_differ_only_in_history_are_told_apart(tmp_path: Path) -> None:
+    path = setup_easy(tmp_path)
+    assert [event.reference_power_w for event in run(tmp_path, path)][:1] == [200000]
+    (tmp_path / "data" / "jobs.scheduler.csv").write_bytes(OTHER_HISTORY)
+    assert [event.reference_power_w for event in run(tmp_path, path)][:1] == [300000]
+    (tmp_path / "data" / "jobs.scheduler.csv").write_bytes(HISTORY + b"2,0,\n")
+    with pytest.raises(ValueError, match="found 0"):
+        run(tmp_path, path)
+
+
+def test_easy_references_need_the_history_file_and_the_same_estimate_rule(
+    tmp_path: Path,
+) -> None:
+    path = setup_easy(tmp_path)
+    limit = {**EASY, "workload": {"scheduler_estimate": "limit"}}
+    path.write_text(yaml.safe_dump(limit), encoding="utf-8")
+    with pytest.raises(ValueError, match="found 0"):
+        run(tmp_path, path)
+    path.write_text(yaml.safe_dump(DOCUMENT), encoding="utf-8")
+    with pytest.raises(ValueError, match="found 0"):
+        run(tmp_path, path)
+    path.write_text(yaml.safe_dump(EASY), encoding="utf-8")
+    (tmp_path / "data" / "jobs.scheduler.csv").unlink()
+    with pytest.raises(ValueError, match="scheduler history file"):
         run(tmp_path, path)

@@ -1,12 +1,17 @@
 """Scenario configurations come from the quota table, numbered per scenario, by script only."""
 
 import csv
+import hashlib
 import json
 from pathlib import Path
 
 import pytest
 
 from fairdr.config import load_config
+from fairdr.experiments import single
+from fairdr.experiments.inputs import build_engine_inputs
+from fairdr.workload.adapter import HeliosSliceAdapter
+from fairdr.workload.estimates import JobHistory, history_path, read_history, write_history
 from scripts.generate_scenarios import generate, render
 
 COLUMNS = [
@@ -23,7 +28,8 @@ COLUMNS = [
 # Byte order puts upper case first: vcB < vcC < vcD < vcE < vca < vcb.
 QUOTAS = {"vca": 2, "vcB": 1, "vcC": 3, "vcb": 1, "vcD": 2, "vcE": 1}
 SAMPLE_TENANTS = ("vcB", "vcC", "vcD", "vca", "vcb")
-COMMITTED = Path(__file__).resolve().parents[2] / "configs/scenarios/venus_top5_2day.yaml"
+COMMITTED = Path(__file__).resolve().parents[2] / "configs/scenarios"
+FULL_WINDOW = ("venus_full_all15", "venus_full_top5", "venus_full_no_cancelled")
 # Full-window job IDs run 1 to 12, two per tenant in QUOTAS order (COMPLETED, then CANCELLED).
 # vcE's CANCELLED job ends last overall, vcE's COMPLETED job last among kept jobs, and vca's
 # CANCELLED job last among the sample's five tenants.
@@ -57,6 +63,11 @@ def repository(root: Path) -> Path:
         )
     ]
     write_slice(root / "data/interim/full.csv", full, "2020-09-01", "2020-09-27")
+    # Odd job IDs have a user history of that many minutes; even ones have none.
+    write_history(
+        history_path(root / "data/interim/full.csv"),
+        {row[0]: JobHistory(0, row[0] * 60_000 if row[0] % 2 else None) for row in full},
+    )
     sample = [
         [100 + index, tenant, "u", 1000, 60_000, 1, 1, "false", "FAILED"]
         for index, tenant in enumerate(SAMPLE_TENANTS)
@@ -152,15 +163,68 @@ def test_full_window_scenarios_carry_the_main_model_and_the_sample_its_registere
 ) -> None:
     configs = {name: load_config(path) for name, path in run(repository(tmp_path)).items()}
     model = {
-        name: (config.power.drain_empty_nodes, config.checkpoint.interval_ms)
+        name: (
+            config.power.drain_empty_nodes,
+            config.checkpoint.interval_ms,
+            config.engine.dispatch,
+        )
         for name, config in configs.items()
     }
     assert model == {
-        "venus_full_all15": (True, 1_800_000),
-        "venus_full_top5": (True, 1_800_000),
-        "venus_full_no_cancelled": (True, 1_800_000),
-        "venus_top5_2day": (False, None),
+        "venus_full_all15": (True, 1_800_000, "easy"),
+        "venus_full_top5": (True, 1_800_000, "easy"),
+        "venus_full_no_cancelled": (True, 1_800_000, "easy"),
+        "venus_top5_2day": (False, None, "fifo"),
     }
+
+
+def test_derived_slices_carry_the_full_window_history_of_their_jobs(tmp_path: Path) -> None:
+    root = repository(tmp_path)
+    run(root)
+    full = read_history(history_path(root / "data/interim/full.csv"))
+    for name in ("full_top5", "full_no_cancelled"):
+        target = root / f"data/interim/{name}.csv"
+        with target.open(encoding="utf-8") as stream:
+            jobs = {int(row["job_id"]) for row in csv.DictReader(stream)}
+        history = read_history(history_path(target))
+        assert history == {job_id: full[job_id] for job_id in jobs}
+        sidecar = json.loads(target.with_suffix(".json").read_text(encoding="utf-8"))
+        digest = hashlib.sha256(history_path(target).read_bytes()).hexdigest()
+        assert sidecar["history_sha256"] == digest
+
+
+def test_the_full_window_history_is_required_and_must_match_the_slice(tmp_path: Path) -> None:
+    root = repository(tmp_path)
+    histories = history_path(root / "data/interim/full.csv")
+    text = histories.read_text(encoding="utf-8")
+    histories.write_text(text + "99,0,\n", encoding="utf-8", newline="")
+    with pytest.raises(ValueError, match="exactly the full window's jobs"):
+        run(root)
+    histories.unlink()
+    with pytest.raises(ValueError, match="scheduler history file full.scheduler.csv"):
+        run(root)
+
+
+@pytest.mark.parametrize("name", FULL_WINDOW)
+def test_a_generated_full_window_scenario_runs_with_its_history_and_fails_without(
+    tmp_path: Path, name: str
+) -> None:
+    root = repository(tmp_path)
+    config = load_config(run(root)[name])
+    assert config.engine.dispatch == "easy" and config.reads_scheduler_history
+    workload = root / config.workload_path
+    jobs = HeliosSliceAdapter.for_config(config).load(workload, root_seed=0)
+    build_engine_inputs(config, jobs, ())
+    history = single.history_bytes(root, config)
+    assert history is not None and history == history_path(workload).read_bytes()
+    provenance = single.Provenance("a" * 40, b"lock", workload.read_bytes(), history)
+    prepared = single.prepare(config, jobs, (), provenance=provenance)
+    assert prepared.identity.history_sha256 == hashlib.sha256(history).hexdigest()
+    history_path(workload).unlink()
+    with pytest.raises(ValueError, match="scheduler history file"):
+        HeliosSliceAdapter.for_config(config).load(workload, root_seed=0)
+    with pytest.raises(ValueError, match="scheduler history file"):
+        single.history_bytes(root, config)
 
 
 def test_inputs_outside_the_repository_and_fractional_quotas_are_rejected(
@@ -176,6 +240,9 @@ def test_inputs_outside_the_repository_and_fractional_quotas_are_rejected(
         run(root)
 
 
-def test_the_committed_two_day_sample_is_in_generator_format() -> None:
-    text = COMMITTED.read_text(encoding="utf-8")
-    assert render(load_config(COMMITTED)) == text
+@pytest.mark.parametrize("name", (*FULL_WINDOW, "venus_top5_2day"))
+def test_the_committed_scenarios_are_in_generator_format(name: str) -> None:
+    path = COMMITTED / f"{name}.yaml"
+    config = load_config(path)
+    assert render(config) == path.read_text(encoding="utf-8")
+    assert config.engine.dispatch == ("fifo" if name == "venus_top5_2day" else "easy")

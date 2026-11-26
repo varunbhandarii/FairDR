@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from fairdr.config import RunConfig, load_config
 from fairdr.experiments.identity import canonical_config
+from fairdr.experiments.single import history_bytes
 from fairdr.workload.events import (
     DEPTH_PERCENT,
     DURATION_HOURS,
@@ -42,13 +43,19 @@ REFERENCE_FIELDS = ("workload_path", "topology", "policy", "power", "checkpoint"
 def reference_fields(configuration: dict) -> dict | None:
     """The settings that shape a zero-event reference, validated and canonically dumped.
 
-    Returns None for a configuration this code cannot validate, which therefore cannot match.
+    EASY dispatch reads the scheduler's estimates, so under it the estimate rule shapes the
+    reference too. Returns None for a configuration this code cannot validate, which
+    therefore cannot match.
     """
     try:
-        document = json.loads(canonical_config(RunConfig.model_validate(configuration)))
+        config = RunConfig.model_validate(configuration)
     except ValidationError:
         return None
-    return {field: document[field] for field in REFERENCE_FIELDS}
+    document = json.loads(canonical_config(config))
+    fields = {field: document[field] for field in REFERENCE_FIELDS}
+    if config.engine.dispatch == "easy":
+        fields["scheduler_estimate"] = config.workload.scheduler_estimate
+    return fields
 
 
 def load_reference(
@@ -57,11 +64,15 @@ def load_reference(
     expected_horizon_ms: int,
     expected: RunConfig | None = None,
     expected_inputs_sha256: str | None = None,
+    expected_history_sha256: str | None = None,
 ):
     """Load the one zero-event reference for a seed made with the expected settings.
 
     Both sides are compared after validation, so defaults left out of a YAML file and
-    equivalent spellings match the complete configuration a run manifest records.
+    equivalent spellings match the complete configuration a run manifest records. When
+    ``expected_inputs_sha256`` is given, the reference must also have used that workload
+    and the scheduler history ``expected_history_sha256`` (None for a run that read none),
+    so EASY references that differ only in their history are told apart.
     """
     matches = []
     wanted = None if expected is None else reference_fields(expected.model_dump(mode="json"))
@@ -90,7 +101,10 @@ def load_reference(
             continue
 
         if expected_inputs_sha256 is not None:
-            if manifest.get("identity", {}).get("inputs_sha256") != expected_inputs_sha256:
+            identity = manifest.get("identity", {})
+            if identity.get("inputs_sha256") != expected_inputs_sha256:
+                continue
+            if identity.get("history_sha256") != expected_history_sha256:
                 continue
 
         matches.append((manifest, transitions_path))
@@ -142,10 +156,14 @@ def calibrate(
     if not workload.is_file():
         raise ValueError(f"Workload file does not exist: {workload}")
     inputs_sha256 = hashlib.sha256(workload.read_bytes()).hexdigest()
+    history = history_bytes(root, config)
+    history_sha256 = None if history is None else hashlib.sha256(history).hexdigest()
     calendar = cluster_calendar(spec, window_start, config.horizon_ms)
 
     def reference_runner(seed: int):
-        return load_reference(seed, references, config.horizon_ms, config, inputs_sha256)
+        return load_reference(
+            seed, references, config.horizon_ms, config, inputs_sha256, history_sha256
+        )
 
     calibrated = calibrate_targets(
         calendar=calendar,
