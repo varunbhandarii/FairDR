@@ -28,6 +28,7 @@ from fairdr.model.records import (
 from fairdr.policies import baselines
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.fairdr import FairDR
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.attributes import event_tenant_orders, tenant_tiers
 
 MINUTE = 60_000
@@ -96,6 +97,8 @@ POLICIES: dict[str, PolicyFactory] = {
     "horizon-planner-no-forecast": lambda inputs, scoring, k: baselines.HorizonPlanner(
         scoring, False, (), baselines.DAY_MS * k
     ),
+    "least-debt-first": lambda inputs, scoring, k: LeastDebtFirst(scoring),
+    "water-filling": lambda inputs, scoring, k: WaterFilling(scoring),
 }
 """Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR, built
 from the scenario as ``build_policy`` builds it: seeded parameters from ``ROOT_SEED``, the

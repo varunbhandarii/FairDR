@@ -1,4 +1,4 @@
-"""Reference selectors for Reprieve's large-eta limit, used by tests and analyses.
+"""Reference selectors for Reprieve's large-eta limit.
 
 Reprieve scores a candidate ``p / (w * A + B)``, where ``w = (1 + D / Dbar) ** eta`` is its
 tenant's weight, ``A`` the expected added slowdown (or GPU-time held, in fallback) and
@@ -25,7 +25,8 @@ re-prune and resume order with the lexicographic key. It is a least-debt-first r
 min-max on the debt after the event. ``WaterFilling`` is the min-max counterpart: it
 charges each pick's predicted direct charge to its tenant within the selection and picks
 the tenant whose debt after the pick is lowest. Both keep FairDR's ledger and fallback
-window, so the same charges reach them as reach FairDR.
+window, so the same charges reach them as reach FairDR. ``policy.name`` selects them as
+``least-debt-first`` and ``water-filling``, with ``policy.scoring`` as their configuration.
 """
 
 from collections.abc import Mapping, Sequence

@@ -38,6 +38,8 @@ type PolicyName = Literal[
     "hypp-decayed",
     "horizon-planner",
     "horizon-planner-no-forecast",
+    "least-debt-first",
+    "water-filling",
 ]
 type SchedulerEstimate = Literal["user-history", "recorded", "limit"]
 

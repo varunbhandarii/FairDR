@@ -76,6 +76,8 @@ POLICIES = (
     "hypp-decayed",
     "horizon-planner",
     "horizon-planner-no-forecast",
+    "least-debt-first",
+    "water-filling",
 )
 """Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR."""
 FLOOR = "random-victim"

@@ -1,4 +1,5 @@
-"""Every baseline validates charge records against the run's tenant table as FairDR does."""
+"""Every baseline and reference policy validates charge records against the run's tenant
+table as FairDR does."""
 
 from collections.abc import Callable
 from dataclasses import replace
@@ -12,7 +13,8 @@ from fairdr.model.inputs import TenantSpec
 from fairdr.model.records import DirectCharge
 from fairdr.policies import baselines
 from fairdr.policies.api import CurtailmentPolicy
-from fairdr.policies.fairdr import FairDR
+from fairdr.policies.fairdr import FairDR, FairDRState
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.attributes import event_tenant_orders
 from tests.unit.test_fairdr_ledger import charge
 
@@ -34,7 +36,16 @@ BASELINES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "hypp-decayed": lambda: baselines.HyPPCumulativeWatts(SCORING, "decay"),
     "horizon-planner": lambda: baselines.HorizonPlanner(SCORING, True),
     "horizon-planner-no-forecast": lambda: baselines.HorizonPlanner(SCORING, False),
+    "least-debt-first": lambda: LeastDebtFirst(SCORING),
+    "water-filling": lambda: WaterFilling(SCORING),
 }
+LEDGER = ("least-debt-first", "water-filling")
+"""Policies that keep FairDR's debt ledger, so a valid charge also moves their debts."""
+REPLAY = (
+    charge(1, 7, "A", "pause", 0, 10, 16),
+    charge(2, 8, "B", "rollback", 10, 10, 8, 5),
+    charge(9, 9, "b", "restore", 10, 12, 8),
+)
 
 
 def _fresh(name: str, specs: tuple[TenantSpec, ...] = SPECS) -> tuple[Any, Any]:
@@ -64,7 +75,12 @@ def test_state_carries_the_tenant_table_in_utf8_order_whatever_the_input_order(
     _, state = _fresh(name)
     _, reverse = _fresh(name, tuple(reversed(SPECS)))
     assert state == reverse
-    table = state.watt_time if isinstance(state, baselines.HyPPState) else state.tenants
+    if isinstance(state, baselines.HyPPState):
+        table = state.watt_time
+    elif isinstance(state, FairDRState):
+        table = state.debts
+    else:
+        table = state.tenants
     assert [(row.tenant, row.quota_gpus) for row in table] == [("A", 16), ("B", 8), ("b", 8)]
 
 
@@ -83,18 +99,29 @@ def test_unknown_tenants_and_over_quota_charges_fail_as_they_fail_for_fairdr(
         policy.on_charge(record, state)
 
 
-@pytest.mark.parametrize("name", BASELINES)
+@pytest.mark.parametrize("name", [name for name in BASELINES if name not in LEDGER])
 def test_valid_replay_at_quota_advances_only_the_cursor_and_repeats_fail(name: str) -> None:
     policy, state = _fresh(name)
     initial = state
-    for record in (
-        charge(1, 7, "A", "pause", 0, 10, 16),
-        charge(2, 8, "B", "rollback", 10, 10, 8, 5),
-        charge(9, 9, "b", "restore", 10, 12, 8),
-    ):
+    for record in REPLAY:
         state = policy.on_charge(record, state)
     assert state.last_charge_record_id == 9
     assert replace(state, last_charge_record_id=None) == initial
+    with pytest.raises(ValueError, match="increase strictly"):
+        policy.on_charge(charge(9, 9, "b", "restore", 12, 14, 8), state)
+
+
+@pytest.mark.parametrize("name", LEDGER)
+def test_valid_replay_at_quota_charges_fairdrs_ledger_and_repeats_fail(name: str) -> None:
+    policy, state = _fresh(name)
+    fairdr = FairDR(SCORING)
+    ledger = fairdr.init_state(SPECS)
+    for record in REPLAY:
+        state = policy.on_charge(record, state)
+        ledger = fairdr.on_charge(record, ledger)
+    assert state == ledger
+    assert state.last_charge_record_id == 9
+    assert [row.charged_gpu_ms for row in state.debts] == [160, 40, 16]
     with pytest.raises(ValueError, match="increase strictly"):
         policy.on_charge(charge(9, 9, "b", "restore", 12, 14, 8), state)
 

@@ -44,6 +44,7 @@ from fairdr.policies.admission import AdmissionAwareFairDR
 from fairdr.policies.api import Action, ClusterView, CurtailmentPolicy
 from fairdr.policies.common import projected_admission_w
 from fairdr.policies.fairdr import FairDR
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.attributes import event_tenant_orders
 from tests.fixtures.engine_cases import assert_reservations_match
 from tests.fixtures.views import ALLOCATED, GPUS_PER_NODE, TENANT_NAMES, check_view, tenants
@@ -86,6 +87,8 @@ BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "hypp-decayed": lambda inputs: baselines.HyPPCumulativeWatts(CONFIG, "decay", 360 * MINUTE),
     "horizon-planner": lambda inputs: baselines.HorizonPlanner(CONFIG, True, inputs.events),
     "horizon-planner-no-forecast": lambda inputs: baselines.HorizonPlanner(CONFIG, False),
+    "least-debt-first": lambda inputs: LeastDebtFirst(CONFIG),
+    "water-filling": lambda inputs: WaterFilling(CONFIG),
 }
 
 

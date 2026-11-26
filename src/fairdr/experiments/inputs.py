@@ -13,6 +13,7 @@ from fairdr.policies.admission import AdmissionAwareFairDR
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.common import _require_int
 from fairdr.policies.fairdr import FairDR
+from fairdr.policies.limits import LeastDebtFirst, WaterFilling
 from fairdr.workload.attributes import event_tenant_orders, tenant_tiers
 
 
@@ -120,5 +121,9 @@ def build_policy(
             return baselines.HorizonPlanner(scoring, True, tuple(events))
         case "horizon-planner-no-forecast":
             return baselines.HorizonPlanner(scoring, False)
+        case "least-debt-first":
+            return LeastDebtFirst(scoring)
+        case "water-filling":
+            return WaterFilling(scoring)
         case "fixed-priority":
             return baselines.FixedPriority(tenant_tiers(root_seed, names))
