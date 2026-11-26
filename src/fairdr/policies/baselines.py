@@ -1395,7 +1395,7 @@ class HorizonPlanner:
 
     Each decision commits only the current event's pause set, chosen by the shared rescored
     greedy loop with Reprieve's harm at weight one, ``delta_j + lambda * c_j``, plus the
-    cost the pause induces at later events in the look-ahead window: a pause that pushes a
+    cost the pause induces at later events it can reach: a pause that pushes a
     job's predicted finish past a later event's start adds that job's freeable watts to
     the later event's need, priced at the event's shadow price, the harm per watt of its
     cheapest relief (the greedy's first pick there). Finish times come from the predicted
@@ -1403,19 +1403,24 @@ class HorizonPlanner:
     resumes), and later events treat relief as additive. Reprieve's prune follows.
 
     ``forecast`` with ``calendar`` (the run's event calendar, known before time zero) plans
-    over the events that start once the current one ends and before ``now + horizon_ms``;
-    without a forecast, or with no such event, the planner takes throughput-greedy's own
-    code path and returns exactly its actions. The completion window and fallback flag are
+    over every event that starts once the current one ends: a pause can push a finish past
+    any of them, and an event after every live job's predicted finish plus its pause delay
+    induces nothing, so the whole remaining calendar is exactly the set a pause could
+    affect. ``horizon_ms``, when given, keeps only events starting before
+    ``now + horizon_ms``, for a sensitivity analysis. Without a forecast, or with no such
+    event, the planner takes throughput-greedy's own code path and returns exactly its
+    actions. The completion window and fallback flag are
     kept as throughput-greedy keeps them; finish-time projections use the predictions even
     in fallback mode, so prediction error degrades the forecast."""
 
     config: FairDRConfig
     forecast: bool
     calendar: tuple[CurtailmentEvent, ...] = ()
-    horizon_ms: int = DAY_MS
+    horizon_ms: int | None = None
 
     def __post_init__(self) -> None:
-        common._require_int("horizon_ms", self.horizon_ms, minimum=1)
+        if self.horizon_ms is not None:
+            common._require_int("horizon_ms", self.horizon_ms, minimum=1)
         if not self.forecast and self.calendar:
             raise ValueError("The no-forecast arm is given no calendar")
         ids = [event.event_id for event in self.calendar]
@@ -1430,14 +1435,16 @@ class HorizonPlanner:
         return GreedyState(_tenant_table(tenants), None, (), False)
 
     def _future(self, view: ClusterView, event: CurtailmentEvent) -> tuple[CurtailmentEvent, ...]:
-        """Calendar events starting once ``event`` ends and before the window closes."""
-        horizon = view.now_ms + self.horizon_ms
+        """Calendar events starting once ``event`` ends, and before ``now + horizon_ms``
+        when a window is set."""
         return tuple(
             sorted(
                 (
                     entry
                     for entry in self.calendar
-                    if entry.event_id != event.event_id and event.end_ms <= entry.start_ms < horizon
+                    if entry.event_id != event.event_id
+                    and event.end_ms <= entry.start_ms
+                    and (self.horizon_ms is None or entry.start_ms < view.now_ms + self.horizon_ms)
                 ),
                 key=lambda entry: (entry.start_ms, entry.event_id),
             )
