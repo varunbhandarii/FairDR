@@ -18,10 +18,11 @@ from fairdr.policies.baselines import (
     PerEventProportional,
     RoundRobinBurden,
     TenantWattTime,
+    ThemisStyle,
     ThroughputGreedy,
 )
 from fairdr.workload.attributes import event_tenant_orders
-from tests.fixtures.micro import MINUTE, a1, a2, c1, c3, h1, h2, h3, run, ti1, victims
+from tests.fixtures.micro import MINUTE, a1, a2, c1, c3, h1, h2, h3, run, th1, ti1, victims
 
 CONFIG = FairDRConfig(eta=Decimal(0))
 
@@ -182,3 +183,22 @@ def test_ti1_continuous_las_sheds_the_most_attained_gang_until_attainment_crosse
     # Discretized Tiresias would put both in its second queue and preempt the later start,
     # J2, at every event.
     assert victims(run(ti1(), AstraeaStyle())) == [[1], [1], [1], [1], [2]]
+
+
+# Themis (Mahajan et al., NSDI 2020, section 3.2 and Pseudocode 1), tenant level: shed where
+# the projected finish-time ratio T_sh / T_id stays smallest, min-max over tenants.
+
+
+def test_th1_themis_style_pauses_the_job_whose_ratio_rises_least_even_twice() -> None:
+    # One gang per tenant, so T_id is the predicted service (N = 1, 8 GPUs of quota 8).
+    # E0 (notice 50): pausing J1 gives A 3,060/3,000 = 1.02, pausing J2 gives B 660/600 =
+    # 1.1; max 1.02 < 1.1. E1 (notice 170): A is at 3,060/3,000 = 1.02; pausing J1 gives
+    # 1.04, pausing J2 gives 1.1. With two tenants floor(0.2 * 2) = 0 are protected.
+    assert victims(run(th1(), ThemisStyle(CONFIG))) == [[1], [1]]
+
+
+def test_th1_burden_and_attainment_currencies_switch_to_b() -> None:
+    # HyPP: A 25,200 > B 12,600 W·min per GPU. Astraea-style: rho_A = (880 + 560) / 1,920
+    # = 0.75 < rho_B = (1,360 + 560) / 1,920 = 1. Round-robin: B's turn.
+    for policy in (HyPPCumulativeWatts(CONFIG), AstraeaStyle(), RoundRobinBurden()):
+        assert victims(run(th1(), policy)) == [[1], [2]], policy.name

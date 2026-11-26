@@ -262,3 +262,29 @@ def rv1() -> EngineInputs:
         tuple(event(k + 1, 60 + 120 * k, 120 + 120 * k, 3_920) for k in range(3)),
         500,
     )
+
+
+def th1() -> EngineInputs:
+    """Themis TH1: A a long gang (3,000), B a short one (600); two events each need one."""
+    return instance(
+        TWO_NODES,
+        (job(1, "A", 8, 3_000), job(2, "B", 8, 600)),
+        (event(1, 60, 120, 2_160), event(2, 180, 240, 2_160)),
+        400,
+    )
+
+
+def th2() -> EngineInputs:
+    """Themis TH2: five one-node tenants. A's long gang J6 queued behind J1 until 100,
+    so A is worst off; B to E each run a 600-minute gang. The event at 160 needs one."""
+    names = ("A", "B", "C", "D", "E")
+    return instance(
+        tuple(TenantSpec(name, 8, (index,)) for index, name in enumerate(names)),
+        (
+            job(1, "A", 8, 100),
+            job(6, "A", 8, 3_000),
+            *(job(index + 2, name, 8, 600) for index, name in enumerate(names[1:])),
+        ),
+        (event(1, 160, 220, 7_920),),
+        300,
+    )

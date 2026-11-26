@@ -39,6 +39,7 @@ POLICIES: dict[str, Callable[[], CurtailmentPolicy[Any]]] = {
     "random-victim": lambda: baselines.RandomVictim(
         event_tenant_orders(0, ("A", "B"), range(1, 4))
     ),
+    "themis-style": lambda: baselines.ThemisStyle(SCORING),
 }
 
 

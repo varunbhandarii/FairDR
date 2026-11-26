@@ -80,6 +80,7 @@ BASELINES: dict[str, Callable[[EngineInputs], CurtailmentPolicy[Any]]] = {
     "fairdr-admission-aware": lambda inputs: AdmissionAwareFairDR(FairDRConfig(eta=Decimal(1))),
     "equal-cap": lambda inputs: baselines.EqualCapByEntitlement(CONFIG, _orders(inputs)),
     "random-victim": lambda inputs: baselines.RandomVictim(_orders(inputs)),
+    "themis-style": lambda inputs: baselines.ThemisStyle(CONFIG),
 }
 
 
