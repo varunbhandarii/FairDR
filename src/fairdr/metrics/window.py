@@ -1,4 +1,4 @@
-"""Waiting mass and the choice of the attribution window.
+"""Waiting mass and the re-synchronization diagnostic of the attribution window.
 
 A job's projected completion ``C_j(t) = t + S_j - P_j(t)`` grows at rate 1 exactly while
 the job has arrived, is unfinished and makes no progress (queued, deferred, paused,
@@ -13,6 +13,11 @@ where ``W_b,u(t)`` sums the GPUs of ``u``'s waiting jobs in branch ``b``. Attrib
 final once the two branches' waiting GPUs agree for good: the queues have re-synchronized.
 Both quantities come from each branch's transition and charge records, so one long branch
 per event evaluates every shorter window. Values are exact integers.
+
+The headline window runs to the next notice or the horizon; fixed windows are a
+sensitivity. The share of GPU-weighted |A| from re-synchronized pairs is a diagnostic,
+reported exactly and with a tolerance of ``RESYNC_TOLERANCE`` of the larger branch's
+waiting GPUs.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -35,12 +40,12 @@ WAITING_STATES = frozenset(
 """Arrived, unfinished states in which a job makes no progress."""
 RESYNC_MS = 3_600_000
 """How long the branches' waiting GPUs must agree for a pair to count as re-synchronized."""
-SHARE = Fraction(95, 100)
-"""Share of GPU-weighted |A| that must come from re-synchronized pairs."""
+RESYNC_TOLERANCE = Fraction(1, 100)
+"""The sensitivity version's tolerance: at every instant of the final hour the branches'
+waiting GPUs may differ by up to this share of the larger of the two."""
 HOUR_MS = 3_600_000
 WINDOW_GRID_MS = (HOUR_MS, 3 * HOUR_MS, 6 * HOUR_MS, 12 * HOUR_MS)
-"""Candidate windows ``W`` after the event's end; the last candidate is to the next notice."""
-DEFAULT_WINDOW_MS = 12 * HOUR_MS
+"""Fixed windows ``W`` after the event's end; the last option runs to the next notice."""
 
 
 def waiting_records(
@@ -150,25 +155,32 @@ def resynchronized(
     end_ms: int,
     *,
     span_ms: int = RESYNC_MS,
+    tolerance: Fraction = Fraction(0),
 ) -> bool:
     """True when the branches' waiting GPUs agree, with no rollback, over the final span.
 
-    The span is ``[max(start, end - span_ms), end_ms)``.
+    The span is ``[max(start, end - span_ms), end_ms)``. With a ``tolerance``, agreeing means
+    ``|W_curt - W_cf| <= tolerance * max(W_curt, W_cf)`` at every instant of the span; the
+    default 0 asks for equality.
     """
+    if not 0 <= tolerance < 1:
+        raise ValueError("The tolerance must lie in [0, 1)")
     left, right = _steps(curtailed, tenant), _steps(counterfactual, tenant)
     begin = max(left[0].time_ms, end_ms - span_ms)
     times = {begin} | {row.time_ms for row in (*left, *right) if begin <= row.time_ms < end_ms}
     for time_ms in times:
-        if _level_at(left, time_ms) != _level_at(right, time_ms):
+        ours, theirs = _level_at(left, time_ms), _level_at(right, time_ms)
+        if abs(ours - theirs) > tolerance * max(ours, theirs):
             return False
     return not any(row.rollback_gpu_ms and begin <= row.time_ms < end_ms for row in (*left, *right))
 
 
 @dataclass(frozen=True, slots=True)
 class WindowOption:
-    """One candidate window: its end per event, |A| totals and the re-synchronized share.
+    """One window: |A| totals and the re-synchronized shares, exact and with tolerance.
 
     ``window_ms`` is ``W`` after each event's end, or ``None`` for "to the next notice".
+    The ``tolerant_`` fields count pairs re-synchronized within ``RESYNC_TOLERANCE``.
     """
 
     window_ms: int | None
@@ -177,10 +189,9 @@ class WindowOption:
     share: Fraction | None
     pairs: int
     resynchronized_pairs: int
-
-    @property
-    def passes(self) -> bool:
-        return self.share is None or self.share >= SHARE
+    tolerant_abs_gpu_ms: int = 0
+    tolerant_share: Fraction | None = None
+    tolerant_pairs: int = 0
 
 
 def evaluate_windows(
@@ -189,8 +200,9 @@ def evaluate_windows(
     tenants: Sequence[str],
     *,
     grid_ms: Sequence[int] = WINDOW_GRID_MS,
+    tolerance: Fraction = RESYNC_TOLERANCE,
 ) -> tuple[WindowOption, ...]:
-    """Every candidate window from one long branch per event.
+    """Every window from one long branch per event, with both re-synchronized shares.
 
     ``long_windows`` maps each event to ``(cut_ms, event_end_ms, long_end_ms)``, the long
     branch running from the cut to the next notice or the horizon. A candidate ``W`` ends
@@ -201,7 +213,7 @@ def evaluate_windows(
         by_event.setdefault(row.event_id, {}).setdefault(row.branch, []).append(row)
     options: list[WindowOption] = []
     for window_ms in (*grid_ms, None):
-        total = resynced = pairs = synced_pairs = 0
+        total = resynced = pairs = synced_pairs = tolerant = tolerant_pairs = 0
         for event_id, (_, event_end_ms, long_end_ms) in sorted(long_windows.items()):
             end_ms = (
                 long_end_ms if window_ms is None else min(event_end_ms + window_ms, long_end_ms)
@@ -215,6 +227,9 @@ def evaluate_windows(
                 if resynchronized(curtailed, counterfactual, tenant, end_ms):
                     synced_pairs += 1
                     resynced += magnitude
+                if resynchronized(curtailed, counterfactual, tenant, end_ms, tolerance=tolerance):
+                    tolerant_pairs += 1
+                    tolerant += magnitude
         options.append(
             WindowOption(
                 window_ms,
@@ -223,25 +238,9 @@ def evaluate_windows(
                 Fraction(resynced, total) if total else None,
                 pairs,
                 synced_pairs,
+                tolerant,
+                Fraction(tolerant, total) if total else None,
+                tolerant_pairs,
             )
         )
     return tuple(options)
-
-
-def choose_window(options: Sequence[WindowOption]) -> WindowOption:
-    """The pre-registered rule: keep 12 h if at least 95 percent of GPU-weighted |A| comes
-    from pairs re-synchronized for an hour; otherwise the smallest longer candidate that
-    passes, else the window to the next notice."""
-    by_length = {option.window_ms: option for option in options}
-    default = by_length.get(DEFAULT_WINDOW_MS)
-    if default is not None and default.passes:
-        return default
-    longer = [
-        option
-        for option in options
-        if option.window_ms is None or option.window_ms > DEFAULT_WINDOW_MS
-    ]
-    for option in longer:
-        if option.passes:
-            return option
-    return longer[-1] if longer else options[-1]

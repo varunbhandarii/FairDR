@@ -1,12 +1,14 @@
-"""Waiting mass and the window rule on Toy 1, against hand-derived step functions."""
+"""Waiting mass and the re-synchronization diagnostic on Toy 1 and hand-built steps."""
 
 from fractions import Fraction
 
+import pytest
+
 from fairdr.experiments.attribution import run_attribution
+from fairdr.metrics.api import WaitingRecord
 from fairdr.metrics.window import (
-    WindowOption,
+    RESYNC_TOLERANCE,
     attributed_from_waiting,
-    choose_window,
     evaluate_windows,
     resynchronized,
 )
@@ -19,8 +21,8 @@ HOUR = 60 * M
 
 def _long_run():  # noqa: ANN202 - test helper
     inputs = toy1()
-    # A window longer than the horizon: the long branch runs to H = 1,000 min.
-    return inputs, run_attribution(inputs, POLICIES["throughput-greedy"](), window_ms=10**9)
+    # The default window runs to the next notice or the horizon: here H = 1,000 min.
+    return inputs, run_attribution(inputs, POLICIES["throughput-greedy"]())
 
 
 def test_toy1_waiting_step_functions_match_the_timeline() -> None:
@@ -54,7 +56,7 @@ def test_the_waiting_mass_identity_gives_toy1_attribution() -> None:
     assert total == 1_008 * M
 
 
-def test_the_window_rule_keeps_twelve_hours_on_toy1() -> None:
+def test_the_window_table_on_toy1() -> None:
     inputs, result = _long_run()
     event = inputs.events[0]
     (window,) = result.windows
@@ -81,17 +83,48 @@ def test_the_window_rule_keeps_twelve_hours_on_toy1() -> None:
         (None, 1_008, 1_008, 2),
     ]
     assert [o.share for o in options] == [0, 0, 1, 1, 1]
-    assert choose_window(options).window_ms == 12 * HOUR
-
-
-def test_the_rule_falls_back_to_the_next_notice_when_twelve_hours_fail() -> None:
-    def option(window_ms: int | None, share: Fraction) -> WindowOption:
-        return WindowOption(window_ms, 100, int(100 * share), share, 1, 1)
-
-    failing = [
-        option(HOUR, Fraction(1)),
-        option(12 * HOUR, Fraction(1, 2)),
-        option(None, Fraction(96, 100)),
+    # B's queues differ by 8 of at most 16 GPUs until 243 min: far beyond 1 percent, so the
+    # tolerant version agrees with the exact one here.
+    assert [(o.tolerant_abs_gpu_ms, o.tolerant_share, o.tolerant_pairs) for o in options] == [
+        (o.resynchronized_abs_gpu_ms, o.share, o.resynchronized_pairs) for o in options
     ]
-    assert choose_window(failing).window_ms is None
-    assert choose_window([option(12 * HOUR, Fraction(95, 100))]).window_ms == 12 * HOUR
+
+
+def _steps(branch: str, levels: list[tuple[int, int]], lost: int = 0) -> list[WaitingRecord]:
+    rows = [WaitingRecord(1, branch, "A", t * M, level, 0) for t, level in levels]
+    if lost:
+        rows.append(WaitingRecord(1, branch, "A", 90 * M, levels[-1][1], lost))
+    return rows
+
+
+def test_the_tolerant_version_allows_one_percent_of_the_larger_branch() -> None:
+    assert RESYNC_TOLERANCE == Fraction(1, 100)
+    curtailed = _steps("curtailed", [(0, 1_000), (30, 1_000)])
+    # 1,000 against 990 over the final hour [60, 120): within 1 percent of 1,000.
+    within = _steps("counterfactual", [(0, 500), (30, 990)])
+    assert resynchronized(curtailed, within, "A", 120 * M, tolerance=RESYNC_TOLERANCE)
+    assert not resynchronized(curtailed, within, "A", 120 * M)
+    # 989 is 11 GPUs away, more than 10.
+    beyond = _steps("counterfactual", [(0, 500), (30, 989)])
+    assert not resynchronized(curtailed, beyond, "A", 120 * M, tolerance=RESYNC_TOLERANCE)
+    # The bound is 1 percent of the larger branch, either way round.
+    assert resynchronized(within, curtailed, "A", 120 * M, tolerance=RESYNC_TOLERANCE)
+    # An earlier difference does not count: 500 against 1,000 ends at 30 min.
+    assert not resynchronized(curtailed, within, "A", 89 * M, tolerance=RESYNC_TOLERANCE)
+    # A rollback inside the hour is never re-synchronized, whatever the tolerance.
+    rolled = _steps("counterfactual", [(0, 500), (30, 1_000)], lost=60_000)
+    assert not resynchronized(curtailed, rolled, "A", 120 * M, tolerance=RESYNC_TOLERANCE)
+    assert resynchronized(curtailed, rolled, "A", 90 * M, tolerance=RESYNC_TOLERANCE)
+    with pytest.raises(ValueError, match="tolerance"):
+        resynchronized(curtailed, within, "A", 120 * M, tolerance=Fraction(1))
+
+
+def test_the_tolerant_share_counts_pairs_within_one_percent() -> None:
+    curtailed = _steps("curtailed", [(0, 1_000), (30, 1_000)])
+    counterfactual = _steps("counterfactual", [(0, 0), (30, 990)])
+    options = evaluate_windows({1: (0, 10 * M, 200 * M)}, curtailed + counterfactual, ("A",))
+    final = options[-1]
+    # |A| at 200 min: 1,000 GPUs for 30 min plus 10 GPUs for 170 min.
+    assert final.total_abs_gpu_ms == (1_000 * 30 + 10 * 170) * M
+    assert (final.share, final.resynchronized_pairs) == (0, 0)
+    assert (final.tolerant_share, final.tolerant_pairs) == (1, 1)

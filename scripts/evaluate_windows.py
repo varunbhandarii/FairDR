@@ -1,13 +1,16 @@
-"""Evaluate attribution windows from one long branch per event and apply the window rule.
+"""Evaluate attribution windows from one long branch per event: the re-synchronization
+diagnostic.
 
 RUNS is a run folder or a folder of run folders. For each run with an attribution
 export, the run is re-simulated from its manifest and hashed workload slice (under
---data-root) with a window reaching the next notice or the horizon, and each tenant-event
-pair's attributed delay and re-synchronization are read off the waiting-GPU step
-functions for W = 1, 3, 6 and 12 hours after the event's end and to the next notice. The
-rule keeps 12 hours when at least 95 percent of GPU-weighted |A| comes from pairs whose
-branches agreed for the last hour; otherwise it takes the next longer passing window.
-Writes windows.csv (per run and window) and summary.md to a new OUT folder.
+--data-root) with each window reaching the next notice or the horizon (the headline
+window), and each tenant-event pair's attributed delay and re-synchronization are read off
+the waiting-GPU step functions for W = 1, 3, 6 and 12 hours after the event's end and to
+the next notice. A pair is re-synchronized when its branches' waiting GPUs agreed, with no
+rollback, over the last hour: exactly, and within 1 percent of the larger branch (a
+sensitivity). The shares of GPU-weighted |A| from re-synchronized pairs are diagnostics;
+they do not choose the window. Writes windows.csv (per run and window) and summary.md to a
+new OUT folder.
 """
 
 import argparse
@@ -22,10 +25,8 @@ from fairdr.config import RunConfig
 from fairdr.experiments.attribution import run_attribution
 from fairdr.experiments.headline import label, load_folder, rebuild_inputs
 from fairdr.experiments.inputs import build_policy
-from fairdr.metrics.window import WindowOption, choose_window, evaluate_windows
+from fairdr.metrics.window import RESYNC_TOLERANCE, WindowOption, evaluate_windows
 
-LONG_WINDOW_MS = 10**15
-"""Longer than any horizon, so each window runs to the next notice or the horizon."""
 HOUR_MS = 3_600_000
 
 
@@ -38,6 +39,7 @@ def _combine(options: Sequence[Sequence[WindowOption]]) -> tuple[WindowOption, .
     for column in zip(*options, strict=True):
         total = sum(option.total_abs_gpu_ms for option in column)
         synced = sum(option.resynchronized_abs_gpu_ms for option in column)
+        tolerant = sum(option.tolerant_abs_gpu_ms for option in column)
         combined.append(
             WindowOption(
                 column[0].window_ms,
@@ -46,6 +48,9 @@ def _combine(options: Sequence[Sequence[WindowOption]]) -> tuple[WindowOption, .
                 Fraction(synced, total) if total else None,
                 sum(option.pairs for option in column),
                 sum(option.resynchronized_pairs for option in column),
+                tolerant,
+                Fraction(tolerant, total) if total else None,
+                sum(option.tolerant_pairs for option in column),
             )
         )
     return tuple(combined)
@@ -74,13 +79,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "resynchronized_pairs",
                 "abs_attributed_gpu_ms",
                 "resynchronized_abs_gpu_ms",
+                "tolerant_resynchronized_pairs",
+                "tolerant_resynchronized_abs_gpu_ms",
             )
         )
         for run in sorted(runs, key=lambda item: item.manifest["identity"]["run_id"]):
             inputs = rebuild_inputs(run, args.data_root)
             config = RunConfig.model_validate(run.configuration)
             policy = build_policy(config, inputs.tenants, config.root_seed)
-            result = run_attribution(inputs, policy, window_ms=LONG_WINDOW_MS)
+            result = run_attribution(inputs, policy, window_ms=None)
             ends = {event.event_id: event.end_ms for event in inputs.events}
             long_windows = {
                 item.window.event_id: (
@@ -105,21 +112,28 @@ def main(argv: Sequence[str] | None = None) -> None:
                         option.resynchronized_pairs,
                         option.total_abs_gpu_ms,
                         option.resynchronized_abs_gpu_ms,
+                        option.tolerant_pairs,
+                        option.tolerant_abs_gpu_ms,
                     )
                 )
             print(f"{label(run)} seed {run.root_seed}: done", flush=True)
     everything = _combine(
         [options for runs_options in by_label.values() for options in runs_options]
     )
-    chosen = choose_window(everything)
+    percent = f"{float(RESYNC_TOLERANCE) * 100:g}"
     lines = [
         "# Attribution window from one long branch",
         "",
         "Share of GPU-weighted |A(u,e)| from tenant-event pairs whose branches' waiting GPUs "
-        "agreed over the last hour of the window, pooled over runs.",
+        "agreed, with no rollback, over the last hour of the window, pooled over runs: "
+        f"exactly per policy and for all runs, and within {percent} percent of the larger "
+        "branch for all runs. The headline window runs to the next notice or the horizon; "
+        "12 h is a sensitivity. The shares are diagnostics and choose nothing.",
         "",
-        "| Window | " + " | ".join(sorted(by_label)) + " | All runs | Re-synchronized pairs |",
-        "|---|" + "---|" * (len(by_label) + 2),
+        "| Window | "
+        + " | ".join(sorted(by_label))
+        + f" | All runs | All runs, {percent}% | Re-synchronized pairs | {percent}% |",
+        "|---|" + "---|" * (len(by_label) + 4),
     ]
     per_label = {name: _combine(items) for name, items in by_label.items()}
     for index, option in enumerate(everything):
@@ -127,21 +141,20 @@ def main(argv: Sequence[str] | None = None) -> None:
         for name in sorted(by_label):
             share = per_label[name][index].share
             cells.append("n/a" if share is None else f"{float(share):.4f}")
-        share = option.share
         lines.append(
             f"| {_name(option.window_ms)} | "
             + " | ".join(cells)
-            + f" | {'n/a' if share is None else f'{float(share):.4f}'} "
-            + f"| {option.resynchronized_pairs} / {option.pairs} |"
+            + f" | {_share(option.share)} | {_share(option.tolerant_share)} "
+            + f"| {option.resynchronized_pairs} / {option.pairs} "
+            + f"| {option.tolerant_pairs} / {option.pairs} |"
         )
-    lines += [
-        "",
-        f"Rule: keep 12 h if its share is at least 0.95, else the next longer passing window. "
-        f"Chosen: **{_name(chosen.window_ms)}**.",
-        "",
-    ]
+    lines.append("")
     (args.out / "summary.md").write_text("\n".join(lines), encoding="utf-8", newline="\n")
-    print(f"Chosen window: {_name(chosen.window_ms)}; wrote {args.out}")
+    print(f"Wrote {args.out}")
+
+
+def _share(value: Fraction | None) -> str:
+    return "n/a" if value is None else f"{float(value):.4f}"
 
 
 if __name__ == "__main__":
