@@ -392,7 +392,12 @@ def test_tau_recomputes_the_slowdowns_and_the_short_job_share(
         assert {row["attributed_slowdown"] for row in tenants if row["tenant"] == "B"} == {m1}
         assert {row["tau_ms"] for row in _rows(out / "tests.csv")} == {shown}
         paired = _rows(out / "paired.csv")
-        assert [row["metric"] for row in paired] == ["M1", "M2", "M3", "M4", "M5", "M6"]
+        assert [(row["metric"], row["tenant"]) for row in paired] == [
+            *((metric, "") for metric in ("M1", "M2", "M3", "M4", "M5", "M6", "Jain")),
+            ("rho_u", "A"),
+            ("rho_u", "B"),
+            ("worst_rho", ""),
+        ]
         assert {row["tau_ms"] for row in paired} == {shown}
         summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
         assert summary["tau_ms"] == int(shown)
@@ -463,43 +468,67 @@ def test_the_short_job_share_is_undefined_without_net_harm_to_the_worst_tenant(
     assert short_job_share(toy1().jobs, offset, tau) == ShortJobShare("B", 2, 1, None)
 
 
-# --- Paired comparisons of M2 to M6 ----------------------------------------------------------
+# --- Paired comparisons of the secondary metrics ---------------------------------------------
 
+BASELINE = "throughput-greedy"
+LABELS = ("fairdr eta=1", "fairdr eta=2")
 SYNTHETIC: dict[str, dict[str, list[Any]]] = {
     "M1": {
-        "throughput-greedy": [F(3), F(5, 2), F(4), F(7, 2), F(5)],
+        BASELINE: [F(3), F(5, 2), F(4), F(7, 2), F(5)],
         "fairdr eta=1": [F(2), F(5, 2), F(3), F(4), F(9, 2)],
         "fairdr eta=2": [F(1), F(2), F(3, 2), F(2), F(5, 2)],
     },
     "M2": {
-        "throughput-greedy": [F(1), F(1), F(2), F(2), F(3)],
+        BASELINE: [F(1), F(1), F(2), F(2), F(3)],
         "fairdr eta=1": [F(3, 2), F(1), F(1), F(5, 2), F(2)],
         "fairdr eta=2": [F(1, 2), F(1, 4), F(1), F(3, 4), F(2)],
     },
     "M3": {
-        "throughput-greedy": [F(1, 2), F(2, 5), F(3, 5), F(1, 3), F(1, 4)],
+        BASELINE: [F(1, 2), F(2, 5), F(3, 5), F(1, 3), F(1, 4)],
         "fairdr eta=1": [F(1, 2)] * 5,
         "fairdr eta=2": [F(1, 10), F(1, 5), F(3, 10), F(1, 5), F(1, 10)],
     },
     "M4": {
-        "throughput-greedy": [F(10), F(12), F(9), F(11), F(14)],
+        BASELINE: [F(10), F(12), F(9), F(11), F(14)],
         "fairdr eta=1": [F(9), F(13), F(9), F(10), F(12)],
         "fairdr eta=2": [F(5), None, F(6), F(4), F(7)],
     },
     # Useful GPU-ms: eta 1 matches the baseline in every seed (the ties rule).
     "M5": {
-        "throughput-greedy": [36_000_000, 72_000_000, 36_000_000, 54_000_000, 90_000_000],
+        BASELINE: [36_000_000, 72_000_000, 36_000_000, 54_000_000, 90_000_000],
         "fairdr eta=1": [36_000_000, 72_000_000, 36_000_000, 54_000_000, 90_000_000],
         "fairdr eta=2": [32_400_000, 72_000_000, 28_800_000, 52_200_000, 86_400_000],
     },
     "M6": {
-        "throughput-greedy": [F(1), F(2), F(1), F(3), F(2)],
+        BASELINE: [F(1), F(2), F(1), F(3), F(2)],
         "fairdr eta=1": [F(1), F(3, 2), F(1), F(5, 2), F(2)],
         "fairdr eta=2": [F(2), F(3), F(5, 2), F(4), F(3)],
     },
+    "Jain": {
+        BASELINE: [F(1, 2), F(3, 5), F(2, 3), F(1, 2), F(3, 4)],
+        "fairdr eta=1": [F(3, 5), F(3, 5), F(7, 10), F(2, 5), None],
+        "fairdr eta=2": [F(4, 5), F(9, 10), F(3, 4), F(7, 10), F(4, 5)],
+    },
+    "worst_rho": {
+        BASELINE: [F(4), F(5), F(6), F(5), F(7)],
+        "fairdr eta=1": [F(4), F(5), F(6), F(5), F(7)],
+        "fairdr eta=2": [F(3), F(4), F(4), F(6), F(5)],
+    },
 }
-"""Per metric and label, one value per seed 0 to 4. M4 is undefined for eta 2 in seed 1,
-which drops that seed from eta 2's M4 comparison."""
+"""Per metric and label, one value per seed 0 to 4. M4 is undefined for eta 2 in seed 1 and
+Jain for eta 1 in seed 4, which drops those seeds from those comparisons."""
+RHO_U: dict[str, dict[str, list[Any]]] = {
+    BASELINE: {"A": [F(1), F(3, 2), F(2), None, F(1)], "B": [F(5), F(4), F(6), F(5), F(7)]},
+    "fairdr eta=1": {
+        "A": [F(1), F(1), F(2), None, F(3, 2)],
+        "B": [F(4), F(4), F(5), F(6), F(6)],
+    },
+    "fairdr eta=2": {
+        "A": [F(1, 2), F(1), F(1), None, F(1)],
+        "B": [F(3), F(3), F(4), F(4), F(5)],
+    },
+}
+"""Per label and tenant, rho_u by seed; A has no exposed job in seed 3."""
 FIELDS = {
     "M1": "worst_slowdown",
     "M2": "mean_slowdown",
@@ -507,6 +536,8 @@ FIELDS = {
     "M4": "p95_slowdown",
     "M5": "useful_gpu_ms",
     "M6": "wasted_gpu_hours",
+    "Jain": "jain",
+    "worst_rho": "worst_fair_share_slowdown",
 }
 TITLES = {
     "M2": "mean attributed slowdown",
@@ -514,51 +545,81 @@ TITLES = {
     "M4": "nearest-rank p95 per-job attributed slowdown",
     "M5": "useful work in GPU-hours",
     "M6": "wasted GPU-hours",
+    "Jain": "Jain's index of the clipped tenant slowdowns",
+    "worst_rho": "worst per-job fair-share slowdown",
 }
-LABELS = ("fairdr eta=1", "fairdr eta=2")
+SECONDARY = ("M2", "M3", "M4", "M5", "M6", "Jain", "rho_u", "worst_rho")
+type Member = tuple[str, str | None]
+"""A comparison's label and, for rho_u, its tenant."""
 
 
 def _synthetic(headline: RunHeadline) -> RunHeadline:
-    seed = headline.run.root_seed
-    values = {FIELDS[metric]: SYNTHETIC[metric][headline.label][seed] for metric in FIELDS}
-    run = replace(headline.metrics.run, **values)
+    seed, name = headline.run.root_seed, headline.label
+    values = {FIELDS[metric]: SYNTHETIC[metric][name][seed] for metric in FIELDS}
+    rho = {tenant: RHO_U[name][tenant][seed] for tenant in ("A", "B")}
+    run = replace(headline.metrics.run, **values, tenant_fair_share_slowdown=rho)
     return replace(headline, metrics=replace(headline.metrics, run=run))
 
 
-def _diffs(metric: str, label: str) -> list[Fraction]:
-    """The baseline minus the label, seed by seed, in GPU-hours for M5."""
+def _paired_values(before: list[Any], after: list[Any], scale: int = 1) -> list[Fraction]:
+    pairs = zip(before, after, strict=True)
+    return [F(b - a, scale) for b, a in pairs if b is not None and a is not None]
+
+
+def _diffs(metric: str) -> dict[Member, list[Fraction]]:
+    """The baseline minus each label, seed by seed (in GPU-hours for M5), by member."""
+    if metric == "rho_u":
+        return {
+            (label, tenant): _paired_values(RHO_U[BASELINE][tenant], RHO_U[label][tenant])
+            for label in LABELS
+            for tenant in ("A", "B")
+        }
     scale = 3_600_000 if metric == "M5" else 1
-    pairs = zip(SYNTHETIC[metric]["throughput-greedy"], SYNTHETIC[metric][label], strict=True)
-    return [F(before - after, scale) for before, after in pairs if after is not None]
-
-
-def _comparison_id(metric: str, label: str) -> str:
-    return f"headline.{metric}.throughput-greedy-{label.replace(' ', '_').replace('=', '_')}"
-
-
-def _check_family(found: dict[str, inference.PairedComparison], metric: str) -> None:
-    """Each comparison against a direct computation with the stats and inference modules."""
-    assert set(found) == set(LABELS)
-    diffs = {label: _diffs(metric, label) for label in LABELS}
-    tested = [label for label in LABELS if any(diffs[label])]
-    ids = {label: _comparison_id(metric, label) for label in LABELS}
-    p_values = {
-        label: inference.sign_flip_test(diffs[label], comparison_id=ids[label]).p_value
-        for label in tested
+    return {
+        (label, None): _paired_values(SYNTHETIC[metric][BASELINE], SYNTHETIC[metric][label], scale)
+        for label in LABELS
     }
-    holm = inference.holm({ids[label]: p_values[label] for label in tested})
+
+
+def _comparison_id(metric: str, member: Member) -> str:
+    label, tenant = member
+    where = "" if tenant is None else f"{tenant}."
+    return f"headline.{metric}.{where}{BASELINE}-{label.replace(' ', '_').replace('=', '_')}"
+
+
+def _flat(metric: str, found: dict[str, Any]) -> dict[Member, inference.PairedComparison]:
+    if metric == "rho_u":
+        return {
+            (label, tenant): row
+            for label, by_tenant in found.items()
+            for tenant, row in by_tenant.items()
+        }
+    return {(label, None): row for label, row in found.items()}
+
+
+def _check_family(found: dict[Member, inference.PairedComparison], metric: str) -> None:
+    """Each comparison against a direct computation with the stats and inference modules."""
+    diffs = _diffs(metric)
+    assert set(found) == set(diffs)
+    tested = [member for member in diffs if any(diffs[member])]
+    ids = {member: _comparison_id(metric, member) for member in diffs}
+    p_values = {
+        member: inference.sign_flip_test(diffs[member], comparison_id=ids[member]).p_value
+        for member in tested
+    }
+    holm = inference.holm({ids[member]: p_values[member] for member in tested})
     level = F(1, 20) / max(1, len(tested))
-    for label in LABELS:
-        row, values, key = found[label], diffs[label], ids[label]
+    for member, values in diffs.items():
+        row, key = found[member], ids[member]
         sign = stats.sign_test(values)
         assert row.comparison_id == key
         assert (row.n, row.estimate) == (len(values), stats.mean(values))
         assert (row.positive, row.negative, row.zeros) == (sign.positive, sign.negative, sign.ties)
-        if label not in tested:
+        if member not in tested:
             assert row.identical and row.permutation is None and row.holm_p is None
             continue
         assert row.permutation is not None and row.wilcoxon is not None
-        assert row.permutation.p_value == p_values[label]
+        assert row.permutation.p_value == p_values[member]
         assert row.holm_p == holm[key]
         assert row.intervals == (
             inference.t_interval(values),
@@ -582,7 +643,9 @@ def _check_family(found: dict[str, inference.PairedComparison], metric: str) -> 
         assert row.wilcoxon.hodges_lehmann == inference.hodges_lehmann(values)
 
 
-def test_m2_to_m6_are_paired_as_m1_is_with_a_holm_family_each(tmp_path: Path) -> None:
+def test_the_secondary_metrics_are_paired_as_m1_is_with_a_holm_family_each(
+    tmp_path: Path,
+) -> None:
     (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
     results = tmp_path / "results"
     for seed in range(5):
@@ -593,44 +656,61 @@ def test_m2_to_m6_are_paired_as_m1_is_with_a_holm_family_each(tmp_path: Path) ->
     runs = load_folder(results)
     headlines = [_synthetic(item) for item in analyze_runs(runs, runs, tmp_path, gate="none")]
     summary = summarize(headlines)
-    assert set(summary["paired_secondary"]) == set(TITLES)
-    _check_family(summary["paired_M1"], "M1")
-    for metric in TITLES:
-        _check_family(summary["paired_secondary"][metric], metric)
-    # By hand: eta 2 wastes more GPU-hours in all 5 seeds, so 2 of 32 sign patterns are as
-    # extreme; eta 1 ties the baseline on useful work in every seed and is not tested.
-    wasted = summary["paired_secondary"]["M6"]["fairdr eta=2"].permutation
-    assert wasted is not None and wasted.p_value == F(1, 16)
-    assert summary["paired_secondary"]["M5"]["fairdr eta=1"].identical
-    assert summary["paired_secondary"]["M4"]["fairdr eta=2"].n == 4
+    assert list(summary["paired_secondary"]) == list(SECONDARY)
+    _check_family(_flat("M1", summary["paired_M1"]), "M1")
+    for metric in SECONDARY:
+        _check_family(_flat(metric, summary["paired_secondary"][metric]), metric)
+    secondary = summary["paired_secondary"]
+    # By hand: eta 2 wastes more GPU-hours and has a higher Jain index in all 5 seeds, so 2
+    # of 32 sign patterns are as extreme; eta 1 ties the baseline on useful work and on the
+    # worst rho_j in every seed and is not tested.
+    for metric in ("M6", "Jain"):
+        extreme = secondary[metric]["fairdr eta=2"].permutation
+        assert extreme is not None and extreme.p_value == F(1, 16)
+    assert secondary["M5"]["fairdr eta=1"].identical
+    assert secondary["worst_rho"]["fairdr eta=1"].identical
+    assert (secondary["M4"]["fairdr eta=2"].n, secondary["Jain"]["fairdr eta=1"].n) == (4, 4)
+    # rho_u is one family of four tenant comparisons; A's seed 3 is undefined everywhere.
+    assert {
+        (label, tenant, row.n)
+        for (label, tenant), row in _flat("rho_u", secondary["rho_u"]).items()
+    } == {
+        ("fairdr eta=1", "A", 4),
+        ("fairdr eta=1", "B", 5),
+        ("fairdr eta=2", "A", 4),
+        ("fairdr eta=2", "B", 5),
+    }
+    assert summary["labels"][BASELINE]["mean_rho_u"] == {"A": F(11, 8), "B": F(27, 5)}
 
     out = tmp_path / "out"
     write_headline(headlines, out)
     rows = _rows(out / "paired.csv")
-    assert [(row["metric"], row["family"], row["label"]) for row in rows] == [
-        (metric, "primary" if metric == "M1" else "secondary", label)
-        for metric in FIELDS
-        for label in LABELS
+    assert [(row["metric"], row["family"], row["label"], row["tenant"]) for row in rows] == [
+        (metric, "primary" if metric == "M1" else "secondary", label, tenant or "")
+        for metric in ("M1", *SECONDARY)
+        for label, tenant in _diffs(metric)
     ]
     for row in rows:
-        family = summary["paired_M1"] if row["metric"] == "M1" else None
-        comparison = (family or summary["paired_secondary"][row["metric"]])[row["label"]]
-        assert row["comparison_id"] == _comparison_id(row["metric"], row["label"])
-        assert row["mean_difference"] == str(stats.mean(_diffs(row["metric"], row["label"])))
+        metric, member = row["metric"], (row["label"], row["tenant"] or None)
+        family = summary["paired_M1"] if metric == "M1" else secondary[metric]
+        comparison = _flat(metric, family)[member]
+        assert row["comparison_id"] == _comparison_id(metric, member)
+        assert row["mean_difference"] == str(stats.mean(_diffs(metric)[member]))
         assert row["seeds"] == str(comparison.n)
         assert row["identical"] == str(comparison.identical).lower()
         assert row["holm_p"] == ("" if comparison.holm_p is None else str(comparison.holm_p))
-        assert (row["gate"], row["tau_ms"], row["baseline"]) == (
-            "none",
-            "10000",
-            "throughput-greedy",
-        )
+        assert (row["gate"], row["tau_ms"], row["baseline"]) == ("none", "10000", BASELINE)
     text = (out / "summary.md").read_text(encoding="utf-8")
     assert "Paired M1, the primary family: throughput-greedy minus each policy" in text
     assert "Secondary metrics, reported for reading only: M1 is the primary family" in text
     for metric, title in TITLES.items():
         assert f"Paired {metric} ({title}), Holm within {metric}:" in text
-        for label in LABELS:
-            values = _diffs(metric, label)
-            assert f"| {label} | {len(values)} | {float(stats.mean(values)):.4f} |" in text
+    assert (
+        "Paired rho_u (tenant fair-share slowdown), tenant by tenant, one Holm family over "
+        "every policy and tenant:"
+    ) in text
+    for metric in SECONDARY:
+        for (label, tenant), values in _diffs(metric).items():
+            lead = label if tenant is None else f"{label} | {tenant}"
+            assert f"| {lead} | {len(values)} | {float(stats.mean(values)):.4f} |" in text
     assert "| fairdr eta=1 | 5 | 0.0000 | 0 / 0 / 5 | identical |" in text

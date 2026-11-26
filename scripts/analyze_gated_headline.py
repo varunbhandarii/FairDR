@@ -16,7 +16,8 @@ time; by default tau is the floor the runs were configured with (slowdown_floor_
 policies scored with their configured floor whatever tau is. Each run reports the share of
 M1 contributed by its worst tenant's jobs shorter than tau.
 
-M1 is paired with --baseline as the primary Holm family; M2 to M6 get the same paired
+M1 is paired with --baseline as the primary Holm family. M2 to M6, Jain, the tenant
+fair-share slowdown (tenant by tenant) and the worst fair-share slowdown get the same paired
 analysis, one Holm family per metric, reported for reading only.
 """
 

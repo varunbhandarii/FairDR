@@ -18,8 +18,9 @@ reports the share of M1 that its worst tenant's jobs shorter than ``tau`` contri
 
 One analysis is one experiment: runs are labelled by policy (and eta for FairDR) and every
 label is paired with the baseline by seed. The M1 comparisons form the primary Holm family;
-each of M2 to M6 forms a family of its own, reported for reading. Runs that differ in any
-other setting are therefore refused (``check_one_experiment``), never pooled.
+each of M2 to M6, Jain, the tenant fair-share slowdown and the worst fair-share slowdown
+forms a family of its own, reported for reading. Runs that differ in any other setting are
+therefore refused (``check_one_experiment``), never pooled.
 """
 
 import csv
@@ -493,6 +494,7 @@ RUN_COLUMNS = (
     "M5_ratio",
     "M6_wasted_gpu_h",
     "gq_jain",
+    "worst_fair_share_slowdown",
     "pairs",
     "testable",
     "gated_in",
@@ -552,6 +554,7 @@ def run_row(headline: RunHeadline) -> dict[str, str]:
         "M5_ratio": run.useful_ratio,
         "M6_wasted_gpu_h": run.wasted_gpu_hours,
         "gq_jain": run.gq_jain,
+        "worst_fair_share_slowdown": run.worst_fair_share_slowdown,
         "pairs": len(tests),
         "testable": sum(test.testable for test in tests),
         "gated_in": sum(test.gated_in for test in tests),
@@ -701,12 +704,69 @@ PAIRED_METRICS: dict[str, tuple[str, Callable[[RunMetrics], Fraction | None]]] =
     "M4": ("nearest-rank p95 per-job attributed slowdown", lambda run: run.p95_slowdown),
     "M5": ("useful work in GPU-hours", lambda run: Fraction(run.useful_gpu_ms, GPU_HOUR_MS)),
     "M6": ("wasted GPU-hours", lambda run: run.wasted_gpu_hours),
+    "Jain": ("Jain's index of the clipped tenant slowdowns", lambda run: run.jain),
+    "worst_rho": ("worst per-job fair-share slowdown", lambda run: run.worst_fair_share_slowdown),
 }
-"""Each metric paired with the baseline, and the per-run value its comparisons read. M1's
-comparisons are the primary family; each of M2 to M6 is a secondary family of its own. A
-value the metrics leave undefined (M4 without an exposed job) drops that seed from the
-metric's comparisons."""
-SECONDARY_METRICS = tuple(name for name in PAIRED_METRICS if name != PRIMARY_METRIC)
+"""Each metric paired with the baseline, and the per-run value its comparisons read. A value
+the metrics leave undefined (M4 without an exposed job, Jain below its minimum total, the
+fair-share slowdowns without one) drops that seed from the metric's comparisons."""
+TENANT_METRICS: dict[str, tuple[str, Callable[[RunMetrics], Mapping[str, Fraction | None]]]] = {
+    "rho_u": ("tenant fair-share slowdown", lambda run: run.tenant_fair_share_slowdown),
+}
+"""Metrics with one value per tenant: each (label, tenant) pair is a member of the family."""
+SECONDARY_METRICS = ("M2", "M3", "M4", "M5", "M6", "Jain", "rho_u", "worst_rho")
+"""The secondary families, in the order they are reported; M1 is the primary family."""
+
+
+def _per_tenant(metric: str, run: RunMetrics) -> dict[str | None, Fraction | None]:
+    """The run's values of ``metric`` by tenant, or under ``None`` for a per-run metric."""
+    if metric in TENANT_METRICS:
+        values = TENANT_METRICS[metric][1](run)
+        return {tenant: values[tenant] for tenant in sorted(values, key=str.encode)}
+    return {None: PAIRED_METRICS[metric][1](run)}
+
+
+def _compare(
+    by_label: Mapping[str, Sequence[RunHeadline]],
+    metric: str,
+    *,
+    baseline: str,
+    analysis_seed: int,
+    flips: int,
+    resamples: int,
+    adjusted_resamples: int,
+) -> dict[tuple[str, str | None], PairedComparison]:
+    """The family of ``metric``, keyed by label and tenant (``None`` for a per-run metric)."""
+    control: dict[tuple[int, str | None], Fraction | None] = {}
+    for item in by_label.get(baseline, ()):
+        for tenant, value in _per_tenant(metric, item.metrics.run).items():
+            control[item.run.root_seed, tenant] = value
+    diffs: dict[tuple[str, str | None], list[Fraction]] = {}
+    for name, items in sorted(by_label.items()):
+        if name == baseline:
+            continue
+        for item in sorted(items, key=lambda entry: entry.run.root_seed):
+            for tenant, after in _per_tenant(metric, item.metrics.run).items():
+                before = control.get((item.run.root_seed, tenant))
+                if before is not None and after is not None:
+                    diffs.setdefault((name, tenant), []).append(before - after)
+    family: dict[str, list[Fraction]] = {}
+    members: dict[str, tuple[str, str | None]] = {}
+    for (name, tenant), values in diffs.items():
+        if len(values) < 2:
+            continue
+        where = "" if tenant is None else f"{_key(tenant)}."
+        comparison_id = f"headline.{_key(metric)}.{where}{_key(baseline)}-{_key(name)}"
+        family[comparison_id] = values
+        members[comparison_id] = (name, tenant)
+    results = compare_family(
+        family,
+        analysis_seed=analysis_seed,
+        flips=flips,
+        resamples=resamples,
+        adjusted_resamples=adjusted_resamples,
+    )
+    return {members[key]: result for key, result in results.items()}
 
 
 def paired_family(
@@ -719,37 +779,59 @@ def paired_family(
     resamples: int = RESAMPLES_95,
     adjusted_resamples: int = RESAMPLES_ADJUSTED,
 ) -> dict[str, PairedComparison]:
-    """Every label's paired comparison of ``metric`` with ``baseline``, as one Holm family.
+    """Every label's paired comparison of a per-run ``metric`` with ``baseline``, as one Holm
+    family.
 
     For each seed where both have a value, ``d_s`` is the baseline's value minus the
     label's; a label with fewer than two such seeds is left out. The comparison ID
     ``headline.<metric>.<baseline>-<label>`` keys the sign flips and the resamples.
     """
-    value = PAIRED_METRICS[metric][1]
-    control = {item.run.root_seed: value(item.metrics.run) for item in by_label.get(baseline, ())}
-    family: dict[str, list[Fraction]] = {}
-    names: dict[str, str] = {}
-    for name, items in sorted(by_label.items()):
-        if name == baseline:
-            continue
-        diffs: list[Fraction] = []
-        for item in sorted(items, key=lambda entry: entry.run.root_seed):
-            before, after = control.get(item.run.root_seed), value(item.metrics.run)
-            if before is not None and after is not None:
-                diffs.append(before - after)
-        if len(diffs) < 2:
-            continue
-        comparison_id = f"headline.{metric}.{_key(baseline)}-{_key(name)}"
-        family[comparison_id] = diffs
-        names[comparison_id] = name
-    results = compare_family(
-        family,
+    if metric not in PAIRED_METRICS:
+        raise ValueError(f"{metric!r} is not a per-run paired metric")
+    found = _compare(
+        by_label,
+        metric,
+        baseline=baseline,
         analysis_seed=analysis_seed,
         flips=flips,
         resamples=resamples,
         adjusted_resamples=adjusted_resamples,
     )
-    return {names[key]: result for key, result in results.items()}
+    return {name: result for (name, _), result in found.items()}
+
+
+def paired_tenant_family(
+    by_label: Mapping[str, Sequence[RunHeadline]],
+    metric: str,
+    *,
+    baseline: str,
+    analysis_seed: int = 0,
+    flips: int = FLIPS,
+    resamples: int = RESAMPLES_95,
+    adjusted_resamples: int = RESAMPLES_ADJUSTED,
+) -> dict[str, dict[str, PairedComparison]]:
+    """Every label's paired comparison of a per-tenant ``metric`` with ``baseline``, tenant
+    by tenant, as one Holm family over all labels and tenants.
+
+    Seeds and labels are dropped as in ``paired_family``, per tenant. The comparison ID is
+    ``headline.<metric>.<tenant>.<baseline>-<label>``.
+    """
+    if metric not in TENANT_METRICS:
+        raise ValueError(f"{metric!r} is not a per-tenant paired metric")
+    found = _compare(
+        by_label,
+        metric,
+        baseline=baseline,
+        analysis_seed=analysis_seed,
+        flips=flips,
+        resamples=resamples,
+        adjusted_resamples=adjusted_resamples,
+    )
+    nested: dict[str, dict[str, PairedComparison]] = {}
+    for (name, tenant), result in found.items():
+        assert tenant is not None
+        nested.setdefault(name, {})[tenant] = result
+    return nested
 
 
 def _mean(values: Sequence[Fraction | None]) -> tuple[Fraction | None, int]:
@@ -773,9 +855,11 @@ def summarize(
     permutation test with Holm's adjustment over the family, t, BCa and bootstrap-t
     intervals (also at the adjusted level), and the Wilcoxon signed-rank test with the
     Hodges-Lehmann estimate; a label tied with the baseline in every seed is reported as
-    identical and not tested. M2 to M6 get the same analysis with one Holm family per
-    metric (``paired_secondary``), reported for reading only. The headlines must share one
-    gate, one slowdown floor and one experiment (``check_one_experiment``).
+    identical and not tested. M2 to M6, Jain, the tenant fair-share slowdown ``rho_u`` and
+    the worst per-job fair-share slowdown get the same analysis with one Holm family per
+    metric (``paired_secondary``), reported for reading only; ``rho_u`` is compared tenant
+    by tenant, all its comparisons in one family. The headlines must share one gate, one
+    slowdown floor and one experiment (``check_one_experiment``).
     """
     gates = sorted({headline.metrics.gate for headline in headlines})
     if len(gates) > 1:
@@ -800,6 +884,7 @@ def summarize(
         jains = [run.jain for run in runs if run.jain is not None]
         mean_p95, p95_defined = _mean([run.p95_slowdown for run in runs])
         mean_share, share_defined = _mean([item.short.share for item in items])
+        mean_rho, rho_defined = _mean([run.worst_fair_share_slowdown for run in runs])
         labels[name] = {
             "runs": len(items),
             "invalid": sum(not item.validity.valid for item in items),
@@ -822,6 +907,8 @@ def summarize(
             "M1_short_share_defined": share_defined,
             "mean_jain": sum(jains, Fraction(0)) / len(jains) if jains else None,
             "jain_defined": len(jains),
+            "mean_worst_rho": mean_rho,
+            "worst_rho_defined": rho_defined,
             "pairs": sum(len(_gating(item)) for item in items),
             "testable": sum(sum(t.testable for t in _gating(item)) for item in items),
             "gated_in": sum(sum(t.gated_in for t in _gating(item)) for item in items),
@@ -829,6 +916,10 @@ def summarize(
             "dose_gated_in": sum(_dose_counts(item)[1] for item in items),
             "mean_x": {
                 tenant: sum((run.tenant_slowdown[tenant] for run in runs), Fraction(0)) / len(runs)
+                for tenant in tenants
+            },
+            "mean_rho_u": {
+                tenant: _mean([run.tenant_fair_share_slowdown[tenant] for run in runs])[0]
                 for tenant in tenants
             },
         }
@@ -845,7 +936,11 @@ def summarize(
         "labels": labels,
         "paired_M1": paired_family(by_label, PRIMARY_METRIC, baseline=baseline, **options),
         "paired_secondary": {
-            metric: paired_family(by_label, metric, baseline=baseline, **options)
+            metric: (
+                paired_tenant_family(by_label, metric, baseline=baseline, **options)
+                if metric in TENANT_METRICS
+                else paired_family(by_label, metric, baseline=baseline, **options)
+            )
             for metric in SECONDARY_METRICS
         },
     }
@@ -910,15 +1005,26 @@ def markdown(summary: dict[str, Any]) -> str:
     lines += [
         "",
         "| Policy | Mean M3 Gini | Mean M4 p95 (defined) | Mean M5 useful GPU-h "
-        "| Mean M6 wasted GPU-h |",
-        "|---|---|---|---|---|",
+        "| Mean M6 wasted GPU-h | Mean worst rho_j (defined) |",
+        "|---|---|---|---|---|---|",
     ]
     for name, row in summary["labels"].items():
         lines.append(
             f"| {name} | {_decimal(row['mean_M3'])} | {_decimal(row['mean_M4'])} "
             f"({row['M4_defined']}) | {_decimal(row['mean_M5_useful_gpu_h'], 2)} "
-            f"| {_decimal(row['mean_M6_wasted_gpu_h'], 2)} |"
+            f"| {_decimal(row['mean_M6_wasted_gpu_h'], 2)} "
+            f"| {_decimal(row['mean_worst_rho'])} ({row['worst_rho_defined']}) |"
         )
+    lines += [
+        "",
+        "Mean tenant fair-share slowdown rho_u over the seeds where it is defined:",
+        "",
+        "| Policy | " + " | ".join(tenants) + " |",
+        "|---|" + "---|" * len(tenants),
+    ]
+    for name, row in summary["labels"].items():
+        cells = " | ".join(_decimal(row["mean_rho_u"].get(tenant)) for tenant in tenants)
+        lines.append(f"| {name} | {cells} |")
     if summary["paired_M1"]:
         lines += [
             "",
@@ -932,11 +1038,22 @@ def markdown(summary: dict[str, Any]) -> str:
         lines += [
             "",
             "Secondary metrics, reported for reading only: M1 is the primary family and no "
-            "confirmatory claim rests on M2 to M6. Each metric's comparisons form a Holm family "
-            f"of their own. Differences are {baseline} minus each policy, so a positive "
-            "difference favours the policy on M2, M3, M4 and M6 and the baseline on M5.",
+            "confirmatory claim rests on M2 to M6, Jain, rho_u or worst_rho. Each metric's "
+            "comparisons form a Holm family of their own; rho_u is compared tenant by tenant, "
+            f"all in one family. Differences are {baseline} minus each policy, so a positive "
+            "difference favours the policy on M2, M3, M4, M6, rho_u and worst_rho and the "
+            "baseline on M5 and Jain.",
         ]
         for metric, rows in secondary.items():
+            if metric in TENANT_METRICS:
+                lines += [
+                    "",
+                    f"Paired {metric} ({TENANT_METRICS[metric][0]}), tenant by tenant, one Holm "
+                    "family over every policy and tenant:",
+                    "",
+                    *_tenant_table(rows),
+                ]
+                continue
             lines += [
                 "",
                 f"Paired {metric} ({PAIRED_METRICS[metric][0]}), Holm within {metric}:",
@@ -948,6 +1065,19 @@ def markdown(summary: dict[str, Any]) -> str:
 
 def _paired_table(rows: Mapping[str, PairedComparison]) -> list[str]:
     return [*PAIRED_HEADER, *(_comparison_row(name, row) for name, row in rows.items())]
+
+
+def _tenant_table(rows: Mapping[str, Mapping[str, PairedComparison]]) -> list[str]:
+    header, rule = PAIRED_HEADER
+    return [
+        header.replace("| Policy |", "| Policy | Tenant |", 1),
+        rule + "---|",
+        *(
+            _comparison_row(f"{name} | {tenant}", row)
+            for name, by_tenant in rows.items()
+            for tenant, row in by_tenant.items()
+        ),
+    ]
 
 
 def _bounds(lower: float | None, upper: float | None) -> str:
@@ -981,6 +1111,7 @@ PAIRED_COLUMNS = (
     "tau_ms",
     "baseline",
     "label",
+    "tenant",
     "comparison_id",
     "seeds",
     "mean_difference",
@@ -1009,17 +1140,31 @@ def _interval_cells(prefix: str, intervals: Sequence[Interval]) -> dict[str, obj
     return cells
 
 
+def _members(
+    metric: str, comparisons: Mapping[str, Any]
+) -> list[tuple[str, str | None, PairedComparison]]:
+    if metric in TENANT_METRICS:
+        return [
+            (name, tenant, row)
+            for name, by_tenant in comparisons.items()
+            for tenant, row in by_tenant.items()
+        ]
+    return [(name, None, row) for name, row in comparisons.items()]
+
+
 def paired_rows(summary: Mapping[str, Any]) -> list[dict[str, str]]:
-    """One row per metric and label: M1 (family ``primary``), then M2 to M6 (``secondary``).
+    """One row per comparison: M1 (family ``primary``), then M2 to M6, Jain, ``rho_u`` (one
+    row per label and tenant) and ``worst_rho`` (family ``secondary``).
 
     Differences are the baseline minus the label; exact values are fractions, p-values of
     the permutation test and Holm fractions, bounds and the Wilcoxon p binary floats, and
-    a value that does not apply (an identical comparison's tests) is empty.
+    a value that does not apply (an identical comparison's tests, the tenant of a per-run
+    metric) is empty.
     """
     families = {PRIMARY_METRIC: summary["paired_M1"], **summary["paired_secondary"]}
     rows: list[dict[str, str]] = []
     for metric, comparisons in families.items():
-        for name, row in comparisons.items():
+        for name, tenant, row in _members(metric, comparisons):
             permutation, wilcoxon = row.permutation, row.wilcoxon
             values: dict[str, object] = {
                 "metric": metric,
@@ -1028,6 +1173,7 @@ def paired_rows(summary: Mapping[str, Any]) -> list[dict[str, str]]:
                 "tau_ms": summary["tau_ms"],
                 "baseline": summary["baseline"],
                 "label": name,
+                "tenant": tenant,
                 "comparison_id": row.comparison_id,
                 "seeds": row.n,
                 "mean_difference": row.estimate,
