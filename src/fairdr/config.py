@@ -149,6 +149,7 @@ class EngineConfig(FrozenModel):
     """Engine behavior that must be identical under every policy."""
 
     resume_ramp_ms: NonnegativeInt = 0
+    dispatch: Literal["fifo", "easy"] = "fifo"
 
 
 PREDICTION_ERROR_LEVELS = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))
@@ -217,6 +218,15 @@ class RunConfig(FrozenModel):
     sweep_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")] | None = None
     events: tuple[EventConfig, ...] = ()
     horizon_ms: PositiveInt = 2_246_400_000
+
+    @property
+    def reads_scheduler_history(self) -> bool:
+        """Whether dispatch reads estimates derived from the slice's scheduler history file.
+
+        EASY backfill does under every rule: user-history and recorded estimates come from
+        it, and even the 14-day limit of a job running at the window start is reduced by
+        the elapsed time the file records. FIFO dispatch reads no estimate."""
+        return self.engine.dispatch == "easy"
 
     @field_validator("workload_path")
     @classmethod

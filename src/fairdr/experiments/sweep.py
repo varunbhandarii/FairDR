@@ -30,11 +30,13 @@ from fairdr.experiments.single import (
     RunResult,
     checkout,
     effective_config,
+    history_bytes,
     prepare,
     simulate,
 )
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.workload.adapter import HeliosSliceAdapter
+from fairdr.workload.estimates import history_path
 
 INDEX_COLUMNS = (
     "run_id",
@@ -109,6 +111,7 @@ def plan(
     workload_sha256: Callable[[str], str],
     calendar: Mapping[int, tuple[CurtailmentEvent, ...]] | None = None,
     reference: bool = False,
+    history_sha256: Callable[[str], str] | None = None,
 ) -> tuple[PlannedRun, ...]:
     """Expand the sweep and fix each run's calendar and identity, in run-identity order.
 
@@ -128,11 +131,17 @@ def plan(
         else:
             events = tuple(CurtailmentEvent(**event.model_dump()) for event in config.events)
         effective = effective_config(config, events)
+        history = None
+        if effective.reads_scheduler_history:
+            if history_sha256 is None:
+                raise ValueError("EASY dispatch needs the scheduler history file's hash")
+            history = history_sha256(effective.workload_path)
         identity = make_run_identity(
             effective,
             git_commit=git_commit,
             lockfile=lockfile,
             inputs_sha256=workload_sha256(effective.workload_path),
+            history_sha256=history,
         )
         if identity.run_id in planned:
             raise ValueError("Two runs of the sweep have the same identity")
@@ -174,6 +183,7 @@ def _jobs(worker: _Worker, config: RunConfig) -> tuple[bytes, tuple[JobSpec, ...
                 quotas,
                 config.checkpoint.model_dump(mode="json"),
                 config.workload.model_dump(mode="json"),
+                config.reads_scheduler_history,
             ],
             sort_keys=True,
         ),
@@ -194,7 +204,12 @@ def _execute(run: PlannedRun, output_root: Path, attribution: Attribution | None
         run.config,
         jobs,
         run.events,
-        provenance=Provenance(worker.git_commit, worker.lockfile, workload),
+        provenance=Provenance(
+            worker.git_commit,
+            worker.lockfile,
+            workload,
+            history_bytes(worker.data_root, run.config),
+        ),
     )
     if prepared.identity.run_id != run.run_id:
         raise ValueError("The run's inputs changed after the sweep was planned")
@@ -322,11 +337,18 @@ def run_sweep(
             hashes[path] = hashlib.sha256((data / path).read_bytes()).hexdigest()
         return hashes[path]
 
+    def history_sha256(path: str) -> str:
+        found = history_path(data / path)
+        if not found.is_file():
+            raise ValueError(f"EASY dispatch needs the scheduler history file {found.name}")
+        return hashlib.sha256(found.read_bytes()).hexdigest()
+
     runs = plan(
         sweep,
         git_commit=git_commit,
         lockfile=lockfile,
         workload_sha256=workload_sha256,
+        history_sha256=history_sha256,
         calendar=calendar,
         reference=reference,
     )

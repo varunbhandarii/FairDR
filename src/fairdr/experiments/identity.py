@@ -13,15 +13,17 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 def canonical_config(config: RunConfig) -> bytes:
     """Tenants sort by name and events by ID, so listing order never changes identity.
 
-    Strict FIFO dispatch never reads the scheduler estimates, so the estimate rule stays out
-    of the identity, and runs that differ only in it are one run. A dispatch rule that reads
-    the estimates must add the rule here.
+    Strict FIFO dispatch never reads the scheduler estimates, so under FIFO the estimate
+    rule (and the default dispatch) stays out of the identity, and runs that differ only in
+    it are one run. EASY backfill reads the estimates, so its identity keeps the rule.
     """
     document = config.model_dump(mode="json")
-    document["workload"].pop("scheduler_estimate")
-    unused = WorkloadConfig().scheduler_estimate
-    if config.workload.model_copy(update={"scheduler_estimate": unused}) == WorkloadConfig():
-        document.pop("workload")
+    if config.engine.dispatch == "fifo":
+        document["engine"].pop("dispatch")
+        document["workload"].pop("scheduler_estimate")
+        unused = WorkloadConfig().scheduler_estimate
+        if config.workload.model_copy(update={"scheduler_estimate": unused}) == WorkloadConfig():
+            document.pop("workload")
     if config.sweep_sha256 is None:
         document.pop("sweep_sha256")
     document["topology"]["tenants"].sort(key=lambda tenant: tenant["tenant"])
@@ -63,31 +65,46 @@ class RunIdentity:
     git_commit: str
     lockfile_sha256: str
     inputs_sha256: str
+    history_sha256: str | None = None
 
 
 def make_run_identity(
-    config: RunConfig, *, git_commit: str, lockfile: bytes, inputs_sha256: str
+    config: RunConfig,
+    *,
+    git_commit: str,
+    lockfile: bytes,
+    inputs_sha256: str,
+    history_sha256: str | None = None,
 ) -> RunIdentity:
-    """Identify the configuration, committed code, locked dependencies and materialized inputs."""
+    """Identify the configuration, committed code, locked dependencies and materialized inputs.
+
+    ``history_sha256`` is the scheduler history file's hash. It is required exactly when
+    dispatch reads the estimates derived from it, and enters the run ID only then, so every
+    other run keeps its identity."""
     if re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", git_commit) is None:
         raise ValueError("git_commit must be a full lowercase hexadecimal commit ID")
     if not lockfile.strip():
         raise ValueError("The lockfile must not be empty")
     if _SHA256.fullmatch(inputs_sha256) is None:
         raise ValueError("inputs_sha256 must be a lowercase hexadecimal SHA-256")
+    if config.reads_scheduler_history != (history_sha256 is not None):
+        raise ValueError(
+            "history_sha256 is required exactly when dispatch reads the scheduler history"
+        )
+    if history_sha256 is not None and _SHA256.fullmatch(history_sha256) is None:
+        raise ValueError("history_sha256 must be a lowercase hexadecimal SHA-256")
     config_sha256 = hashlib.sha256(canonical_config(config)).hexdigest()
     lockfile_sha256 = hashlib.sha256(lockfile).hexdigest()
-    payload = json.dumps(
-        {
-            "schema_version": 1,
-            "config_sha256": config_sha256,
-            "git_commit": git_commit,
-            "lockfile_sha256": lockfile_sha256,
-            "inputs_sha256": inputs_sha256,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    ).encode("utf-8")
+    document = {
+        "schema_version": 1,
+        "config_sha256": config_sha256,
+        "git_commit": git_commit,
+        "lockfile_sha256": lockfile_sha256,
+        "inputs_sha256": inputs_sha256,
+    }
+    if history_sha256 is not None:
+        document["history_sha256"] = history_sha256
+    payload = json.dumps(document, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return RunIdentity(
         1,
         hashlib.sha256(payload).hexdigest(),
@@ -95,4 +112,5 @@ def make_run_identity(
         git_commit,
         lockfile_sha256,
         inputs_sha256,
+        history_sha256,
     )

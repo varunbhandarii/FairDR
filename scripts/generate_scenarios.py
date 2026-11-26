@@ -165,6 +165,8 @@ def render(config: RunConfig) -> str:
         del document["workload"]
     if config.sweep_sha256 is None:
         del document["sweep_sha256"]
+    if config.engine.dispatch == "fifo":
+        del document["engine"]["dispatch"]
     ordered = {key: document[key] for key in KEY_ORDER if key in document}
     return "\n".join(_lines(ordered, 0)) + "\n"
 

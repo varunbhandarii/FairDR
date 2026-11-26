@@ -4,7 +4,7 @@ the shared ``projected_admission_w`` on the engine's own placement or wake reser
 restored and forked copies continue identically."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -124,7 +124,14 @@ def draining_instances(draw: st.DrawFn) -> EngineInputs:
         end = start + draw(st.integers(1, 30))
         events.append(CurtailmentEvent(event_id, notice, start, end, draw(st.integers(0, peak))))
         cursor = end
-    return EngineInputs(tuple(jobs), tuple(tenants), tuple(nodes), power, tuple(events), 0, 300)
+    jobs = [
+        replace(job, scheduler_estimate_ms=draw(st.sampled_from((None, job.service_ms, 7, 40))))
+        for job in jobs
+    ]
+    dispatch = draw(st.sampled_from(("fifo", "easy")))
+    return EngineInputs(
+        tuple(jobs), tuple(tenants), tuple(nodes), power, tuple(events), 0, 300, dispatch
+    )
 
 
 def _guard_matches_shared_preview(sim: Sim) -> None:

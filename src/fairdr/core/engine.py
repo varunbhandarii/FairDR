@@ -11,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -82,6 +82,11 @@ class EngineInputs:
     events: tuple[CurtailmentEvent, ...]
     resume_ramp_ms: int
     horizon_ms: int
+    dispatch: Literal["fifo", "easy"] = "fifo"
+
+
+SCHEDULER_LIMIT_MS = 1_209_600_000
+"""The 14-day run-time limit, the scheduler's estimate for a job without its own."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +286,8 @@ def _validate(inputs: EngineInputs) -> None:
     _integer("resume_ramp_ms", inputs.resume_ramp_ms)
     if inputs.resume_ramp_ms:
         raise NotImplementedError("Only resume_ramp_ms = 0 is supported")
+    if inputs.dispatch not in ("fifo", "easy"):
+        raise InvalidInputError("dispatch must be 'fifo' or 'easy'")
     power = inputs.power
     for name in (
         "gpu_tdp_w",
@@ -344,6 +351,8 @@ def _validate(inputs: EngineInputs) -> None:
             raise InvalidInputError("Job must arrive before the horizon and fit its partition")
         if job.ckpt_interval_ms is not None:
             _integer("ckpt_interval_ms", job.ckpt_interval_ms, 1)
+        if job.scheduler_estimate_ms is not None:
+            _integer("scheduler_estimate_ms", job.scheduler_estimate_ms, 1)
         if job.active_power_frac_permille > 1000:
             raise InvalidInputError("Active power fraction must be <= 1000 permille")
     ordered = sorted(inputs.events, key=lambda value: (value.notice_ms, value.event_id))
@@ -830,8 +839,15 @@ def _checkpoint_end(sim: Sim, job_id: int, event_id: int) -> None:
         _schedule_predictions(sim, index)
         # A periodic checkpoint frees no slot, and outside an announced or active cap its
         # lower stall draw cannot admit anything; with no PAUSED job the pass would not
-        # call the policy either, so it could only repeat the blocked heads' rejections.
-        if sim._announced is None and sim._active is None and not sim._paused_jobs:
+        # call the policy either, so under FIFO it could only repeat the blocked heads'
+        # rejections. Under EASY the pass is kept: a reservation moves without any event
+        # when a job outlives its estimate, so the pass may backfill a job it passed over.
+        if (
+            sim.inputs.dispatch == "fifo"
+            and sim._announced is None
+            and sim._active is None
+            and not sim._paused_jobs
+        ):
             return
     _request_dispatch(sim)
 
@@ -1091,6 +1107,9 @@ def _dispatch(sim: Sim) -> None:
                 if allocation is None:
                     if _request_wake(sim, index):
                         if _placement(sim, index) is None:
+                            # The head's wake reserves its whole gang, so nothing that
+                            # starts now can delay it.
+                            _backfill(sim, tenant, index, waking=True)
                             break
                         continue  # a zero-length wake completed: place the head now
                     if _wake_reservation(sim, index) is not None and _cause(sim) is not None:
@@ -1106,6 +1125,7 @@ def _dispatch(sim: Sim) -> None:
                         _open_charge(sim, index, "defer", cause)
                     else:
                         _rejection(sim, index, TransitionReason.NO_RESOURCES)
+                        _backfill(sim, tenant, index, waking=False)
                     break
                 if not _fits_power(sim, index, allocation):
                     cause = _cause(sim)
@@ -1125,6 +1145,201 @@ def _dispatch(sim: Sim) -> None:
                 _admit(sim, index, allocation)
     finally:
         sim._in_dispatch = False
+
+
+def _estimate_ms(sim: Sim, index: int) -> int:
+    """The scheduler's run-time estimate: the job's own, else the 14-day limit."""
+    estimate = sim._jobs[index].scheduler_estimate_ms
+    return SCHEDULER_LIMIT_MS if estimate is None else estimate
+
+
+def corrected_estimate(estimate_ms: int, progress_ms: int) -> int:
+    """A running job's estimate, corrected once it has been outlived.
+
+    A job whose useful work has reached its estimate gets the estimate doubled until it
+    exceeds the work done, capped at the 14-day limit (the prediction correction of
+    Tsafrir, Etsion and Feitelson, 2007). The corrected estimate is at most twice the work
+    done, so an overdue job still releases its slots soon in the reservation, rather than
+    now (which would forbid every backfill on its nodes) or after 14 days (which would turn
+    its nodes back into strict FIFO). A job past the limit is expected to end now."""
+    estimate = estimate_ms
+    while estimate <= progress_ms and estimate < SCHEDULER_LIMIT_MS:
+        estimate *= 2
+    return max(progress_ms, min(estimate, SCHEDULER_LIMIT_MS))
+
+
+def _estimated_end(sim: Sim, index: int) -> int:
+    """When an allocated job is expected to release its slots: after any stall, restore or
+    hold in progress, its corrected estimate less the useful work already done."""
+    _accrue(sim, index)
+    job, state = sim._jobs[index], _state(sim, index)
+    begins = sim.now_ms
+    if state is JobState.CHECKPOINTING:
+        begins = int(sim._checkpoint_end[index])
+    elif state is JobState.RESTORING:
+        begins = int(sim._state_enter[index]) + job.restore_ms
+    elif sim._hold_active[index]:
+        begins = int(sim._hold_until[index])
+    progress = int(sim._progress[index])
+    return (
+        max(sim.now_ms, begins) + corrected_estimate(_estimate_ms(sim, index), progress) - progress
+    )
+
+
+def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
+    """The blocked head's EASY reservation: its earliest estimated start and the nodes it
+    would occupy then, or None when no estimated release lets it fit.
+
+    Slots free now on ON nodes count from now and OFF nodes from now + wake_ms; slots of
+    allocated jobs (running, checkpointing, restoring or held) count from their estimated
+    ends; WAKING nodes and slots reserved for other jobs never count. At each candidate
+    time, in increasing order, the head's gang is placed by the dispatcher's rule on the
+    projected free counts; the first time it fits gives the reservation.
+    """
+    job = sim._jobs[head]
+    width = sim._nodes[0].gpu_count
+    free: dict[int, int] = {}
+    releases: list[tuple[int, int, int]] = []
+    for node_index, node in enumerate(sim._nodes):
+        if node.tenant != job.tenant:
+            continue
+        state = _nstate(sim, node_index)
+        if state is NodeState.WAKING:
+            continue
+        free[node.node_id] = 0
+        if state is NodeState.OFF:
+            releases.append((sim.now_ms + sim.inputs.power.wake_ms, node.node_id, node.gpu_count))
+            continue
+        for slot in range(node.gpu_count):
+            if int(sim._node_slots[node_index, slot]) < 0 and int(
+                sim._slot_reserved[node_index, slot]
+            ) in (-1, job.job_id):
+                free[node.node_id] += 1
+    for index in sorted(sim._allocated_jobs):
+        if sim._jobs[index].tenant != job.tenant:
+            continue
+        end = _estimated_end(sim, index)
+        for node_id, _ in sim._allocations[index]:
+            releases.append((end, node_id, 1))
+    times = sorted({sim.now_ms, *(time for time, _, _ in releases)})
+    pending = sorted(releases)
+    cursor = 0
+    for time in times:
+        while cursor < len(pending) and pending[cursor][0] <= time:
+            _, node_id, count = pending[cursor]
+            if node_id in free:
+                free[node_id] += count
+            cursor += 1
+        nodes = _fit_counts(free, job.gpus, width)
+        if nodes is not None:
+            return time, nodes
+    return None
+
+
+def _fit_counts(free: dict[int, int], gpus: int, width: int) -> frozenset[int] | None:
+    """Nodes the placement rule would use given free-slot counts: best fit for a gang of
+    at most one node; otherwise whole free nodes in node-ID order, then a best-fit
+    remainder."""
+    if gpus <= width:
+        fitting = [(count, node_id) for node_id, count in free.items() if count >= gpus]
+        return frozenset((min(fitting)[1],)) if fitting else None
+    whole, remainder = divmod(gpus, width)
+    full = sorted(node_id for node_id, count in free.items() if count == width)
+    if len(full) < whole:
+        return None
+    chosen = set(full[:whole])
+    if remainder:
+        fitting = [
+            (count, node_id)
+            for node_id, count in free.items()
+            if node_id not in chosen and count >= remainder
+        ]
+        if not fitting:
+            return None
+        chosen.add(min(fitting)[1])
+    return frozenset(chosen)
+
+
+def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool) -> None:
+    """EASY backfill behind a head blocked for resources (never one held or deferred).
+
+    Later queued jobs of the tenant, in FIFO order, start when their gang fits on ON
+    nodes now, the admission guard passes, and they do not delay the head: a job on a node
+    of the head's reservation must be estimated to end by the reserved start. A head whose
+    wake is pending holds its whole gang already, so it constrains nothing further; a head
+    without any feasible reservation stops backfill. Candidates never request wakes, and
+    one that cannot start is passed over without a record.
+    """
+    if sim.inputs.dispatch != "easy":
+        return
+    # Free slots on the tenant's ON nodes that no other job reserves: a candidate larger
+    # than their total, or than the largest node's share for a one-node gang, cannot fit,
+    # so most passes in a busy tenant cost one scan of its nodes.
+    width = sim._nodes[0].gpu_count
+    free: dict[int, int] = {}
+    for node_index, node in enumerate(sim._nodes):
+        if node.tenant == tenant and _nstate(sim, node_index) is NodeState.ON:
+            free[node_index] = sum(
+                1
+                for slot in range(node.gpu_count)
+                if int(sim._node_slots[node_index, slot]) < 0
+                and int(sim._slot_reserved[node_index, slot]) < 0
+            )
+    reservation: tuple[int, frozenset[int]] | None = (0, frozenset()) if waking else None
+    # Free totals over all of the tenant's ON nodes, and over those off the reservation,
+    # where a job estimated to outlast the reserved start must fit.
+    capacity = [0, 0, 0, 0]  # total, largest, total off reservation, largest off reservation
+
+    def measure() -> None:
+        counts = list(free.values())
+        capacity[0], capacity[1] = sum(counts), max(counts, default=0)
+        reserved = () if reservation is None else reservation[1]
+        spare = [c for n, c in free.items() if sim._nodes[n].node_id not in reserved]
+        capacity[2], capacity[3] = sum(spare), max(spare, default=0)
+
+    measure()
+    if capacity[0] == 0:
+        return
+    # Within a pass, until an admission changes the slots, a queued job's best-fit gang
+    # depends only on its GPU count (only a head ever holds its own wake reservation).
+    placements: dict[int, Allocation | None] = {}
+    queue = sim._tenant_waiting[tenant]
+    for index in tuple(queue):
+        if index == head or _state(sim, index) is not JobState.QUEUED:
+            continue
+        gpus = sim._jobs[index].gpus
+        if gpus > capacity[0] or (gpus <= width and gpus > capacity[1]):
+            continue
+        if reservation is None:
+            reservation = _head_reservation(sim, head)
+            if reservation is None:
+                return
+            measure()
+        start, reserved = reservation
+        # A job that would outlast the reserved start must fit off the reserved nodes, so
+        # only their free slots can place it; skip it at once when they cannot.
+        late = not waking and sim.now_ms + _estimate_ms(sim, index) > start
+        if late and (gpus > capacity[2] or (gpus <= width and gpus > capacity[3])):
+            continue
+        if sim._jobs[index].job_id in sim._wake_jobs:
+            allocation = _placement(sim, index)
+        else:
+            if gpus not in placements:
+                placements[gpus] = _placement(sim, index)
+            allocation = placements[gpus]
+        if allocation is None:
+            continue
+        if late and any(node_id in reserved for node_id, _ in allocation):
+            continue
+        if not _fits_power(sim, index, allocation):
+            continue
+        _admit(sim, index, allocation)
+        placements.clear()
+        for node_id, _ in allocation:
+            free[sim._node_index[node_id]] -= 1
+        measure()
+        if capacity[0] == 0:
+            return
 
 
 def _waiting_head(sim: Sim, tenant: str) -> int | None:
@@ -2342,6 +2557,9 @@ _ENCODED_MEMBERS: dict[int, bytes] = {}
 the Python-level Enum.__hash__ on the record-folding path."""
 _LENGTH_TABLE = 4096
 _LENGTHS = tuple(size.to_bytes(8, "big") for size in range(_LENGTH_TABLE))
+_ADDED_DEFAULTS: dict[type, dict[str, object]] = {EngineInputs: {"dispatch": "fifo"}}
+"""Fields added after digests were published: encoded only when set, so a FIFO run keeps
+its digest."""
 _DATACLASS_SHAPES: dict[type, tuple[bytes, tuple[tuple[str, bytes], ...]]] = {}
 
 
@@ -2411,8 +2629,11 @@ def _encode(value: object) -> bytes:
     if shape is not None:
         pairs = []
         lengths = _LENGTHS
+        omitted = _ADDED_DEFAULTS.get(kind)
         for name, head in shape[1]:
             field = getattr(value, name)
+            if omitted is not None and name in omitted and field == omitted[name]:
+                continue
             field_kind = type(field)
             if field_kind is int:
                 data = str(field).encode()

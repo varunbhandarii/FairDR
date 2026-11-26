@@ -95,6 +95,7 @@ def workloads(draw: st.DrawFn) -> EngineInputs:
                 restore_ms=draw(st.sampled_from((0, 2 * MINUTE_MS))),
                 active_power_frac_permille=draw(st.integers(100, 1_000)),
                 priority_tier=2 if tenant.tenant == "A" else 0,
+                scheduler_estimate_ms=draw(st.sampled_from((None, service_ms))),
             )
         )
     nodes = (*base.nodes[:1], replace(base.nodes[1], node_id=1), replace(base.nodes[1], node_id=2))
@@ -104,6 +105,7 @@ def workloads(draw: st.DrawFn) -> EngineInputs:
         tenants=tenants,
         nodes=nodes,
         horizon_ms=2_000 * MINUTE_MS,
+        dispatch=draw(st.sampled_from(("fifo", "easy"))),
     )
 
 
