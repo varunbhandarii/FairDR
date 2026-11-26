@@ -189,12 +189,14 @@ def test_easy_backfill_turns_off_fifo_starts() -> None:
         )
 
 
+@pytest.mark.parametrize("deferred_backfill", ["blocked", "reserved"])
 @settings(max_examples=10)
 @given(inputs=small_instances())
-def test_the_rules_hold_under_easy_backfill(inputs: EngineInputs) -> None:
+def test_the_rules_hold_under_easy_backfill(inputs: EngineInputs, deferred_backfill: str) -> None:
     # Resumes are tried before any FIFO or backfill admission and backfill reserves no
-    # slots, so both rules stay valid; only FIFO first starts are dropped.
-    inputs = replace(inputs, dispatch="easy")
+    # slots (a deferred head's reservation only bounds when backfilled jobs must end), so
+    # both rules stay valid; only FIFO first starts are dropped.
+    inputs = replace(inputs, dispatch="easy", deferred_backfill=deferred_backfill)
     window_ms = 300 * MINUTE_MS
     best = search(inputs, window_ms=window_ms)
     if best.best_global is None:

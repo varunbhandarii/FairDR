@@ -42,24 +42,43 @@ def _base() -> RunConfig:
     )
 
 
-def test_the_flag_overrides_only_the_dispatcher() -> None:
+def test_the_flags_override_only_the_engine_settings_they_name() -> None:
     script = _script()
     base = _base()
-    assert script.arguments().parse_args([]).dispatch is None
-    assert script.arguments().parse_args(["--dispatch", "easy"]).dispatch == "easy"
+    defaults = script.arguments().parse_args([])
+    assert (defaults.dispatch, defaults.deferred_backfill, defaults.window_ms) == (
+        None,
+        None,
+        None,
+    )
+    args = script.arguments().parse_args(
+        ["--dispatch", "easy", "--deferred-backfill", "reserved", "--window-ms", "43200000"]
+    )
+    assert (args.dispatch, args.deferred_backfill, args.window_ms) == (
+        "easy",
+        "reserved",
+        43_200_000,
+    )
     with pytest.raises(SystemExit):
         script.arguments().parse_args(["--dispatch", "sjf"])
-    assert script.with_dispatch(base, None) is base
-    easy = script.with_dispatch(base, "easy")
-    assert easy.engine.dispatch == "easy"
+    with pytest.raises(SystemExit):
+        script.arguments().parse_args(["--deferred-backfill", "always"])
+    assert script.with_engine(base) is base
+    easy = script.with_engine(base, dispatch="easy")
+    assert (easy.engine.dispatch, easy.engine.deferred_backfill) == ("easy", "blocked")
     assert easy.model_dump(exclude={"engine"}) == base.model_dump(exclude={"engine"})
+    reserved = script.with_engine(easy, deferred_backfill="reserved")
+    assert (reserved.engine.dispatch, reserved.engine.deferred_backfill) == ("easy", "reserved")
+    # Reserved backfill acts only under EASY, so it is refused with FIFO.
+    with pytest.raises(ValueError, match="deferred_backfill"):
+        script.with_engine(base, deferred_backfill="reserved")
 
 
 def test_easy_instances_read_the_scheduler_history(tmp_path: Path) -> None:
     script = _script()
     (tmp_path / "slice.csv").write_text(SLICE, encoding="utf-8", newline="")
     instance = script.Instance("a", ("A",), 1)
-    easy = script.with_dispatch(_base(), "easy")
+    easy = script.with_engine(_base(), dispatch="easy")
     with pytest.raises(ValueError, match="scheduler history"):
         script.build(easy, (), tmp_path, instance)
     _, fifo, _ = script.build(_base(), (), tmp_path, instance)
@@ -68,6 +87,20 @@ def test_easy_instances_read_the_scheduler_history(tmp_path: Path) -> None:
     _, inputs, _ = script.build(easy, (), tmp_path, instance)
     assert inputs.dispatch == "easy"
     assert [job.scheduler_estimate_ms for job in inputs.jobs] == [3_000_000, 500_000]
+
+
+def test_the_sweep_base_engine_settings_reach_the_instance(tmp_path: Path) -> None:
+    script = _script()
+    (tmp_path / "slice.csv").write_text(SLICE, encoding="utf-8", newline="")
+    history_path(tmp_path / "slice.csv").write_text(HISTORY, encoding="utf-8", newline="")
+    raw = _base().model_dump()
+    raw["engine"] = {"dispatch": "easy", "deferred_backfill": "reserved"}
+    event = CurtailmentEvent(1, 600_000, 1_200_000, 1_800_000, 0)
+    config, inputs, _ = script.build(
+        RunConfig.model_validate(raw), (event,), tmp_path, script.Instance("a", ("A",), 1)
+    )
+    assert (config.engine.dispatch, config.engine.deferred_backfill) == ("easy", "reserved")
+    assert (inputs.dispatch, inputs.deferred_backfill) == ("easy", "reserved")
 
 
 TWO_TENANTS = (
