@@ -169,6 +169,8 @@ def test_a2_within_the_tenant_the_job_with_most_attained_service_yields() -> Non
     # J3 4 * 50 = 200 GPU-min, so J3 yields although J1 alone would cover the 210 W.
     # Astraea's own job fairness (Eq. 15, Alg. 2) would pick J1: it ran its whole life
     # (rho_job 1) while J3 queued for 100 of its 150 minutes (rho_job below one half).
+    # The baseline keeps Tiresias's order and is labeled "Astraea tenant order with
+    # Tiresias job order": the view cannot supply the fair-share history Eq. 15 needs.
     outcome = run(a2(), AstraeaStyle())
     assert victims(outcome) == [[3]]
 
