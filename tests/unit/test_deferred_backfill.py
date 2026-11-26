@@ -39,6 +39,7 @@ from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobState, SimRecords, TransitionReason
 from fairdr.policies.api import Defer, Resume
 from fairdr.policies.backfill import deferred_reservation
+from fairdr.policies.common import _blocked_head
 from tests.fixtures.engine_cases import DEFAULT_POWER, Scripted, inputs, job
 
 POWER = replace(DEFAULT_POWER, drain_empty_nodes=False)
@@ -391,3 +392,34 @@ def test_a_reserved_run_pairs_with_a_zero_event_reference_of_either_setting() ->
     fifo["engine"]["dispatch"] = "fifo"
     with pytest.raises(ValueError, match="no zero-event reference"):
         find_reference(run, [_stored("d", fifo, events=False)])
+
+
+def test_queue_aware_pricing_looks_behind_a_deferred_head_only_when_reserved() -> None:
+    # The scenario of the backfill preview test: H (8 GPUs) has no gang even with S paused,
+    # and C (1 GPU) would backfill but fails the announced cap. Shown as DEFERRED, H stops the
+    # search under "blocked"; under "reserved" the engine would reconsider such a cap-deferred
+    # head and backfill behind it with the ordinary reservation, so C is priced.
+    scenario = inputs(
+        (
+            _job(1, 6, 100_000),
+            _job(2, 8, 200_000),
+            _job(3, 1, 300_000),
+            _job(4, 8, 50_000, submit_ms=1_000),
+            _job(5, 1, 10_000, submit_ms=3_000),
+        ),
+        {"A": (0, 1)},
+        events=(CurtailmentEvent(1, 2_000, 60_000, 90_000, 4_700),),
+        power=POWER,
+    )
+    sim = _sim(scenario, "blocked")
+    run_until(sim, 3_001)
+    view = engine._view(sim)
+    jobs = tuple(
+        replace(entry, state=JobState.DEFERRED) if entry.job_id == 4 else entry
+        for entry in view.jobs
+    )
+    small = next(entry for entry in view.jobs if entry.job_id == 3)
+    for mode, expected in (("blocked", None), ("reserved", 5)):
+        shown = replace(view, jobs=jobs, deferred_backfill=mode)
+        blocked = _blocked_head(small, shown, 60_000)
+        assert (None if blocked is None else blocked.job_id) == expected
