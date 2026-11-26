@@ -1,7 +1,8 @@
 """Random runs with backfill behind DEFERRED heads (``deferred_backfill: "reserved"``).
 
-* With accurate estimates and no pauses, a deferred head never starts later than the
-  reservation of the last pass in which it was deferred.
+* With accurate estimates, a deferred head never starts later than the reservation of the
+  last pass in which it was deferred, also when its tenant's jobs paused at the notice
+  resume at the event's end ahead of it.
 * Every admission under an active cap, backfilled or not, keeps the reserved draw within
   the cap, under either setting.
 * Runs are deterministic, and restored or forked copies continue with the same digest.
@@ -35,7 +36,7 @@ from fairdr.core.engine import (
 from fairdr.core.invariants import check
 from fairdr.model.inputs import CurtailmentEvent, JobSpec, TenantSpec
 from fairdr.model.records import Allocation, DirectCharge, JobState, NodeSpec, PowerModelSpec
-from fairdr.policies.api import Action, ClusterView, Defer, Resume
+from fairdr.policies.api import Action, ClusterView, Defer, Pause, Resume
 from tests.fixtures.engine_cases import assert_reservations_match
 from tests.property.test_draining_runs import HashedActions, draining_instances
 
@@ -44,7 +45,9 @@ HORIZON = 400
 
 @dataclass(frozen=True)
 class Holds:
-    """Deterministic pseudo-random ``Defer`` and ``Resume`` of queue heads; never pauses."""
+    """Deterministic pseudo-random ``Defer`` and ``Resume`` of queue heads, and at the
+    notice ``Pause`` of allocated jobs; never resumes a paused job, so the engine resumes
+    them all at the event's end."""
 
     seed: int
 
@@ -72,7 +75,12 @@ class Holds:
     def on_signal(
         self, view: ClusterView, event: CurtailmentEvent, state: int
     ) -> tuple[list[Action], int]:
-        return self._actions(view, state), state + 1
+        pauses: list[Action] = []
+        for job in sorted(view.jobs, key=lambda job: job.job_id):
+            key = f"{self.seed}|pause|{job.job_id}".encode()
+            if job.state in ALLOCATED and hashlib.sha256(key).digest()[0] % 2 == 0:
+                pauses.append(Pause(job.job_id))
+        return [*pauses, *self._actions(view, state)], state + 1
 
     def on_headroom(self, view: ClusterView, state: int) -> tuple[list[Action], int]:
         return self._actions(view, state), state + 1
@@ -81,10 +89,14 @@ class Holds:
         return state
 
 
+ALLOCATED = (JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING)
+
+
 @st.composite
 def exact_instances(draw: st.DrawFn) -> EngineInputs:
-    """EASY with deferred backfill, one event, draining off, no checkpoints or restores,
-    and every scheduler estimate equal to the service: the reservations are exact."""
+    """EASY with deferred backfill, one event, draining off, no checkpoint stalls (so a
+    pause keeps its progress), and every scheduler estimate equal to the service: the
+    reservations are exact."""
     tenants, nodes, next_node = [], [], 0
     for name in ("A", "B", "C")[: draw(st.integers(1, 3))]:
         ids = tuple(range(next_node, next_node + draw(st.integers(1, 4))))
@@ -111,7 +123,7 @@ def exact_instances(draw: st.DrawFn) -> EngineInputs:
                 1,
                 None,
                 0,
-                0,
+                draw(st.sampled_from((0, 0, 3, 10))),
                 draw(st.integers(300, 1000)),
                 0,
                 service,
@@ -136,7 +148,9 @@ def _recording(sim: Sim) -> tuple[dict[int, int | None], Callable[..., Any]]:
     def wrapped(state: Sim, tenant: str, head: int) -> None:
         if state is sim:
             reservation = engine._deferred_reservation(state, head)
-            shadows[state._jobs[head].job_id] = None if reservation is None else reservation[0]
+            shadows[state._jobs[head].job_id] = (
+                None if reservation is None else reservation.start_ms
+            )
         original(state, tenant, head)
 
     return shadows, wrapped

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import copy
 import dataclasses
 import functools
@@ -50,7 +51,13 @@ from fairdr.policies.api import (
     Resume,
     TenantUsageView,
 )
-from fairdr.policies.backfill import corrected_estimate, earliest_start, scheduler_estimate
+from fairdr.policies.backfill import (
+    DeferredReservation,
+    corrected_estimate,
+    deferred_start,
+    earliest_start,
+    scheduler_estimate,
+)
 
 IntArray = NDArray[np.int64]
 HeapEntry = tuple[int, int, int, int, int, int]
@@ -1183,9 +1190,7 @@ def _estimated_end(sim: Sim, index: int) -> int:
     )
 
 
-def _head_reservation(
-    sim: Sim, head: int, *, not_before_ms: int | None = None
-) -> tuple[int, frozenset[int]] | None:
+def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
     """The blocked head's EASY reservation: its earliest estimated start and the nodes it
     would occupy then, or None when no estimated release lets it fit.
 
@@ -1194,14 +1199,10 @@ def _head_reservation(
     ends; WAKING nodes and slots reserved for other jobs never count. At each candidate
     time, in increasing order, the head's gang is placed by the dispatcher's rule on the
     projected free counts; the first time it fits gives the reservation.
-
-    ``not_before_ms`` is the deferral end of a DEFERRED head (``_deferral_end``): the
-    reservation is then computed as if at that time, so free slots count from it, OFF
-    nodes from it plus wake_ms, and estimated releases no earlier than it.
     """
     job = sim._jobs[head]
     width = sim._nodes[0].gpu_count
-    start = sim.now_ms if not_before_ms is None else max(sim.now_ms, not_before_ms)
+    start = sim.now_ms
     free: dict[int, int] = {}
     releases: list[tuple[int, int, int]] = []
     for node_index, node in enumerate(sim._nodes):
@@ -1240,23 +1241,97 @@ def _deferral_end(sim: Sim) -> int:
     return sim._events[event_id].end_ms
 
 
-def _deferred_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int], int] | None:
+def _deferred_reservation(sim: Sim, head: int) -> DeferredReservation | None:
     """A DEFERRED head's reservation ``(T, N, B)``, or None when no release lets it fit.
 
-    ``T`` and ``N`` are the reservation of a head blocked for resources computed as if at
-    the deferral end ``E`` (``_head_reservation`` with ``not_before_ms = E``). ``B`` is the
+    The head's deferral ends at ``E`` (``_deferral_end``) at the latest. There, before the
+    head, the dispatcher resumes its tenant's paused jobs, which are never queued behind it;
+    so the reservation replays that order on the projected slots (``deferred_start``):
+
+    - allocated jobs release their slots at their estimated ends;
+    - each paused job resumes from ``E`` in the engine's order (pause time, then job ID;
+      every shipped policy orders a tenant's resumes the same way), on its best-fit gang or,
+      failing that, by the wake rule, and holds its slots for its restore time plus its
+      estimated remaining work; a paused job that already holds a wake reservation keeps
+      those slots, which never count;
+    - a job with a pending pause plan releases its slots at the plan's deadline and resumes
+      the same way, keeping its progress when a checkpoint is planned and rolling back to
+      its last checkpoint otherwise;
+    - the head is then placed by the dispatcher's rule, counting OFF nodes that no paused
+      job wakes as free from ``E + wake_ms``.
+
+    ``T`` is the first such time at which the head fits, and ``N`` its nodes. ``B`` is the
     time by which a backfilled job on a node of ``N`` must end: ``T``, or ``T - wake_ms``
-    when ``N`` holds an OFF node. Such a head is released at the latest at ``E`` and then
-    wakes the OFF nodes of its gang only once the rest of the gang is free, so a job still
-    on that rest at ``T - wake_ms`` would postpone the wake and the start. As ``N`` then
-    starts no earlier than ``E + wake_ms``, ``B >= E`` always.
+    when the head would wake a node of ``N``, because a released head wakes OFF nodes only
+    once the rest of its gang is free. ``B >= E`` always. A node a paused job takes before
+    ``T`` is claimed from that time: a backfilled job there must end by then, so that it
+    cannot push the paused job onto another node, possibly one of ``N``.
     """
-    reservation = _head_reservation(sim, head, not_before_ms=_deferral_end(sim))
-    if reservation is None:
-        return None
-    start, nodes = reservation
-    wakes = any(_nstate(sim, sim._node_index[node_id]) is NodeState.OFF for node_id in nodes)
-    return start, nodes, start - sim.inputs.power.wake_ms if wakes else start
+    job = sim._jobs[head]
+    width = sim._nodes[0].gpu_count
+    start = max(sim.now_ms, _deferral_end(sim))
+    free: dict[int, int] = {}
+    own: dict[int, int] = {}
+    off: list[int] = []
+    for node_index, node in enumerate(sim._nodes):
+        if node.tenant != job.tenant:
+            continue
+        state = _nstate(sim, node_index)
+        if state is NodeState.WAKING:
+            continue
+        if state is NodeState.OFF:
+            off.append(node.node_id)
+            continue
+        free[node.node_id] = own[node.node_id] = 0
+        for slot in range(node.gpu_count):
+            if int(sim._node_slots[node_index, slot]) >= 0:
+                continue
+            reserved = int(sim._slot_reserved[node_index, slot])
+            if reserved == -1:
+                free[node.node_id] += 1
+            elif reserved == job.job_id:
+                own[node.node_id] += 1
+    releases: list[tuple[int, int, int]] = []
+    resumes: list[tuple[int, int, int, int]] = []
+    for index in sorted(sim._allocated_jobs):
+        other = sim._jobs[index]
+        if other.tenant != job.tenant:
+            continue
+        plan = sim._plans.get(other.job_id)
+        if plan is None:
+            end = _estimated_end(sim, index)
+            releases.extend((end, node_id, 1) for node_id, _ in sim._allocations[index])
+            continue
+        _accrue(sim, index)
+        kept = int(
+            sim._progress[index] if plan.checkpoint_begin_ms is not None else sim._saved[index]
+        )
+        run = other.restore_ms + _remaining_ms(sim, index, kept)
+        resumes.append((plan.deadline_ms, other.job_id, other.gpus, run))
+        releases.extend((plan.deadline_ms, node_id, 1) for node_id, _ in sim._allocations[index])
+    for index in sorted(sim._paused_jobs):
+        other = sim._jobs[index]
+        if other.tenant != job.tenant or other.job_id in sim._wake_jobs:
+            continue
+        run = other.restore_ms + _remaining_ms(sim, index, int(sim._progress[index]))
+        resumes.append((int(sim._pause_time[index]), other.job_id, other.gpus, run))
+    resumes.sort()
+    return deferred_start(
+        free,
+        own,
+        off,
+        releases,
+        [(gpus, run) for _, _, gpus, run in resumes],
+        start,
+        sim.inputs.power.wake_ms,
+        job.gpus,
+        width,
+    )
+
+
+def _remaining_ms(sim: Sim, index: int, progress_ms: int) -> int:
+    """Estimated remaining useful work of a job that has retained ``progress_ms``."""
+    return corrected_estimate(_estimate_ms(sim, index), progress_ms) - progress_ms
 
 
 def _backfill_deferred(sim: Sim, tenant: str, head: int) -> None:
@@ -1264,26 +1339,27 @@ def _backfill_deferred(sim: Sim, tenant: str, head: int) -> None:
 
     The head is deferred by the cap (its gang or its wake fails the admission guard) or
     held by a policy ``Defer``. Either way its deferral ends at the latest at the event's
-    end ``E`` (``_deferral_end``), so it gets the reservation of a head blocked for
-    resources computed as if at ``E``: the first time ``T >= E`` at which its gang fits on
-    the projected free slots, and the nodes ``N`` it would use then (``_deferred_reservation``).
-    Later jobs of the tenant then backfill as behind a resource-blocked head (``_backfill``),
-    except that a job on a node of ``N`` must end by ``B``: ``T``, or ``T - wake_ms`` when
-    ``N`` holds an OFF node, which the head can wake only once the rest of its gang is free.
+    end ``E`` (``_deferral_end``), where its tenant's paused jobs resume before it. Its
+    reservation (``_deferred_reservation``) replays that from ``E``: the first time
+    ``T >= E`` at which its gang fits after those resumes, and the nodes ``N`` it would use
+    then. Later jobs of the tenant then backfill as behind a resource-blocked head
+    (``_backfill``), except that a job on a node of ``N`` must end by ``B``: ``T``, or
+    ``T - wake_ms`` when the head would wake a node of ``N``, which it can do only once the
+    rest of its gang is free.
 
     Why this never starts the head later than ``T`` (with accurate estimates): every job on
-    a node of ``N``, running or backfilled, is estimated to end by ``B <= T``, so ``N`` is
+    a node of ``N``, running or backfilled, is estimated to end by ``B <= T``, the tenant's
+    paused jobs are placed ahead of the head as the dispatcher will place them, so ``N`` is
     free at ``T`` and any wake ``N`` needs can begin by ``B``; and ``T >= E``, where no cap
     constrains admissions until the next event's notice, which cannot come before ``E``. A
     backfilled job's power can delay the head only before ``E``, which the reservation never
     promised; that power passes the same admission guard as any admission, so the cap holds
     now. A reconsideration before ``E`` (``deferral_reconsidered``) can start the head
-    earlier, never later; a released head is a head blocked for resources whose ordinary
-    reservation is no later than ``T``. As for any reservation, resumes of the tenant's
-    paused jobs keep their priority and are not reserved for, a new event's cap is not
-    protected against, a node of ``N`` that drains during the cap must wake, and a head
-    whose ON part of ``N`` frees after ``E`` starts only once that part is free plus the wake.
-    Under the default, ``"blocked"``, the tenant does not backfill while its head is DEFERRED.
+    earlier, never later. The reservation is not protected against a policy that resumes
+    paused jobs before ``E`` onto other nodes, or orders a tenant's resumes differently, a
+    new event's cap, a node of ``N`` that drains during the cap, or a head whose ON part of
+    ``N`` frees after ``E`` (it starts once that part is free plus the wake). Under the
+    default, ``"blocked"``, the tenant does not backfill while its head is DEFERRED.
     """
     if sim.inputs.deferred_backfill == "reserved":
         _backfill(sim, tenant, head, waking=False, deferred=True)
@@ -1295,11 +1371,11 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool 
 
     Later queued jobs of the tenant, in FIFO order, start when their gang fits on ON
     nodes now, the admission guard passes, and they do not delay the head: a job on a node
-    of the head's reservation must be estimated to end by the reserved start (by ``B`` of
-    ``_deferred_reservation`` behind a deferred head). A head whose wake is pending holds
-    its whole gang already, so it constrains nothing further; a head without any feasible
-    reservation stops backfill. Candidates never request wakes, and one that cannot start
-    is passed over without a record.
+    of the head's reservation must be estimated to end by the reserved start (behind a
+    deferred head, by the limit of each node in ``DeferredReservation.limits``). A head
+    whose wake is pending holds its whole gang already, so it constrains nothing further;
+    a head without any feasible reservation stops backfill. Candidates never request
+    wakes, and one that cannot start is passed over without a record.
     """
     if sim.inputs.dispatch != "easy":
         return
@@ -1316,20 +1392,14 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool 
                 if int(sim._node_slots[node_index, slot]) < 0
                 and int(sim._slot_reserved[node_index, slot]) < 0
             )
-    reservation: tuple[int, frozenset[int], int] | None = (0, frozenset(), 0) if waking else None
-    # Free totals over all of the tenant's ON nodes, and over those off the reservation,
-    # where a job estimated to outlast the reserved start must fit.
-    capacity = [0, 0, 0, 0]  # total, largest, total off reservation, largest off reservation
-
-    def measure() -> None:
-        counts = list(free.values())
-        capacity[0], capacity[1] = sum(counts), max(counts, default=0)
-        reserved = () if reservation is None else reservation[1]
-        spare = [c for n, c in free.items() if sim._nodes[n].node_id not in reserved]
-        capacity[2], capacity[3] = sum(spare), max(spare, default=0)
-
-    measure()
-    if capacity[0] == 0:
+    # The latest end of a job placed on each limited node (by node ID), once the head's
+    # reservation is known; the distinct limits; and, per count of limits a job's end
+    # exceeds, the free total and largest node share on the nodes it may still use.
+    limits: dict[int, int] | None = {} if waking else None
+    thresholds: list[int] = []
+    usable: dict[int, tuple[int, int]] = {}
+    total, largest = sum(free.values()), max(free.values(), default=0)
+    if total == 0:
         return
     # Within a pass, until an admission changes the slots, a queued job's best-fit gang
     # depends only on its GPU count (only a head ever holds its own wake reservation).
@@ -1339,23 +1409,35 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool 
         if index == head or _state(sim, index) is not JobState.QUEUED:
             continue
         gpus = sim._jobs[index].gpus
-        if gpus > capacity[0] or (gpus <= width and gpus > capacity[1]):
+        if gpus > total or (gpus <= width and gpus > largest):
             continue
-        if reservation is None:
+        if limits is None:
             if deferred:
                 reservation = _deferred_reservation(sim, head)
+                if reservation is None:
+                    return
+                limits = reservation.limits()
             else:
                 blocked = _head_reservation(sim, head)
-                reservation = None if blocked is None else (*blocked, blocked[0])
-            if reservation is None:
-                return
-            measure()
-        _, reserved, bound = reservation
-        # A job that would outlast the reserved start must fit off the reserved nodes, so
-        # only their free slots can place it; skip it at once when they cannot.
-        late = not waking and sim.now_ms + _estimate_ms(sim, index) > bound
-        if late and (gpus > capacity[2] or (gpus <= width and gpus > capacity[3])):
-            continue
+                if blocked is None:
+                    return
+                limits = dict.fromkeys(blocked[1], blocked[0])
+            thresholds = sorted(set(limits.values()))
+        # A job that would outlast a node's limit must fit off those nodes, so only the
+        # free slots of the others can place it; skip it at once when they cannot.
+        end = sim.now_ms + _estimate_ms(sim, index)
+        cut = bisect.bisect_left(thresholds, end)
+        if cut:
+            if cut not in usable:
+                counts = [
+                    count
+                    for node_index, count in free.items()
+                    if limits.get(sim._nodes[node_index].node_id, end) >= end
+                ]
+                usable[cut] = (sum(counts), max(counts, default=0))
+            spare, widest = usable[cut]
+            if gpus > spare or (gpus <= width and gpus > widest):
+                continue
         if sim._jobs[index].job_id in sim._wake_jobs:
             allocation = _placement(sim, index)
         else:
@@ -1364,16 +1446,17 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool 
             allocation = placements[gpus]
         if allocation is None:
             continue
-        if late and any(node_id in reserved for node_id, _ in allocation):
+        if cut and any(limits.get(node_id, end) < end for node_id, _ in allocation):
             continue
         if not _fits_power(sim, index, allocation):
             continue
         _admit(sim, index, allocation)
         placements.clear()
+        usable.clear()
         for node_id, _ in allocation:
             free[sim._node_index[node_id]] -= 1
-        measure()
-        if capacity[0] == 0:
+        total, largest = sum(free.values()), max(free.values(), default=0)
+        if total == 0:
             return
 
 
