@@ -145,7 +145,7 @@ def run_instance(
     root: Path,
     instance: Instance,
     settings: SolverSettings,
-    window_ms: int,
+    window_ms: int | None,
 ) -> dict[str, Any]:
     config, inputs = build(base, calendar, root, instance)
     limits = SearchLimits(max_jobs=150, max_candidates=14, max_options=3_000, max_leaves=20_000)

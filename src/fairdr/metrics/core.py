@@ -18,8 +18,11 @@ from fairdr.model.records import DirectCharge, JobObservation, JobState, SimReco
 
 TAU_MS = 10_000
 """Bounded-slowdown and attributed-slowdown floor on the isolated runtime."""
-WINDOW_MS = 43_200_000
-"""Attribution window ``W`` after an event's end (12 hours)."""
+WINDOW_MS: int | None = None
+"""Attribution window ``W`` after an event's end. ``None``, the default, has no fixed
+length: each event's window runs to the next notice or the horizon."""
+SENSITIVITY_WINDOW_MS = 43_200_000
+"""The fixed 12-hour window of the sensitivity analysis."""
 GPU_HOUR_MS = 3_600_000
 """GPU-milliseconds per GPU-hour."""
 JAIN_MIN_TOTAL = Fraction(1, 100)
@@ -55,13 +58,18 @@ def nearest_rank(values: Iterable[Fraction], percent: Fraction | int) -> Fractio
 
 
 def window_ends(
-    events: Sequence[CurtailmentEvent], horizon_ms: int, *, window_ms: int = WINDOW_MS
+    events: Sequence[CurtailmentEvent], horizon_ms: int, *, window_ms: int | None = WINDOW_MS
 ) -> dict[int, int]:
-    """``T_e = min(end_e + W, notice_{e+1}, H)`` for every event, keyed by event ID."""
+    """``T_e = min(end_e + W, notice_{e+1}, H)`` for every event, keyed by event ID.
+
+    Without a fixed ``W`` (``window_ms`` ``None``), ``T_e = min(notice_{e+1}, H)``.
+    """
+    if window_ms is not None and (type(window_ms) is not int or window_ms < 0):
+        raise ValueError("The attribution window must be a nonnegative integer or None")
     ordered = sorted(events, key=lambda event: (event.notice_ms, event.event_id))
     ends: dict[int, int] = {}
     for index, event in enumerate(ordered):
-        end = min(event.end_ms + window_ms, horizon_ms)
+        end = horizon_ms if window_ms is None else min(event.end_ms + window_ms, horizon_ms)
         if index + 1 < len(ordered):
             end = min(end, ordered[index + 1].notice_ms)
         ends[event.event_id] = end
@@ -122,7 +130,7 @@ def exposure_set(
     events: Sequence[CurtailmentEvent],
     horizon_ms: int,
     *,
-    window_ms: int = WINDOW_MS,
+    window_ms: int | None = WINDOW_MS,
 ) -> frozenset[int]:
     """Jobs with ``a_j < T_e`` and a reference finish after ``c_e`` for at least one event.
 
@@ -409,7 +417,7 @@ def run_metrics(
     *,
     tau_ms: int = TAU_MS,
     exclude: Collection[int] = (),
-    window_ms: int = WINDOW_MS,
+    window_ms: int | None = WINDOW_MS,
     attributed_delay_ms: Mapping[int, int] | None = None,
 ) -> RunMetrics:
     """M1 to M6 and the secondary measures.

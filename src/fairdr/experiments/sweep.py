@@ -21,7 +21,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter_ns
 
-from fairdr.config import RunConfig, SweepConfig
+from fairdr.config import AttributionConfig, RunConfig, SweepConfig
 from fairdr.experiments.attribution import run_attribution
 from fairdr.experiments.identity import make_run_identity
 from fairdr.experiments.output import write_result
@@ -63,9 +63,8 @@ INDEX_COLUMNS = (
 
 @dataclass(frozen=True, slots=True)
 class Attribution:
-    """Forked attribution settings: the window ``W`` and the placebo count ``K``."""
+    """Forked attribution branch counts; the window comes from each run's configuration."""
 
-    window_ms: int
     placebos: int
     shakes: int = 0
     shake_kind: str = "hold"
@@ -88,6 +87,22 @@ class SweepFailedError(RuntimeError):
         super().__init__(f"{len(failures)} run(s) failed; see {index}")
         self.index = index
         self.failures = dict(failures)
+
+
+def with_window(sweep: SweepConfig, window_ms: int | None) -> SweepConfig:
+    """The sweep with its base attribution window set to ``window_ms``.
+
+    ``None`` runs each window to the next notice or the horizon. A sweep whose grid varies
+    the window, or whose base already sets another one, is refused rather than overridden.
+    """
+    if any(axis.path == "attribution.window_ms" for axis in sweep.grid):
+        raise ValueError("The sweep grid already varies the attribution window")
+    current = sweep.base.attribution.window_ms
+    if current is not None and current != window_ms:
+        raise ValueError(f"The sweep base already sets the attribution window to {current} ms")
+    document = sweep.model_dump()
+    document["base"]["attribution"] = AttributionConfig(window_ms=window_ms).model_dump()
+    return SweepConfig.model_validate(document)
 
 
 def load_calendar(path: Path) -> dict[int, tuple[CurtailmentEvent, ...]]:
@@ -224,7 +239,7 @@ def _execute(run: PlannedRun, output_root: Path, attribution: Attribution | None
     forked = run_attribution(
         prepared.inputs,
         prepared.policy,
-        window_ms=attribution.window_ms,
+        window_ms=run.config.attribution.window_ms,
         placebos=attribution.placebos,
         shakes=attribution.shakes,
         shake_kind=attribution.shake_kind,
@@ -262,7 +277,7 @@ def _check_done(
         if attribution is None
         else {
             "status": "provided",
-            "window_ms": attribution.window_ms,
+            "window_ms": run.config.attribution.window_ms,
             "placebo_k": attribution.placebos,
             "shake_k": attribution.shakes,
             "shake_kind": attribution.shake_kind,

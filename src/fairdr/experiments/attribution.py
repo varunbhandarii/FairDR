@@ -128,7 +128,7 @@ class AttributionResult:
     placebo branches per event and ``dose_placebos`` their statistics.
     """
 
-    window_ms: int
+    window_ms: int | None
     placebo_k: int
     windows: tuple[EventWindowResult, ...]
     attributions: tuple[AttributionRecord, ...]
@@ -453,7 +453,7 @@ def run_attribution(
     inputs: EngineInputs,
     policy: CurtailmentPolicy[Any],
     *,
-    window_ms: int = WINDOW_MS,
+    window_ms: int | None = WINDOW_MS,
     placebos: int = 0,
     shakes: int = 0,
     root_seed: int | None = None,
@@ -672,15 +672,15 @@ def attribute(
     *,
     placebos: int = PLACEBO_K,
     shakes: int = SHAKE_K,
-    window_ms: int = WINDOW_MS,
 ) -> AttributionResult:
-    """Build the configured run and attribute it, keying the picks by its root seed."""
+    """Build the configured run and attribute it over its configured window, keying the
+    picks by its root seed."""
     inputs = build_engine_inputs(config, jobs, events)
     policy = build_policy(config, inputs.tenants, config.root_seed)
     return run_attribution(
         inputs,
         policy,
-        window_ms=window_ms,
+        window_ms=config.attribution.window_ms,
         placebos=placebos,
         shakes=shakes,
         root_seed=config.root_seed,

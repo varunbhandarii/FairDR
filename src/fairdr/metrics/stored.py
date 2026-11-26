@@ -234,7 +234,7 @@ _SHAKEN_WINDOW: dict[str, Parser] = {
 class StoredAttribution:
     """A run's exported forked attribution: settings, windows, rows and placebos."""
 
-    window_ms: int
+    window_ms: int | None
     placebo_k: int
     windows: tuple[StoredWindow, ...]
     attributions: tuple[AttributionRecord, ...]
@@ -321,8 +321,10 @@ def _attribution(path: Path, manifest: dict[str, Any]) -> StoredAttribution | No
     if settings["status"] == "not_computed":
         return None
     window_ms, placebo_k = settings.get("window_ms"), settings.get("placebo_k")
-    if type(window_ms) is not int or type(placebo_k) is not int:
-        raise ValueError(f"{path}: attribution settings need integer window_ms and placebo_k")
+    if (window_ms is not None and type(window_ms) is not int) or type(placebo_k) is not int:
+        raise ValueError(
+            f"{path}: attribution settings need an integer or null window_ms and integer placebo_k"
+        )
     shake_k = settings.get("shake_k", 0)
     if type(shake_k) is not int:
         raise ValueError(f"{path}: attribution settings need an integer shake_k")

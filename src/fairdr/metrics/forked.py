@@ -64,7 +64,7 @@ class ForkedMetricsCalculator:
     tenants: tuple[TenantSpec, ...]
     events: tuple[CurtailmentEvent, ...]
     horizon_ms: int
-    window_ms: int = WINDOW_MS
+    window_ms: int | None = WINDOW_MS
     tau_ms: int = TAU_MS
     k: int = PLACEBO_K
     gate: str = "shaken"

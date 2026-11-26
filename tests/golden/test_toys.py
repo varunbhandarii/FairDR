@@ -32,7 +32,8 @@ from tests.fixtures.toys import MINUTE_MS, TOYS, ToyPolicy
 
 GOLDEN = Path(__file__).parent
 TOY_WINDOW_MS = 720 * MINUTE_MS
-"""The toys' attribution window ``W``; placebo picks use root seed 0."""
+"""The toys' attribution window ``W`` (the 12-hour sensitivity window the oracle was written
+for); placebo picks use root seed 0."""
 CASES = [
     pytest.param(toy, policy, id=f"{toy}/{policy.label}")
     for toy, (_, policies) in TOYS.items()
@@ -290,6 +291,47 @@ def test_toy_reproduces_the_attribution_oracle(toy: str, policy: ToyPolicy) -> N
             for r in result.attributions
         ],
     )
+
+
+DEFAULT_WINDOW_ENDS = {
+    "toy1": {1: 1_000 * MINUTE_MS},
+    "toy2": {1: 170 * MINUTE_MS, 2: 290 * MINUTE_MS, 3: 1_200 * MINUTE_MS},
+    "toy3": {1: 121 * MINUTE_MS, 2: 600 * MINUTE_MS},
+}
+"""Window ends under the default window, to the next notice or the horizon, by hand.
+
+Toy 1's window runs to H = 1,000 min instead of 830, and Toy 2's last window to H = 1,200
+min instead of 1,080; Toy 3's windows already end at the next notice and at H. After the
+12-hour ends no job of these toys waits in either branch, so every value is unchanged.
+"""
+
+
+@pytest.mark.parametrize(("toy", "policy"), CASES)
+def test_the_default_window_keeps_the_oracle_values_with_later_ends(
+    toy: str, policy: ToyPolicy
+) -> None:
+    inputs = TOYS[toy][0]()
+    result = run_attribution(inputs, _policy(policy), root_seed=0)
+    _, rows = _read(GOLDEN / toy / policy.label / "attribution.csv")
+    ends = DEFAULT_WINDOW_ENDS[toy]
+    expected = [(row[0], row[1], str(ends[int(row[0])]), *row[3:]) for row in rows]
+    actual = [
+        tuple(
+            str(value)
+            for value in (
+                r.event_id,
+                r.job_id,
+                r.window_end_ms,
+                r.attributed_ms,
+                r.direct_ms,
+                r.indirect_ms,
+                r.residual_ms,
+            )
+        )
+        for r in result.attributions
+    ]
+    assert actual == expected
+    assert all(not item.window.clipped for item in result.windows)
 
 
 @pytest.mark.parametrize(("toy", "policy"), CASES)

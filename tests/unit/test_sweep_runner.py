@@ -9,13 +9,16 @@ import pytest
 
 from fairdr.config import RunConfig, SweepConfig
 from fairdr.experiments import single, sweep
+from fairdr.experiments.identity import canonical_config
 from fairdr.experiments.sweep import (
     Attribution,
     SweepFailedError,
     load_calendar,
     plan,
     run_sweep,
+    with_window,
 )
+from fairdr.metrics.stored import load_run
 from fairdr.model.inputs import CurtailmentEvent
 
 COMMIT = "a" * 40
@@ -170,9 +173,8 @@ def test_failures_are_indexed_and_a_rerun_completes_them(
 
 def test_attribution_exports_and_settings_must_match_on_resume(data: Path, tmp_path: Path) -> None:
     out = tmp_path / "out"
-    index = run_sweep(
-        _sweep(), out, workers=2, data_root=data, attribution=Attribution(3_600_000, 0)
-    )
+    hour = with_window(_sweep(), 3_600_000)
+    index = run_sweep(hour, out, workers=2, data_root=data, attribution=Attribution(0))
     for row in _index(index):
         folder = out / row["folder"]
         assert {"attributions.csv", "placebos.csv", "windows.csv"} <= {
@@ -188,7 +190,47 @@ def test_attribution_exports_and_settings_must_match_on_resume(data: Path, tmp_p
             ("1", "600000", "6000000")
         ]
     with pytest.raises(ValueError, match="attribution"):
-        run_sweep(_sweep(), out, workers=1, data_root=data)
+        run_sweep(hour, out, workers=1, data_root=data)
+
+
+def test_the_default_window_runs_to_the_horizon_and_enters_no_identity(
+    data: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "out"
+    index = run_sweep(_sweep(), out, workers=1, data_root=data, attribution=Attribution(0))
+    for row in _index(index):
+        assert (row["attribution"], row["window_ms"]) == ("provided", "")
+        manifest = json.loads((out / row["folder"] / "manifest.json").read_text("utf-8"))
+        assert manifest["attribution"]["window_ms"] is None
+        assert manifest["configuration"]["attribution"] == {"window_ms": None}
+        stored = load_run(out / row["folder"]).attribution
+        assert stored is not None and stored.window_ms is None
+        windows = _index(out / row["folder"] / "windows.csv")
+        # One event: its window runs from the notice to the horizon, never clipped.
+        assert [(w["window_end_ms"], w["clipped"]) for w in windows] == [("40000000", "false")]
+
+    def planned(sweep_config: SweepConfig, *, reference: bool = False) -> tuple[Any, ...]:
+        return plan(
+            sweep_config,
+            git_commit=COMMIT,
+            lockfile=LOCK,
+            workload_sha256=lambda _: "b" * 64,
+            reference=reference,
+        )
+
+    # A fixed window enters each run's identity (and the sweep digest); a reference run has
+    # no events and so no window, which stays out of its canonical configuration.
+    hour = with_window(_sweep(), 3_600_000)
+    default_ids = {run.run_id for run in planned(_sweep())}
+    assert default_ids.isdisjoint(run.run_id for run in planned(hour))
+    for run in planned(hour, reference=True):
+        assert run.config.attribution.window_ms == 3_600_000
+        assert b'"attribution"' not in canonical_config(run.config)
+    assert with_window(hour, 3_600_000) == hour
+    with pytest.raises(ValueError, match="already sets"):
+        with_window(hour, 7_200_000)
+    with pytest.raises(ValueError, match="grid already varies"):
+        with_window(_sweep(**{"attribution.window_ms": [None, 3_600_000]}), 3_600_000)
 
 
 def test_calendars_bind_each_seed_and_references_have_none(data: Path, tmp_path: Path) -> None:
