@@ -442,9 +442,18 @@ def _backfill_candidate(
     """Under EASY dispatch, the first later queued job that would backfill behind a head
     blocked for resources if power allowed: it fits on ON nodes now (with the candidate
     paused) and does not delay the head's reservation. It is returned when its admission,
-    priced like any other, fails the cap. A DEFERRED head stops its tenant's backfill."""
+    priced like any other, fails the cap.
+
+    Under the default ``deferred_backfill``, a DEFERRED head stops its tenant's backfill.
+    Under ``"reserved"`` it does not. A deferred head that keeps a gang (or a wake) is
+    itself the job the cap blocks, so only one with no gang even with wakes reaches here;
+    the engine reconsiders such a cap-deferred head and backfills behind it as a head
+    blocked for resources, with the ordinary reservation used below. (A view does not say
+    whether a policy holds the deferral; no shipped policy defers.)"""
     cap = _projection_target(view, deadline_ms)
-    if view.dispatch != "easy" or head.state is not JobState.QUEUED or cap is None:
+    if view.dispatch != "easy" or cap is None:
+        return None
+    if head.state is not JobState.QUEUED and view.deferred_backfill != "reserved":
         return None
     reservation = easy_reservation(view, head.job_id, (job.job_id,))
     if reservation is None:

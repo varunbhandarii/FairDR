@@ -130,8 +130,9 @@ def draining_instances(draw: st.DrawFn) -> EngineInputs:
         for job in jobs
     ]
     dispatch = draw(st.sampled_from(("fifo", "easy")))
+    deferred = draw(st.sampled_from(("blocked", "reserved"))) if dispatch == "easy" else "blocked"
     return EngineInputs(
-        tuple(jobs), tuple(tenants), tuple(nodes), power, tuple(events), 0, 300, dispatch
+        tuple(jobs), tuple(tenants), tuple(nodes), power, tuple(events), 0, 300, dispatch, deferred
     )
 
 

@@ -90,6 +90,7 @@ class ClusterView:
     resume_ramp_ms: int
     dispatch: Literal["fifo", "easy"] = "fifo"
     wake_ms: int = 0
+    deferred_backfill: Literal["blocked", "reserved"] = "blocked"
 
 
 @dataclass(frozen=True, slots=True)

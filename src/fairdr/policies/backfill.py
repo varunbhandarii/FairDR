@@ -68,11 +68,13 @@ def earliest_start(
 
     ``free`` holds each available node's free slots now; ``releases`` holds
     ``(time, node_id, slots)`` that free later. Nodes absent from ``free`` never count.
+    A release dated before ``now_ms`` counts as free from ``now_ms``, so passing a later
+    bound as ``now_ms`` gives the first fit at or after that bound.
     """
     counts = dict(free)
     pending = sorted(releases)
     cursor = 0
-    for time in sorted({now_ms, *(entry[0] for entry in pending)}):
+    for time in sorted({now_ms, *(entry[0] for entry in pending if entry[0] > now_ms)}):
         while cursor < len(pending) and pending[cursor][0] <= time:
             _, node_id, slots = pending[cursor]
             if node_id in counts:
@@ -87,20 +89,41 @@ def earliest_start(
 _ALLOCATED = frozenset((JobState.RUNNING, JobState.CHECKPOINTING, JobState.RESTORING))
 
 
+def deferral_end(view: ClusterView) -> int:
+    """When a DEFERRED head's deferral ends at the latest: the end of the announced or
+    active event, whose CAP_END clears every deferral, whether the cap or a policy holds it.
+
+    The engine's events have a single end, so the cap end and the event end coincide. No
+    admission guard applies after it until the next event's notice, which the calendar
+    never places before it; a resume ramp would delay only paused jobs, never admissions."""
+    if view.active_event is None:
+        raise ValueError("A deferred head needs an announced or active event")
+    return view.active_event.end_ms
+
+
 def easy_reservation(
-    view: ClusterView, head_id: int, selection: Sequence[int] = ()
+    view: ClusterView,
+    head_id: int,
+    selection: Sequence[int] = (),
+    *,
+    not_before_ms: int | None = None,
 ) -> tuple[int, frozenset[int]] | None:
     """The engine's EASY reservation for a blocked head, computed from a policy view.
 
     Jobs in ``selection`` are taken as paused now, so their slots are free from now.
     Allocated jobs release at their estimated end (see the simulator specification,
     section 5.1); a view carries no diagnostic holds, which occur only outside events.
+
+    ``not_before_ms`` bounds the start from below, for a DEFERRED head whose deferral ends
+    then (``deferral_end``): the reservation is computed as if at that time, so free slots
+    count from it, OFF nodes from it plus the wake time, and every release no earlier.
     """
     jobs = {job.job_id: job for job in view.jobs}
     head = jobs[head_id]
     paused = set(selection)
     tenant_nodes = [node for node in view.nodes if node.tenant == head.tenant]
     width = len(tenant_nodes[0].slot_job_ids)
+    start = view.now_ms if not_before_ms is None else max(view.now_ms, not_before_ms)
     free: dict[int, int] = {}
     releases: list[tuple[int, int, int]] = []
     for node in tenant_nodes:
@@ -108,7 +131,7 @@ def easy_reservation(
             continue
         free[node.node_id] = 0
         if node.state is NodeState.OFF:
-            releases.append((view.now_ms + view.wake_ms, node.node_id, len(node.slot_job_ids)))
+            releases.append((start + view.wake_ms, node.node_id, len(node.slot_job_ids)))
             continue
         for owner, reserved in zip(node.slot_job_ids, node.slot_reserved_for, strict=True):
             if (owner is None or owner in paused) and reserved in (None, head_id):
@@ -129,4 +152,22 @@ def easy_reservation(
         )
         end = max(view.now_ms, begins) + estimate - job.progress_ms
         releases.extend((end, node_id, 1) for node_id, _ in allocation.allocation)
-    return earliest_start(free, releases, view.now_ms, head.gpus, width)
+    return earliest_start(free, releases, start, head.gpus, width)
+
+
+def deferred_reservation(
+    view: ClusterView, head_id: int, selection: Sequence[int] = ()
+) -> tuple[int, frozenset[int], int] | None:
+    """The engine's reservation ``(T, N, B)`` for a DEFERRED head under
+    ``deferred_backfill: "reserved"``, computed from a policy view.
+
+    ``(T, N)`` is ``easy_reservation`` bounded below by ``deferral_end``. A later job on a
+    node of ``N`` must end by ``B``: ``T``, or ``T - wake_ms`` when ``N`` holds an OFF node,
+    because the released head wakes OFF nodes only once the rest of its gang is free.
+    """
+    reservation = easy_reservation(view, head_id, selection, not_before_ms=deferral_end(view))
+    if reservation is None:
+        return None
+    start, nodes = reservation
+    off = {node.node_id for node in view.nodes if node.state is NodeState.OFF}
+    return start, nodes, start - view.wake_ms if nodes & off else start

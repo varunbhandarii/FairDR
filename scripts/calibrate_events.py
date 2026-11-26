@@ -54,6 +54,9 @@ def reference_fields(configuration: dict) -> dict | None:
         return None
     document = json.loads(canonical_config(config))
     fields = {field: document[field] for field in REFERENCE_FIELDS}
+    # Without events no head is deferred, so backfill behind deferred heads cannot shape a
+    # reference (canonical_config already drops it from an event-free configuration).
+    fields["engine"] = {k: v for k, v in fields["engine"].items() if k != "deferred_backfill"}
     if config.engine.dispatch == "easy":
         fields["scheduler_estimate"] = config.workload.scheduler_estimate
     if config.workload.arrival_shake:

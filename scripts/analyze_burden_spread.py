@@ -120,14 +120,26 @@ def _tenants(configuration: dict[str, Any]) -> tuple[TenantSpec, ...]:
     )
 
 
+def _shared(run: StoredRun) -> tuple[dict[str, Any], str]:
+    """The shared configuration, and apart from it ``engine.deferred_backfill``: without
+    events no head is deferred, so a zero-event reference serves either setting."""
+    shared = {key: run.configuration[key] for key in SHARED_CONFIGURATION}
+    engine = dict(shared["engine"])
+    deferred = engine.pop("deferred_backfill", "blocked")
+    shared["engine"] = engine
+    return shared, deferred
+
+
 def pair_runs(runs: Sequence[StoredRun], seeds: Sequence[int]) -> dict[int, dict[str, StoredRun]]:
     """Group runs as {seed: {"reference": ..., policy: ...}}; anything else is an error."""
     if not runs:
         raise ValueError("No stored runs found")
-    shared = {key: runs[0].configuration[key] for key in SHARED_CONFIGURATION}
+    shared = _shared(runs[0])[0]
+    if len({_shared(run)[1] for run in runs if run.configuration["events"]}) > 1:
+        raise ValueError("The curtailed runs differ in engine.deferred_backfill")
     grouped: dict[int, dict[str, list[StoredRun]]] = {}
     for run in runs:
-        if {key: run.configuration[key] for key in SHARED_CONFIGURATION} != shared:
+        if _shared(run)[0] != shared:
             raise ValueError(f"{run.path.name}: configuration differs from the other runs")
         role = "reference" if not run.configuration["events"] else run.policy
         if role not in ("reference", EVALUATED_POLICY, INDICATOR_POLICY):

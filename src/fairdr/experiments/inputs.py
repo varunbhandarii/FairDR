@@ -65,6 +65,7 @@ def build_engine_inputs(
         config.engine.resume_ramp_ms,
         config.horizon_ms,
         config.engine.dispatch,
+        config.engine.deferred_backfill,
     )
 
 
