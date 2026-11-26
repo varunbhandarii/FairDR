@@ -91,6 +91,7 @@ def test_builder_preserves_model_options_for_engine_capability_validation() -> N
         "hypp-cumulative-watts",
         "astraea-style",
         "round-robin-burden",
+        "equal-cap",
     ],
 )
 def test_policy_factory_selects_existing_configured_class(name: str) -> None:

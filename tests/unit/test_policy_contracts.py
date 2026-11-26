@@ -9,6 +9,7 @@ from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.baselines import (
     AstraeaStyle,
     ChargeCursorState,
+    EqualCapByEntitlement,
     FixedPriority,
     GreedyState,
     HyPPCumulativeWatts,
@@ -34,7 +35,10 @@ def test_every_policy_satisfies_the_protocol_and_has_a_config_name() -> None:
     astraea: CurtailmentPolicy[ChargeCursorState] = AstraeaStyle()
     fixed: CurtailmentPolicy[ChargeCursorState] = FixedPriority((TenantTier("A", 0),))
     round_robin: CurtailmentPolicy[RoundRobinState] = RoundRobinBurden()
-    names = [p.name for p in (fairdr, greedy, proportional, hypp, astraea, fixed, round_robin)]
+    equal_cap: CurtailmentPolicy[ProportionalState] = EqualCapByEntitlement(scoring)
+    names = [
+        p.name for p in (fairdr, greedy, proportional, hypp, astraea, fixed, round_robin, equal_cap)
+    ]
     assert sorted(names) == sorted(get_args(PolicyName.__value__))
 
 
