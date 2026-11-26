@@ -313,3 +313,18 @@ def pl(j2_predicted_min: int = 3_000) -> EngineInputs:
         (event(1, 2_950, 3_010, 2_160), event(2, 3_040, 3_100, 2_160)),
         3_700,
     )
+
+
+def pl_anchor() -> EngineInputs:
+    """Planner anchor geometry: 3-hour events at 15:00 on consecutive days, each announced
+    30 minutes ahead. J2 (2,220 min from 0) would finish at day 1, 13:00, before E2; J1
+    (2,000 min from 10:00) runs through E2 whatever happens."""
+    return instance(
+        TWO_NODES,
+        (job(1, "A", 8, 2_000, submit_min=600), job(2, "B", 8, 2_220)),
+        (
+            CurtailmentEvent(1, 870 * MINUTE, 900 * MINUTE, 1_080 * MINUTE, 2_160),
+            CurtailmentEvent(2, 2_310 * MINUTE, 2_340 * MINUTE, 2_520 * MINUTE, 2_160),
+        ),
+        3_000,
+    )

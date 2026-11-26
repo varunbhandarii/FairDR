@@ -113,7 +113,12 @@ estimates; the slices then need their `.scheduler.csv` history files, written by
 Supply real workload data and topology before simulation. It is not a measured Helios run.
 YAML loads into frozen Pydantic models; unknown and duplicate keys, fractional integer
 quantities, invalid topology, and overlapping event notice intervals are rejected.
-`policy.name` selects one of seven policies, and `policy.scoring` holds the scoring
+`policy.name` selects one of fifteen policies: `fairdr` (with `policy.admission_aware` for
+its admission-aware variant); the baselines `throughput-greedy`, `per-event-proportional`,
+`hypp-cumulative-watts`, `astraea-style`, `fixed-priority`, `round-robin-burden`,
+`equal-cap`, `random-victim` and `themis-style`; HyPP-style's memory horizons
+`hypp-no-memory`, `hypp-daily-reset` and `hypp-decayed`; and the horizon planner's two arms,
+`horizon-planner` and `horizon-planner-no-forecast`. `policy.scoring` holds the scoring
 parameters FairDR shares with the greedy-rank baselines as exact decimals.
 
 ```python

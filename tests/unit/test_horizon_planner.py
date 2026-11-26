@@ -15,9 +15,15 @@ from hypothesis import strategies as st
 from fairdr.config import FairDRConfig
 from fairdr.model.inputs import CurtailmentEvent
 from fairdr.policies.api import ClusterView
-from fairdr.policies.baselines import GreedyState, HorizonPlanner, TenantQuota, ThroughputGreedy
+from fairdr.policies.baselines import (
+    DAY_MS,
+    GreedyState,
+    HorizonPlanner,
+    TenantQuota,
+    ThroughputGreedy,
+)
 from fairdr.policies.common import greedy_score
-from tests.fixtures.micro import pl, run, victims
+from tests.fixtures.micro import pl, pl_anchor, run, victims
 from tests.fixtures.toys import toy1, toy2
 from tests.fixtures.views import JobDraft, cluster_view, cluster_views, tenants
 from tests.policy_cases import MINUTE
@@ -62,6 +68,23 @@ def test_pl2_a_misprediction_hides_the_spill_and_the_advantage_disappears() -> N
     inputs = pl(j2_predicted_min=3_200)
     assert victims(run(inputs, HorizonPlanner(CONFIG, True, inputs.events))) == [[2], [2]]
     assert victims(run(inputs, HorizonPlanner(CONFIG, False))) == [[2], [2]]
+
+
+def test_anchor_geometry_the_forecast_sees_the_next_days_event() -> None:
+    # Events at 15:00 on consecutive days (900-1,080 and 2,340-2,520), notices at 14:30.
+    # At E1's notice (870) J2 has 1,350 min left (finish 2,220) and J1 1,730 (finish 2,600).
+    # Myopic: J2 (180/2,220 = 0.0811) beats J1 (180/2,000 = 0.09), so J2 is paused, slips
+    # to 2,400, past E2's start, and E2 pauses it again. With the whole calendar the
+    # forecast arm sees E2: pausing J2 adds 1,680 W of need there at the shadow price
+    # 0.09 / 1,680 (J1, the only job running then), so J2 costs 0.171 and J1 (0.09, no
+    # spill) is paused; J2 finishes at 2,220 and E2 needs nothing. A 24-hour window from
+    # the notice ends at 2,310, 30 minutes before E2 starts, and plans myopically.
+    inputs = pl_anchor()
+    assert victims(run(inputs, HorizonPlanner(CONFIG, True, inputs.events))) == [[1], []]
+    assert victims(run(inputs, HorizonPlanner(CONFIG, False))) == [[2], [2]]
+    assert victims(run(inputs, ThroughputGreedy(CONFIG))) == [[2], [2]]
+    day = HorizonPlanner(CONFIG, True, inputs.events, horizon_ms=DAY_MS)
+    assert victims(run(inputs, day)) == [[2], [2]]
 
 
 def test_the_window_bounds_the_forecast() -> None:
