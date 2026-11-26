@@ -84,6 +84,7 @@ class EngineInputs:
     resume_ramp_ms: int
     horizon_ms: int
     dispatch: Literal["fifo", "easy"] = "fifo"
+    deferred_backfill: Literal["blocked", "reserved"] = "blocked"
 
 
 @dataclass(frozen=True, slots=True)
@@ -285,6 +286,10 @@ def _validate(inputs: EngineInputs) -> None:
         raise NotImplementedError("Only resume_ramp_ms = 0 is supported")
     if inputs.dispatch not in ("fifo", "easy"):
         raise InvalidInputError("dispatch must be 'fifo' or 'easy'")
+    if inputs.deferred_backfill not in ("blocked", "reserved"):
+        raise InvalidInputError("deferred_backfill must be 'blocked' or 'reserved'")
+    if inputs.deferred_backfill == "reserved" and inputs.dispatch != "easy":
+        raise InvalidInputError("deferred_backfill 'reserved' needs EASY dispatch")
     power = inputs.power
     for name in (
         "gpu_tdp_w",
@@ -367,8 +372,13 @@ def _validate(inputs: EngineInputs) -> None:
 
 
 def create_sim(inputs: EngineInputs, policy: CurtailmentPolicy[Any]) -> Sim:
-    """Validate inputs, schedule calendar events and arrivals, and bind the policy."""
+    """Validate inputs, schedule calendar events and arrivals, and bind the policy.
+
+    Without events no head is ever DEFERRED, so ``deferred_backfill`` cannot act: an
+    event-free run takes the default, and its digest is the same under either setting."""
     _validate(inputs)
+    if not inputs.events and inputs.deferred_backfill != "blocked":
+        inputs = dataclasses.replace(inputs, deferred_backfill="blocked")
     sim = Sim(inputs, policy)
     for event in sorted(inputs.events, key=lambda value: (value.notice_ms, value.event_id)):
         _push(sim, event.notice_ms, EventKind.NOTICE, event.event_id, cause=event.event_id)
@@ -1075,11 +1085,14 @@ def _dispatch(sim: Sim) -> None:
                 if _state(sim, index) is JobState.DEFERRED:
                     if sim._policy_deferred.get(job.job_id, False):
                         _rejection(sim, index, TransitionReason.HELD_BY_POLICY)
+                        _backfill_deferred(sim, tenant, index)
                         break
                     if allocation is None:
                         reservation = _wake_reservation(sim, index)
                         if reservation is not None and not _wake_fits(sim, index, reservation):
-                            break  # the wake it needs still fails the guard: stay deferred
+                            # The wake it needs still fails the guard: stay deferred.
+                            _backfill_deferred(sim, tenant, index)
+                            break
                         _close_charge(sim, index)
                         sim._policy_deferred.pop(job.job_id, None)
                         _change(
@@ -1090,6 +1103,7 @@ def _dispatch(sim: Sim) -> None:
                             cause=_cause(sim),
                         )
                     elif not _fits_power(sim, index, allocation):
+                        _backfill_deferred(sim, tenant, index)
                         break
                     else:
                         _close_charge(sim, index)
@@ -1120,6 +1134,7 @@ def _dispatch(sim: Sim) -> None:
                         )
                         sim._policy_deferred[job.job_id] = False
                         _open_charge(sim, index, "defer", cause)
+                        _backfill_deferred(sim, tenant, index)
                     else:
                         _rejection(sim, index, TransitionReason.NO_RESOURCES)
                         _backfill(sim, tenant, index, waking=False)
@@ -1136,6 +1151,7 @@ def _dispatch(sim: Sim) -> None:
                         )
                         sim._policy_deferred[job.job_id] = False
                         _open_charge(sim, index, "defer", cause)
+                        _backfill_deferred(sim, tenant, index)
                     else:
                         _rejection(sim, index, TransitionReason.OVER_POWER)
                     break
@@ -1167,7 +1183,9 @@ def _estimated_end(sim: Sim, index: int) -> int:
     )
 
 
-def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
+def _head_reservation(
+    sim: Sim, head: int, *, not_before_ms: int | None = None
+) -> tuple[int, frozenset[int]] | None:
     """The blocked head's EASY reservation: its earliest estimated start and the nodes it
     would occupy then, or None when no estimated release lets it fit.
 
@@ -1176,9 +1194,14 @@ def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
     ends; WAKING nodes and slots reserved for other jobs never count. At each candidate
     time, in increasing order, the head's gang is placed by the dispatcher's rule on the
     projected free counts; the first time it fits gives the reservation.
+
+    ``not_before_ms`` is the deferral end of a DEFERRED head (``_deferral_end``): the
+    reservation is then computed as if at that time, so free slots count from it, OFF
+    nodes from it plus wake_ms, and estimated releases no earlier than it.
     """
     job = sim._jobs[head]
     width = sim._nodes[0].gpu_count
+    start = sim.now_ms if not_before_ms is None else max(sim.now_ms, not_before_ms)
     free: dict[int, int] = {}
     releases: list[tuple[int, int, int]] = []
     for node_index, node in enumerate(sim._nodes):
@@ -1189,7 +1212,7 @@ def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
             continue
         free[node.node_id] = 0
         if state is NodeState.OFF:
-            releases.append((sim.now_ms + sim.inputs.power.wake_ms, node.node_id, node.gpu_count))
+            releases.append((start + sim.inputs.power.wake_ms, node.node_id, node.gpu_count))
             continue
         for slot in range(node.gpu_count):
             if int(sim._node_slots[node_index, slot]) < 0 and int(
@@ -1202,18 +1225,81 @@ def _head_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int]] | None:
         end = _estimated_end(sim, index)
         for node_id, _ in sim._allocations[index]:
             releases.append((end, node_id, 1))
-    return earliest_start(free, releases, sim.now_ms, job.gpus, width)
+    return earliest_start(free, releases, start, job.gpus, width)
 
 
-def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool) -> None:
-    """EASY backfill behind a head blocked for resources (never one held or deferred).
+def _deferral_end(sim: Sim) -> int:
+    """The latest end of any current deferral: the end of the announced or active event.
+
+    A head is DEFERRED only while an event is announced or active (both the cap check and
+    a policy ``Defer`` need one), and that event's CAP_END clears every deferral, a policy
+    hold included. Events do not overlap and have one end, so it is also the cap end."""
+    event_id = _cause(sim)
+    if event_id is None:
+        raise RuntimeError("A deferred head outside any event")
+    return sim._events[event_id].end_ms
+
+
+def _deferred_reservation(sim: Sim, head: int) -> tuple[int, frozenset[int], int] | None:
+    """A DEFERRED head's reservation ``(T, N, B)``, or None when no release lets it fit.
+
+    ``T`` and ``N`` are the reservation of a head blocked for resources computed as if at
+    the deferral end ``E`` (``_head_reservation`` with ``not_before_ms = E``). ``B`` is the
+    time by which a backfilled job on a node of ``N`` must end: ``T``, or ``T - wake_ms``
+    when ``N`` holds an OFF node. Such a head is released at the latest at ``E`` and then
+    wakes the OFF nodes of its gang only once the rest of the gang is free, so a job still
+    on that rest at ``T - wake_ms`` would postpone the wake and the start. As ``N`` then
+    starts no earlier than ``E + wake_ms``, ``B >= E`` always.
+    """
+    reservation = _head_reservation(sim, head, not_before_ms=_deferral_end(sim))
+    if reservation is None:
+        return None
+    start, nodes = reservation
+    wakes = any(_nstate(sim, sim._node_index[node_id]) is NodeState.OFF for node_id in nodes)
+    return start, nodes, start - sim.inputs.power.wake_ms if wakes else start
+
+
+def _backfill_deferred(sim: Sim, tenant: str, head: int) -> None:
+    """Under ``deferred_backfill: "reserved"``, EASY backfill behind a DEFERRED head.
+
+    The head is deferred by the cap (its gang or its wake fails the admission guard) or
+    held by a policy ``Defer``. Either way its deferral ends at the latest at the event's
+    end ``E`` (``_deferral_end``), so it gets the reservation of a head blocked for
+    resources computed as if at ``E``: the first time ``T >= E`` at which its gang fits on
+    the projected free slots, and the nodes ``N`` it would use then (``_deferred_reservation``).
+    Later jobs of the tenant then backfill as behind a resource-blocked head (``_backfill``),
+    except that a job on a node of ``N`` must end by ``B``: ``T``, or ``T - wake_ms`` when
+    ``N`` holds an OFF node, which the head can wake only once the rest of its gang is free.
+
+    Why this never starts the head later than ``T`` (with accurate estimates): every job on
+    a node of ``N``, running or backfilled, is estimated to end by ``B <= T``, so ``N`` is
+    free at ``T`` and any wake ``N`` needs can begin by ``B``; and ``T >= E``, where no cap
+    constrains admissions until the next event's notice, which cannot come before ``E``. A
+    backfilled job's power can delay the head only before ``E``, which the reservation never
+    promised; that power passes the same admission guard as any admission, so the cap holds
+    now. A reconsideration before ``E`` (``deferral_reconsidered``) can start the head
+    earlier, never later; a released head is a head blocked for resources whose ordinary
+    reservation is no later than ``T``. As for any reservation, resumes of the tenant's
+    paused jobs keep their priority and are not reserved for, a new event's cap is not
+    protected against, a node of ``N`` that drains during the cap must wake, and a head
+    whose ON part of ``N`` frees after ``E`` starts only once that part is free plus the wake.
+    Under the default, ``"blocked"``, the tenant does not backfill while its head is DEFERRED.
+    """
+    if sim.inputs.deferred_backfill == "reserved":
+        _backfill(sim, tenant, head, waking=False, deferred=True)
+
+
+def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool, deferred: bool = False) -> None:
+    """EASY backfill behind a head blocked for resources, or, with ``deferred``
+    (``_backfill_deferred``), behind a DEFERRED head with its deferred reservation.
 
     Later queued jobs of the tenant, in FIFO order, start when their gang fits on ON
     nodes now, the admission guard passes, and they do not delay the head: a job on a node
-    of the head's reservation must be estimated to end by the reserved start. A head whose
-    wake is pending holds its whole gang already, so it constrains nothing further; a head
-    without any feasible reservation stops backfill. Candidates never request wakes, and
-    one that cannot start is passed over without a record.
+    of the head's reservation must be estimated to end by the reserved start (by ``B`` of
+    ``_deferred_reservation`` behind a deferred head). A head whose wake is pending holds
+    its whole gang already, so it constrains nothing further; a head without any feasible
+    reservation stops backfill. Candidates never request wakes, and one that cannot start
+    is passed over without a record.
     """
     if sim.inputs.dispatch != "easy":
         return
@@ -1230,7 +1316,7 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool) -> None:
                 if int(sim._node_slots[node_index, slot]) < 0
                 and int(sim._slot_reserved[node_index, slot]) < 0
             )
-    reservation: tuple[int, frozenset[int]] | None = (0, frozenset()) if waking else None
+    reservation: tuple[int, frozenset[int], int] | None = (0, frozenset(), 0) if waking else None
     # Free totals over all of the tenant's ON nodes, and over those off the reservation,
     # where a job estimated to outlast the reserved start must fit.
     capacity = [0, 0, 0, 0]  # total, largest, total off reservation, largest off reservation
@@ -1256,14 +1342,18 @@ def _backfill(sim: Sim, tenant: str, head: int, *, waking: bool) -> None:
         if gpus > capacity[0] or (gpus <= width and gpus > capacity[1]):
             continue
         if reservation is None:
-            reservation = _head_reservation(sim, head)
+            if deferred:
+                reservation = _deferred_reservation(sim, head)
+            else:
+                blocked = _head_reservation(sim, head)
+                reservation = None if blocked is None else (*blocked, blocked[0])
             if reservation is None:
                 return
             measure()
-        start, reserved = reservation
+        _, reserved, bound = reservation
         # A job that would outlast the reserved start must fit off the reserved nodes, so
         # only their free slots can place it; skip it at once when they cannot.
-        late = not waking and sim.now_ms + _estimate_ms(sim, index) > start
+        late = not waking and sim.now_ms + _estimate_ms(sim, index) > bound
         if late and (gpus > capacity[2] or (gpus <= width and gpus > capacity[3])):
             continue
         if sim._jobs[index].job_id in sim._wake_jobs:
@@ -2047,6 +2137,7 @@ def _view(sim: Sim) -> ClusterView:
         sim.inputs.resume_ramp_ms,
         sim.inputs.dispatch,
         sim.inputs.power.wake_ms,
+        sim.inputs.deferred_backfill,
     )
     sim._view_cache = result
     sim._view_cache_version = sim._version
@@ -2505,9 +2596,11 @@ _ENCODED_MEMBERS: dict[int, bytes] = {}
 the Python-level Enum.__hash__ on the record-folding path."""
 _LENGTH_TABLE = 4096
 _LENGTHS = tuple(size.to_bytes(8, "big") for size in range(_LENGTH_TABLE))
-_ADDED_DEFAULTS: dict[type, dict[str, object]] = {EngineInputs: {"dispatch": "fifo"}}
-"""Fields added after digests were published: encoded only when set, so a FIFO run keeps
-its digest."""
+_ADDED_DEFAULTS: dict[type, dict[str, object]] = {
+    EngineInputs: {"dispatch": "fifo", "deferred_backfill": "blocked"}
+}
+"""Fields added after digests were published: encoded only when set, so a FIFO run, and an
+EASY run whose deferred heads block backfill, keep their digests."""
 _DATACLASS_SHAPES: dict[type, tuple[bytes, tuple[tuple[str, bytes], ...]]] = {}
 
 

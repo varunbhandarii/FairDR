@@ -6,9 +6,10 @@ FairDR (and its digests) are unchanged.
 
 While a cap is active and Reprieve has nothing to shed, the engine hands freed
 power first to pending resumes and then to queue heads in tenant order, and EASY never
-backfills behind a cap-deferred head. Reprieve priced each victim's pause for the whole
-event at notice, but a deferred head and the queue behind it were priced by no one. So,
-with the flag on, during a cap:
+backfills behind a cap-deferred head (under the default ``engine.deferred_backfill``;
+with ``"reserved"`` it does, which this rule does not model). Reprieve priced each
+victim's pause for the whole event at notice, but a deferred head and the queue behind it
+were priced by no one. So, with the flag on, during a cap:
 
 1. if a cap-deferred head cannot be admitted, Reprieve may pause further jobs to admit it,
    ranked by its own score and only when the waiting it ends outweighs their penalty;

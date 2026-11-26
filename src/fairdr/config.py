@@ -159,10 +159,24 @@ class PolicyConfig(FrozenModel):
 
 
 class EngineConfig(FrozenModel):
-    """Engine behavior that must be identical under every policy."""
+    """Engine behavior that must be identical under every policy.
+
+    ``deferred_backfill`` decides whether EASY dispatch backfills behind a DEFERRED head
+    (cap-deferred, over the power guard or held by a policy): ``"blocked"``, the default,
+    stops the tenant's backfill while its head is deferred; ``"reserved"`` gives the head a
+    reservation that starts no earlier than its event's end and backfills around it. It
+    acts only under EASY dispatch, so ``"reserved"`` with FIFO is rejected.
+    """
 
     resume_ramp_ms: NonnegativeInt = 0
     dispatch: Literal["fifo", "easy"] = "fifo"
+    deferred_backfill: Literal["blocked", "reserved"] = "blocked"
+
+    @model_validator(mode="after")
+    def validate_deferred_backfill(self) -> Self:
+        if self.deferred_backfill == "reserved" and self.dispatch != "easy":
+            raise ValueError("deferred_backfill 'reserved' needs dispatch 'easy'")
+        return self
 
 
 PREDICTION_ERROR_LEVELS = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))

@@ -21,10 +21,17 @@ def canonical_config(config: RunConfig) -> bytes:
     the default (to the next notice or the horizon) stays out, so existing identities keep
     their value, and without events no window exists. Admission-aware FairDR and arrival
     shaking are off by default and enter the identity only when on, for the same reason.
+
+    Backfill behind deferred heads (``engine.deferred_backfill``) enters only when it is
+    ``"reserved"`` and the run has events: the default stays out, so existing identities
+    keep their value, and without events no head is ever deferred, so an event-free run is
+    the same run under either setting (the engine gives it the same digest).
     """
     document = config.model_dump(mode="json")
     if not config.workload.arrival_shake:
         document["workload"].pop("arrival_shake")
+    if config.engine.deferred_backfill == "blocked" or not config.events:
+        document["engine"].pop("deferred_backfill")
     if config.engine.dispatch == "fifo":
         document["engine"].pop("dispatch")
         document["workload"].pop("scheduler_estimate")
@@ -54,6 +61,9 @@ def sweep_digest(sweep: SweepConfig) -> str:
     if sweep.base.attribution != AttributionConfig():
         # A sweep base usually has no events of its own, but its window applies to every run.
         base["attribution"] = sweep.base.attribution.model_dump(mode="json")
+    if sweep.base.engine.deferred_backfill != "blocked":
+        # Likewise its backfill behind deferred heads applies to every run with events.
+        base["engine"]["deferred_backfill"] = sweep.base.engine.deferred_backfill
     payload = {
         "schema_version": 1,
         "base": base,

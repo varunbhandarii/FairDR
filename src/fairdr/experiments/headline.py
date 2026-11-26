@@ -39,9 +39,10 @@ from fairdr.workload.adapter import HeliosSliceAdapter
 from fairdr.workload.estimates import history_path
 
 SHARED_CONFIGURATION = ("topology", "power", "checkpoint", "engine", "horizon_ms", "workload_path")
-"""Configuration a run and its zero-event reference must share. Policy, calendar and the
-prediction scenario may differ: without events no policy acts and predictions are unused.
-Arrival shaking moves the arrivals, so a shaken run also needs a shaken reference."""
+"""Configuration a run and its zero-event reference must share. Policy, calendar, the
+prediction scenario and ``engine.deferred_backfill`` may differ: without events no policy
+acts, predictions are unused and no head is deferred. Arrival shaking moves the arrivals,
+so a shaken run also needs a shaken reference."""
 GPU_HOUR_MS = 3_600_000
 
 
@@ -100,6 +101,13 @@ def rebuild_inputs(run: StoredRun, data_root: Path) -> EngineInputs:
 def _shared(run: StoredRun) -> str:
     configuration = run.configuration
     shared = {name: configuration.get(name) for name in SHARED_CONFIGURATION}
+    # Without events no head is deferred, so backfill behind deferred heads cannot shape
+    # the zero-event schedule: one reference serves either setting.
+    shared["engine"] = {
+        key: value
+        for key, value in (configuration.get("engine") or {}).items()
+        if key != "deferred_backfill"
+    }
     # EASY dispatch reads the scheduler's estimates, so they shape the zero-event schedule.
     if (configuration.get("engine") or {}).get("dispatch") == "easy":
         shared["scheduler_estimate"] = configuration["workload"]["scheduler_estimate"]

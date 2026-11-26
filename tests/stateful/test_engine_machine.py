@@ -176,7 +176,10 @@ def engine_instances(draw: st.DrawFn) -> EngineInputs:
         events.append(CurtailmentEvent(event_id, notice, start, end, draw(st.integers(0, peak_w))))
         cursor = end
     dispatch = draw(st.sampled_from(("fifo", "easy")))
-    return EngineInputs(tuple(jobs), specs, nodes, power, tuple(events), 0, HORIZON_MS, dispatch)
+    deferred = draw(st.sampled_from(("blocked", "reserved"))) if dispatch == "easy" else "blocked"
+    return EngineInputs(
+        tuple(jobs), specs, nodes, power, tuple(events), 0, HORIZON_MS, dispatch, deferred
+    )
 
 
 def _trajectory(sim: Sim) -> tuple[object, ...]:
