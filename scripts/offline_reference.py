@@ -6,10 +6,12 @@ sample's seed-0 calendar, optionally with a third evening event. Targets are rec
 on the slice: 25 percent below the slice's zero-event draw just before each start, as the
 sample calendar was calibrated. R1 runs in the default action space (supersets and
 holds), falling back to holds only, supersets only and the irredundant space when an
-instance exceeds the leaf limit. Besides the configured policies it scores the
-least-debt-first and water-filling reference policies, and it solves R2 with and without
-the resume rule, and with the admission rule added. Writes one JSON file per instance and
-prints a Markdown table.
+instance exceeds the leaf limit. It scores every configurable policy (``PolicyName``, the
+baselines included) and the least-debt-first and water-filling reference policies, and it
+solves R2 with and without
+the resume rule, and with the admission rule added. ``--dispatch`` overrides the base's
+dispatcher; EASY backfill reads the scheduler history file beside the slice, and R2 then
+drops its FIFO-start order. Writes one JSON file per instance and prints a Markdown table.
 """
 
 import argparse
@@ -22,13 +24,14 @@ from pathlib import Path
 from time import perf_counter_ns
 from typing import Any, get_args
 
-from fairdr.config import PolicyName, RunConfig
+from fairdr.config import EngineConfig, PolicyName, RunConfig
 from fairdr.core import engine
 from fairdr.core.engine import EngineInputs
 from fairdr.experiments.inputs import build_engine_inputs, build_policy
 from fairdr.experiments.sweep import load_calendar
 from fairdr.metrics.core import WINDOW_MS, exposure_set
 from fairdr.model.inputs import CurtailmentEvent
+from fairdr.model.records import JobObservation
 from fairdr.offline.bound import BoundResult, SolverSettings, lower_bound
 from fairdr.offline.objective import TenantValues, worst
 from fairdr.offline.scripted import InstanceTooLargeError
@@ -66,6 +69,18 @@ INSTANCES = (
 )
 SPACES = ((True, True), (False, True), (True, False), (False, False))
 """(supersets, holds) in the order tried: the default first, the irredundant space last."""
+DISPATCHERS: tuple[str, ...] = get_args(EngineConfig.model_fields["dispatch"].annotation)
+REFERENCE_POLICIES = ("least-debt-first", "water-filling")
+"""Policies scored besides the configurable ones; they are not ``PolicyName`` values."""
+
+
+def with_dispatch(base: RunConfig, dispatch: str | None) -> RunConfig:
+    """The base configuration with its dispatcher replaced; unchanged for ``None``."""
+    if dispatch is None:
+        return base
+    raw = base.model_dump()
+    raw["engine"]["dispatch"] = dispatch
+    return RunConfig.model_validate(raw)
 
 
 def build(
@@ -76,9 +91,12 @@ def build(
         tenant for tenant in raw["topology"]["tenants"] if tenant["tenant"] in instance.tenants
     ]
     config = RunConfig.model_validate(raw)
-    jobs = HeliosSliceAdapter(None, config.checkpoint, config.workload).load(
-        root / config.workload_path, root_seed=config.root_seed
-    )
+    jobs = HeliosSliceAdapter(
+        None,
+        config.checkpoint,
+        config.workload,
+        require_history=config.reads_scheduler_history,
+    ).load(root / config.workload_path, root_seed=config.root_seed)
     kept = tuple(
         job
         for job in jobs
@@ -106,6 +124,42 @@ def build(
         for event in inputs.events
     )
     return config, replace(inputs, events=calibrated)
+
+
+def policy_roster(config: RunConfig, inputs: EngineInputs) -> dict[str, CurtailmentPolicy[Any]]:
+    """Every configurable policy, built for this instance's calendar, then the references."""
+    roster: dict[str, CurtailmentPolicy[Any]] = {}
+    for name in get_args(PolicyName.__value__):
+        raw = config.model_dump()
+        raw["policy"]["name"] = name
+        roster[name] = build_policy(
+            RunConfig.model_validate(raw), inputs.tenants, config.root_seed, inputs.events
+        )
+    roster["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
+    roster["water-filling"] = WaterFilling(config.policy.scoring)
+    return roster
+
+
+def score_policies(
+    config: RunConfig,
+    inputs: EngineInputs,
+    reference: Sequence[JobObservation],
+    window_ms: int | None,
+) -> dict[str, Any]:
+    """Each roster policy's tenant slowdowns, M1 under both delays, cap validity and time."""
+    policies: dict[str, Any] = {}
+    for name, policy in policy_roster(config, inputs).items():
+        started = perf_counter_ns()
+        outcome = evaluate_policy(inputs, policy, window_ms=window_ms, reference=reference)
+        policies[name] = {
+            "forked": _values(outcome.forked),
+            "global": _values(outcome.global_values),
+            "m1_forked": str(worst(outcome.forked)),
+            "m1_global": str(worst(outcome.global_values)),
+            "valid": outcome.valid,
+            "wall_s": (perf_counter_ns() - started) / 1e9,
+        }
+    return policies
 
 
 def base_commit(root: Path) -> str:
@@ -169,28 +223,7 @@ def run_instance(
     exposure = exposure_set(
         inputs.jobs, reference, inputs.events, inputs.horizon_ms, window_ms=window_ms
     )
-    policies: dict[str, Any] = {}
-    candidates: dict[str, CurtailmentPolicy[Any]] = {}
-    for name in get_args(PolicyName.__value__):
-        raw = config.model_dump()
-        raw["policy"]["name"] = name
-        policy_config = RunConfig.model_validate(raw)
-        candidates[name] = build_policy(
-            policy_config, inputs.tenants, config.root_seed, inputs.events
-        )
-    candidates["least-debt-first"] = LeastDebtFirst(config.policy.scoring)
-    candidates["water-filling"] = WaterFilling(config.policy.scoring)
-    for name, policy in candidates.items():
-        started = perf_counter_ns()
-        outcome = evaluate_policy(inputs, policy, window_ms=window_ms, reference=reference)
-        policies[name] = {
-            "forked": _values(outcome.forked),
-            "global": _values(outcome.global_values),
-            "m1_forked": str(worst(outcome.forked)),
-            "m1_global": str(worst(outcome.global_values)),
-            "valid": outcome.valid,
-            "wall_s": (perf_counter_ns() - started) / 1e9,
-        }
+    policies = score_policies(config, inputs, reference, window_ms)
     relaxation: BoundResult = lower_bound(inputs, reference, exposure, settings=settings)
     plain: BoundResult = lower_bound(
         inputs, reference, exposure, resume_rule=False, settings=settings
@@ -201,6 +234,7 @@ def run_instance(
     best_forked, best_global = exact.best_forked, exact.best_global
     return {
         "base": base_commit(root),
+        "dispatch": config.engine.dispatch,
         "instance": asdict(instance),
         "jobs": len(inputs.jobs),
         "events": [asdict(event) for event in inputs.events],
@@ -229,6 +263,7 @@ def run_instance(
             "relaxed": None if relaxation.relaxed is None else _values(relaxation.relaxed),
             "stages": [asdict(stage) for stage in relaxation.stages],
             "time_unit_ms": relaxation.time_unit_ms,
+            "fifo_starts": relaxation.fifo_starts,
             "intervals": relaxation.intervals,
             "resume_constraints": relaxation.resume_constraints,
             "wall_s": relaxation.wall_time_ns / 1e9,
@@ -263,7 +298,7 @@ def table(results: Sequence[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
-def main() -> None:
+def arguments() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path())
     parser.add_argument(
@@ -277,8 +312,20 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--deterministic-time", type=float, default=300.0)
     parser.add_argument("--wall-time", type=float, default=1_800.0)
-    args = parser.parse_args()
-    base = RunConfig.model_validate(json.loads((args.root / args.sweep).read_text())["base"])
+    parser.add_argument(
+        "--dispatch",
+        choices=DISPATCHERS,
+        help="Dispatcher for every run (default: the sweep base's engine.dispatch)",
+    )
+    return parser
+
+
+def main() -> None:
+    args = arguments().parse_args()
+    base = with_dispatch(
+        RunConfig.model_validate(json.loads((args.root / args.sweep).read_text())["base"]),
+        args.dispatch,
+    )
     calendar = load_calendar(args.root / args.calendar)[base.root_seed]
     settings = SolverSettings(
         seed=0,
