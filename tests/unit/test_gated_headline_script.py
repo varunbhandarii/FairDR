@@ -12,13 +12,16 @@ from typing import Any
 
 import pytest
 
+from fairdr.experiments import headline as module
 from fairdr.experiments.headline import (
     RunHeadline,
     ShortJobShare,
+    analyze_folder,
     analyze_runs,
     load_folder,
     short_job_share,
     summarize,
+    without_job_maps,
     write_headline,
 )
 from fairdr.metrics import inference, stats
@@ -437,6 +440,126 @@ def test_tau_defaults_to_the_configured_floor_and_one_analysis_has_one(tmp_path:
     for tau in (0, -1, True):
         with pytest.raises(ValueError, match="positive whole number of ms"):
             analyze_runs(runs, runs, tmp_path, gate="none", tau_ms=tau)
+
+
+# --- Folders analysed one run at a time -----------------------------------------------------
+
+OUTPUTS = ("paired.csv", "runs.csv", "summary.json", "summary.md", "tenants.csv", "tests.csv")
+
+
+def _export_references(tmp_path: Path) -> tuple[Path, Path]:
+    """Toy 1 under two policies and two seeds, with two zero-event references per seed (one
+    per policy, identical without events) in a folder of their own."""
+    (tmp_path / "slice.csv").write_bytes(_slice(toy1()))
+    results, references = tmp_path / "results", tmp_path / "references"
+    for seed in (0, 1):
+        _export(results, toy1(), "throughput-greedy", "0", 19, seed=seed, dose=19)
+        _export(results, toy1(), "fairdr", "1", 19, seed=seed, dose=19)
+        _export(references, toy1(events=False), "throughput-greedy", "0", None, seed=seed)
+        _export(references, toy1(events=False), "fairdr", "1", None, seed=seed)
+    return results, references
+
+
+@pytest.mark.parametrize(
+    ("gate", "tau_ms", "separate", "workers"),
+    [
+        ("shaken", None, False, 1),
+        ("none", 60 * MINUTE_MS, False, 1),
+        ("dose", None, True, 1),
+        ("shaken", None, True, 2),
+    ],
+)
+def test_the_folder_analysis_writes_the_in_memory_outputs_byte_for_byte(
+    tmp_path: Path, gate: str, tau_ms: int | None, separate: bool, workers: int
+) -> None:
+    results, references = _export_references(tmp_path)
+    if not separate:
+        for folder in references.iterdir():
+            folder.rename(results / folder.name)
+    pool = references if separate else None
+    runs = load_folder(results)
+    loaded = load_folder(references) if separate else runs
+    expected = analyze_runs(runs, loaded, tmp_path, gate=gate, tau_ms=tau_ms)
+    found = analyze_folder(results, pool, tmp_path, gate=gate, tau_ms=tau_ms, workers=workers)
+    # The same headlines in the same order, without the per-job maps no output reads.
+    assert found == tuple(
+        replace(item, metrics=without_job_maps(item.metrics)) for item in expected
+    )
+    assert all(not item.metrics.run.attributed_slowdown for item in found)
+    write_headline(expected, tmp_path / "memory")
+    write_headline(found, tmp_path / "folder")
+    for name in OUTPUTS:
+        memory = (tmp_path / "memory" / name).read_bytes()
+        assert memory == (tmp_path / "folder" / name).read_bytes(), name
+
+
+def test_each_reference_is_read_once_and_each_run_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results, references = _export_references(tmp_path)
+    observed: list[str] = []
+    loaded: list[str] = []
+    read_observations, read_run = module.load_observations, module.load_run
+
+    def observations(path: Path) -> Any:
+        observed.append(path.name)
+        return read_observations(path)
+
+    def run(path: Path) -> Any:
+        loaded.append(path.name)
+        return read_run(path)
+
+    monkeypatch.setattr(module, "load_observations", observations)
+    monkeypatch.setattr(module, "load_run", run)
+    headlines = analyze_folder(results, references, tmp_path)
+    # Each seed's two candidate references are compared once for both of its policies, and
+    # only the curtailed runs are read in full.
+    assert sorted(observed) == sorted(path.name for path in references.iterdir())
+    assert sorted(loaded) == sorted(path.name for path in results.iterdir())
+    assert [item.run_id for item in headlines] == sorted(item.run_id for item in headlines)
+
+
+def test_the_folder_analysis_refuses_disagreeing_or_missing_references(tmp_path: Path) -> None:
+    results, references = _export_references(tmp_path)
+    folder = next(
+        path
+        for path in sorted(references.iterdir())
+        if json.loads((path / "manifest.json").read_text())["configuration"]["root_seed"] == 1
+    )
+    rows = _rows(folder / "observations.csv")
+    rows[0]["executed_ms"] = str(int(rows[0]["executed_ms"]) + 1)
+    with (folder / "observations.csv").open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, list(rows[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+    with pytest.raises(ValueError, match="zero-event references of seed 1 disagree"):
+        analyze_runs(load_folder(results), load_folder(references), tmp_path)
+    with pytest.raises(ValueError, match="zero-event references of seed 1 disagree"):
+        analyze_folder(results, references, tmp_path)
+    with pytest.raises(ValueError, match="no zero-event reference for seed"):
+        analyze_folder(results, None, tmp_path)
+    with pytest.raises(ValueError, match="number of workers"):
+        analyze_folder(results, references, tmp_path, workers=0)
+
+
+def test_the_command_gives_the_same_outputs_with_workers(tmp_path: Path) -> None:
+    results, references = _export_references(tmp_path)
+    arguments = [str(results), "--references", str(references), "--data-root", str(tmp_path)]
+    _script().main([*arguments, "--out", str(tmp_path / "one")])
+    _script().main([*arguments, "--out", str(tmp_path / "two"), "--workers", "2"])
+    for name in OUTPUTS:
+        assert (tmp_path / "one" / name).read_bytes() == (tmp_path / "two" / name).read_bytes()
+
+
+@pytest.mark.parametrize("value", ["0", "-2", "1.5"])
+def test_the_command_takes_workers_as_a_positive_whole_number(
+    value: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        _script().main([str(tmp_path), "--out", str(tmp_path / "out"), "--workers", value])
+    assert raised.value.code == 2
+    assert "argument --workers" in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("value", ["0", "-5", "1.5", "ten"])

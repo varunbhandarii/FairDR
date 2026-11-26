@@ -19,6 +19,11 @@ M1 contributed by its worst tenant's jobs shorter than tau.
 M1 is paired with --baseline as the primary Holm family. M2 to M6, Jain, the tenant
 fair-share slowdown (tenant by tenant) and the worst fair-share slowdown get the same paired
 analysis, one Holm family per metric, reported for reading only.
+
+The checks read the runs' manifests only. Runs are then read one at a time, and each
+reference's observations once for all the runs it serves, so memory is bounded by one run
+and its reference per worker rather than by the folder. --workers N computes the per-run
+headlines in N processes; the outputs are the same.
 """
 
 import argparse
@@ -26,7 +31,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from fairdr.experiments.headline import analyze_runs, load_folder, write_headline
+from fairdr.experiments.headline import analyze_folder, write_headline
 from fairdr.metrics.placebo import GATES
 
 # Exact fractions over many jobs can exceed the default limit on integer text conversion.
@@ -41,6 +46,17 @@ def positive_ms(text: str) -> int:
         raise argparse.ArgumentTypeError(f"{text!r} is not a whole number of ms") from None
     if value <= 0:
         raise argparse.ArgumentTypeError(f"{text!r} is not a positive number of ms")
+    return value
+
+
+def positive_count(text: str) -> int:
+    """A positive whole number."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a whole number") from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError(f"{text!r} is not a positive number")
     return value
 
 
@@ -65,12 +81,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         help="Slowdown floor tau in ms for every slowdown-based metric, applied at analysis "
         "time only (default: the runs' configured slowdown_floor_ms)",
     )
+    parser.add_argument(
+        "--workers",
+        type=positive_count,
+        default=1,
+        help="Processes computing the per-run headlines, each holding one run and its "
+        "reference at a time (default 1); the outputs do not depend on it",
+    )
     args = parser.parse_args(argv)
     try:
-        runs = load_folder(args.results)
-        references = load_folder(args.references) if args.references else runs
-        headlines = analyze_runs(
-            runs, references, args.data_root, gate=args.gate, tau_ms=args.tau_ms
+        headlines = analyze_folder(
+            args.results,
+            args.references,
+            args.data_root,
+            gate=args.gate,
+            tau_ms=args.tau_ms,
+            workers=args.workers,
         )
         write_headline(headlines, args.out, baseline=args.baseline)
     except (ValueError, OSError) as error:

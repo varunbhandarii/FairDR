@@ -3,7 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from fairdr.metrics.stored import load_run, load_runs
+from fairdr.metrics.stored import (
+    AttributionSettings,
+    RunManifest,
+    load_manifest,
+    load_observations,
+    load_run,
+    load_runs,
+)
 from fairdr.model.records import (
     DirectCharge,
     JobObservation,
@@ -185,6 +192,19 @@ def test_malformed_attribution_exports_raise(
 ) -> None:
     with pytest.raises(ValueError, match=message):
         load_run(_with_attribution(tmp_path / "run", **{name: text}))
+
+
+def test_a_manifest_and_observations_read_alone_match_the_loaded_run(tmp_path: Path) -> None:
+    for folder in (_write(tmp_path / "plain"), _with_attribution(tmp_path / "attributed")):
+        run = load_run(folder)
+        assert load_manifest(folder) == RunManifest.of(run)
+        assert load_observations(folder) == run.observations
+    attributed = load_manifest(tmp_path / "attributed")
+    assert attributed.attribution == AttributionSettings(43_200_000, 19)
+    assert (attributed.root_seed, attributed.policy) == (run.root_seed, run.policy)
+    # The manifest alone is read without the files it lists.
+    (tmp_path / "attributed" / "placebos.csv").unlink()
+    assert load_manifest(tmp_path / "attributed") == attributed
 
 
 def test_attribution_files_must_exist_when_the_manifest_says_so(tmp_path: Path) -> None:

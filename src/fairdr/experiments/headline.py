@@ -21,6 +21,11 @@ label is paired with the baseline by seed. The M1 comparisons form the primary H
 each of M2 to M6, Jain, the tenant fair-share slowdown and the worst fair-share slowdown
 forms a family of its own, reported for reading. Runs that differ in any other setting are
 therefore refused (``check_one_experiment``), never pooled.
+
+``analyze_folder`` analyses run folders in memory bounded by one run and its reference per
+worker: the checks read manifests only, each zero-event reference's observations are read
+once for all the runs of its seed, and a run's records are released once its headline is
+computed.
 """
 
 import csv
@@ -30,7 +35,8 @@ import math
 import re
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Any
@@ -50,7 +56,14 @@ from fairdr.metrics.inference import (
     compare_family,
 )
 from fairdr.metrics.placebo import GATES, DoseTest, Gating, ShakenTest, ungated_pairs
-from fairdr.metrics.stored import StoredRun, load_run, load_runs
+from fairdr.metrics.stored import (
+    RunManifest,
+    StoredRun,
+    load_manifest,
+    load_observations,
+    load_run,
+    load_runs,
+)
 from fairdr.model.inputs import CurtailmentEvent, JobSpec
 from fairdr.model.records import JobObservation
 from fairdr.workload.adapter import HeliosSliceAdapter
@@ -62,6 +75,8 @@ prediction scenario and ``engine.deferred_backfill`` may differ: without events 
 acts, predictions are unused and no head is deferred. Arrival shaking moves the arrivals,
 so a shaken run also needs a shaken reference."""
 GPU_HOUR_MS = 3_600_000
+type Exported = StoredRun | RunManifest
+"""A run as loaded or its manifest alone: either can be checked, labelled and matched."""
 
 
 def gated_metrics(
@@ -102,7 +117,7 @@ def gated_metrics(
     )
 
 
-def rebuild_inputs(run: StoredRun, data_root: Path) -> EngineInputs:
+def rebuild_inputs(run: Exported, data_root: Path) -> EngineInputs:
     """The run's engine inputs from its configuration and its hashed workload slice."""
     config = RunConfig.model_validate(run.configuration)
     path = data_root / config.workload_path
@@ -119,7 +134,7 @@ def rebuild_inputs(run: StoredRun, data_root: Path) -> EngineInputs:
     return build_engine_inputs(config, jobs, events)
 
 
-def _shared(run: StoredRun) -> str:
+def _shared(run: Exported) -> str:
     configuration = run.configuration
     shared = {name: configuration.get(name) for name in SHARED_CONFIGURATION}
     # Without events no head is deferred, so backfill behind deferred heads cannot shape
@@ -139,31 +154,50 @@ def _shared(run: StoredRun) -> str:
     return json.dumps(shared, sort_keys=True)
 
 
-def find_reference(run: StoredRun, references: Iterable[StoredRun]) -> StoredRun:
+def _run_id(run: Exported) -> str:
+    return run.manifest["identity"]["run_id"]
+
+
+def _match(run: Exported) -> tuple[int, str, str]:
+    """What a run and its zero-event reference share: seed, workload and model."""
+    return run.root_seed, run.inputs_sha256, _shared(run)
+
+
+def _zero_event(run: Exported) -> bool:
+    return not run.configuration.get("events")
+
+
+def _no_reference(run: Exported) -> ValueError:
+    return ValueError(f"{run.path}: no zero-event reference for seed {run.root_seed}")
+
+
+def _disagree(run: Exported) -> ValueError:
+    return ValueError(f"{run.path}: zero-event references of seed {run.root_seed} disagree")
+
+
+def find_reference(run: Exported, references: Iterable[StoredRun]) -> StoredRun:
     """The zero-event run of the same seed, workload and model as ``run``.
 
     Several candidates must agree on every observation (zero-event identity); the one with
     the smallest run ID is returned.
     """
+    key = _match(run)
     candidates = sorted(
         (
             reference
             for reference in references
-            if not reference.configuration.get("events")
-            and reference.root_seed == run.root_seed
-            and reference.inputs_sha256 == run.inputs_sha256
-            and _shared(reference) == _shared(run)
+            if _zero_event(reference) and _match(reference) == key
         ),
-        key=lambda reference: reference.manifest["identity"]["run_id"],
+        key=_run_id,
     )
     if not candidates:
-        raise ValueError(f"{run.path}: no zero-event reference for seed {run.root_seed}")
+        raise _no_reference(run)
     if any(other.observations != candidates[0].observations for other in candidates[1:]):
-        raise ValueError(f"{run.path}: zero-event references of seed {run.root_seed} disagree")
+        raise _disagree(run)
     return candidates[0]
 
 
-def label(run: StoredRun) -> str:
+def label(run: Exported) -> str:
     """The policy name, with eta for the scoring policy."""
     policy = run.configuration["policy"]
     if policy["name"] == "fairdr":
@@ -176,7 +210,7 @@ GATE_BRANCHES = {"shaken": "shake_k", "floor": "placebo_k", "dose": "dose_k"}
 GATE_STATISTICS = {"shaken": "shakes", "floor": "placebos", "dose": "dose-matched placebos"}
 
 
-def check_gate(runs: Sequence[StoredRun], gate: str) -> None:
+def check_gate(runs: Sequence[Exported], gate: str) -> None:
     """Refuse a testing gate for runs exported without the branches it reads.
 
     Without them no pair is testable, so the gate would gate out all indirect harm and the
@@ -227,7 +261,7 @@ NOT_EXPERIMENT = ("root_seed", "sweep_sha256", "events", "policy")
 on its own) and the policy (which the label names)."""
 
 
-def _settings(run: StoredRun) -> tuple[dict[str, str], dict[str, Any]]:
+def _settings(run: Exported) -> tuple[dict[str, str], dict[str, Any]]:
     """The run's settings by dotted path, as its identity spells them (so settings without
     effect, such as the estimate rule under FIFO dispatch, never tell runs apart), and its
     canonical configuration."""
@@ -235,7 +269,7 @@ def _settings(run: StoredRun) -> tuple[dict[str, str], dict[str, Any]]:
     return {**OMITTED, **_flatten(document)}, document
 
 
-def _experiment(run: StoredRun, settings: Mapping[str, str], gate: str) -> dict[str, str]:
+def _experiment(run: Exported, settings: Mapping[str, str], gate: str) -> dict[str, str]:
     """Every setting of a run but its seed, calendar and policy, and under ``export.`` the
     window the exported attribution used and the branches the gate reads."""
     experiment = {
@@ -254,7 +288,7 @@ def _experiment(run: StoredRun, settings: Mapping[str, str], gate: str) -> dict[
     return experiment
 
 
-def _differences(runs: Sequence[tuple[StoredRun, dict[str, str]]]) -> list[str]:
+def _differences(runs: Sequence[tuple[Exported, dict[str, str]]]) -> list[str]:
     """Each setting with more than one value among ``runs``, with one folder per value."""
     found = []
     for path in sorted({path for _, settings in runs for path in settings}):
@@ -267,7 +301,7 @@ def _differences(runs: Sequence[tuple[StoredRun, dict[str, str]]]) -> list[str]:
     return found
 
 
-def check_one_experiment(runs: Sequence[StoredRun], gate: str) -> None:
+def check_one_experiment(runs: Sequence[Exported], gate: str) -> None:
     """Refuse runs that one analysis would pool across experiments.
 
     The summary labels runs by policy name (and eta for FairDR), pairs every label with
@@ -289,7 +323,7 @@ def check_one_experiment(runs: Sequence[StoredRun], gate: str) -> None:
             f"Runs differ in {'; '.join(differences)}. One analysis pairs every policy with "
             f"the baseline by seed in one Holm family, so {advice}"
         )
-    by_label: dict[str, list[tuple[StoredRun, dict[str, str]]]] = defaultdict(list)
+    by_label: dict[str, list[tuple[Exported, dict[str, str]]]] = defaultdict(list)
     for run, settings, _ in parsed:
         policy = {path: value for path, value in settings.items() if path.startswith("policy.")}
         by_label[label(run)].append((run, policy))
@@ -360,11 +394,12 @@ def short_job_share(jobs: Iterable[JobSpec], metrics: RunMetrics, tau_ms: int) -
 
 @dataclass(frozen=True, slots=True)
 class RunHeadline:
-    """One analysed run: the stored run, its reference, gated metrics and validity, the
-    slowdown floor the metrics used and the short-job share of M1 at that floor."""
+    """One analysed run: the manifests of the run and its reference, gated metrics and
+    validity, the slowdown floor the metrics used and the short-job share of M1 at that
+    floor. Every output is written from these alone; the run's records are not kept."""
 
-    run: StoredRun
-    reference: StoredRun
+    run: RunManifest
+    reference: RunManifest
     metrics: ForkedMetrics
     validity: Validity
     tau_ms: int
@@ -379,7 +414,7 @@ class RunHeadline:
         return label(self.run)
 
 
-def configured_floor(runs: Sequence[StoredRun]) -> int:
+def configured_floor(runs: Sequence[Exported]) -> int:
     """The slowdown floor ``policy.scoring.slowdown_floor_ms`` the runs were configured with.
 
     One analysis has one floor, so runs configured with different floors are refused.
@@ -400,6 +435,36 @@ def configured_floor(runs: Sequence[StoredRun]) -> int:
     return floor
 
 
+def _checked[R: (StoredRun, RunManifest)](
+    runs: Sequence[R], gate: str, tau_ms: int | None
+) -> tuple[list[R], int]:
+    """The runs with attribution in run-identity order and the analysis's floor, after the
+    checks that refuse an analysis before anything is evaluated."""
+    if tau_ms is not None and (type(tau_ms) is not int or tau_ms <= 0):
+        raise ValueError("The slowdown floor tau must be a positive whole number of ms")
+    attributed = [run for run in sorted(runs, key=_run_id) if run.attribution is not None]
+    if not attributed:
+        raise ValueError("No stored run has forked attribution")
+    check_gate(attributed, gate)
+    check_one_experiment(attributed, gate)
+    return attributed, configured_floor(attributed) if tau_ms is None else tau_ms
+
+
+def _headline(
+    run: StoredRun,
+    inputs: EngineInputs,
+    reference: RunManifest,
+    observations: Sequence[JobObservation],
+    gate: str,
+    tau_ms: int,
+) -> RunHeadline:
+    """One run's headline against the observations of its reference."""
+    metrics = gated_metrics(inputs, observations, run, gate=gate, tau_ms=tau_ms)
+    check = validity(inputs.jobs, run.records, run.observations, inputs.horizon_ms)
+    short = short_job_share(inputs.jobs, metrics.run, tau_ms)
+    return RunHeadline(RunManifest.of(run), reference, metrics, check, tau_ms, short)
+
+
 def analyze_runs(
     runs: Sequence[StoredRun],
     references: Sequence[StoredRun],
@@ -417,28 +482,113 @@ def analyze_runs(
 
     Refuses a testing gate for runs without its branches (``check_gate``) and runs of more
     than one experiment (``check_one_experiment``) before anything is evaluated.
+    ``analyze_folder`` gives the same headlines from folders without holding every run.
     """
-    if tau_ms is not None and (type(tau_ms) is not int or tau_ms <= 0):
-        raise ValueError("The slowdown floor tau must be a positive whole number of ms")
-    attributed = [
-        run
-        for run in sorted(runs, key=lambda value: value.manifest["identity"]["run_id"])
-        if run.attribution is not None
-    ]
-    if not attributed:
-        raise ValueError("No stored run has forked attribution")
-    check_gate(attributed, gate)
-    check_one_experiment(attributed, gate)
-    tau = configured_floor(attributed) if tau_ms is None else tau_ms
+    attributed, tau = _checked(runs, gate, tau_ms)
     analysed: list[RunHeadline] = []
     for run in attributed:
         inputs = rebuild_inputs(run, data_root)
         reference = find_reference(run, references)
-        metrics = gated_metrics(inputs, reference.observations, run, gate=gate, tau_ms=tau)
-        check = validity(inputs.jobs, run.records, run.observations, inputs.horizon_ms)
-        short = short_job_share(inputs.jobs, metrics.run, tau)
-        analysed.append(RunHeadline(run, reference, metrics, check, tau, short))
+        matched = RunManifest.of(reference)
+        analysed.append(_headline(run, inputs, matched, reference.observations, gate, tau))
     return tuple(analysed)
+
+
+def without_job_maps(metrics: ForkedMetrics) -> ForkedMetrics:
+    """The metrics with the run's per-job maps and job lists emptied.
+
+    No output reads them, and kept for every run of a folder they would grow with the
+    number of runs times the number of jobs. Per-tenant and per-run values and every test
+    stay as they are.
+    """
+    run = replace(
+        metrics.run,
+        exposure=(),
+        censored=(),
+        delay_ms={},
+        attributed_slowdown={},
+        bounded_slowdown={},
+        fair_share_ideal_ms={},
+        fair_share_slowdown={},
+    )
+    return replace(metrics, run=run)
+
+
+@dataclass(frozen=True, slots=True)
+class _Share:
+    """The runs one zero-event reference serves, each with its place in run-identity order,
+    the candidate references by run ID, and the analysis's settings."""
+
+    runs: tuple[tuple[int, RunManifest], ...]
+    candidates: tuple[RunManifest, ...]
+    data_root: Path
+    gate: str
+    tau_ms: int
+
+
+def _analyze_share(share: _Share) -> list[tuple[int, RunHeadline]]:
+    """The headlines of the runs one reference serves, reading the reference's observations
+    once and holding one run at a time."""
+    reference, *others = share.candidates
+    observations = load_observations(reference.path)
+    for other in others:
+        if load_observations(other.path) != observations:
+            raise _disagree(share.runs[0][1])
+    found: list[tuple[int, RunHeadline]] = []
+    for index, manifest in share.runs:
+        run = load_run(manifest.path)
+        inputs = rebuild_inputs(run, share.data_root)
+        headline = _headline(run, inputs, reference, observations, share.gate, share.tau_ms)
+        del run, inputs
+        found.append((index, replace(headline, metrics=without_job_maps(headline.metrics))))
+    return found
+
+
+def analyze_folder(
+    results: Path,
+    references: Path | None,
+    data_root: Path,
+    *,
+    gate: str = "shaken",
+    tau_ms: int | None = None,
+    workers: int = 1,
+) -> tuple[RunHeadline, ...]:
+    """``analyze_runs`` on a run folder or a folder of run folders, with the zero-event
+    references read from ``references`` (default: ``results``).
+
+    The checks read every manifest and nothing else. The runs are then grouped by the
+    reference they are matched with, by seed and configuration as ``find_reference``
+    matches; each group reads its candidate references' observations once, then one run
+    at a time, and keeps only that run's headline. With ``workers`` above 1, groups are
+    analysed in that many processes. The headlines are those of ``analyze_runs`` in the
+    same order, with the per-job maps emptied (``without_job_maps``), so every output is
+    the same.
+    """
+    if type(workers) is not int or workers < 1:
+        raise ValueError("The number of workers must be a positive whole number")
+    runs = load_manifests(results)
+    pool = runs if references is None else load_manifests(references)
+    attributed, tau = _checked(runs, gate, tau_ms)
+    zero_event: dict[tuple[int, str, str], list[RunManifest]] = defaultdict(list)
+    for reference in sorted(pool, key=_run_id):
+        if _zero_event(reference):
+            zero_event[_match(reference)].append(reference)
+    served: dict[tuple[int, str, str], list[tuple[int, RunManifest]]] = defaultdict(list)
+    for index, run in enumerate(attributed):
+        key = _match(run)
+        if key not in zero_event:
+            raise _no_reference(run)
+        served[key].append((index, run))
+    shares = [
+        _Share(tuple(members), tuple(zero_event[key]), data_root, gate, tau)
+        for key, members in served.items()
+    ]
+    if workers == 1 or len(shares) == 1:
+        found = [item for share in shares for item in _analyze_share(share)]
+    else:
+        with ProcessPoolExecutor(min(workers, len(shares))) as executor:
+            found = [item for items in executor.map(_analyze_share, shares) for item in items]
+    return tuple(headline for _, headline in sorted(found, key=lambda item: item[0]))
 
 
 def load_folder(path: Path) -> tuple[StoredRun, ...]:
@@ -446,6 +596,17 @@ def load_folder(path: Path) -> tuple[StoredRun, ...]:
     if (path / "manifest.json").is_file():
         return (load_run(path),)
     return load_runs(path)
+
+
+def load_manifests(path: Path) -> tuple[RunManifest, ...]:
+    """The manifests of the runs ``load_folder`` would load, without their records."""
+    if (path / "manifest.json").is_file():
+        return (load_manifest(path),)
+    return tuple(
+        load_manifest(folder)
+        for folder in sorted(path.iterdir())
+        if folder.is_dir() and not folder.name.startswith(".")
+    )
 
 
 # --- Output ------------------------------------------------------------------------------
