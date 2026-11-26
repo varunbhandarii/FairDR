@@ -192,8 +192,9 @@ def _jobs(worker: _Worker, config: RunConfig) -> tuple[bytes, tuple[JobSpec, ...
     path = config.workload_path
     if path not in _WORKLOADS:
         _WORKLOADS[path] = (worker.data_root / path).read_bytes()
-    # The adapter reads quotas, checkpoint defaults and the prediction scenario from the
-    # configuration, so jobs are shared only between runs that agree on all of them.
+    # The adapter reads quotas, checkpoint defaults, the workload scenario and (for arrival
+    # shaking) the horizon from the configuration, so jobs are shared only between runs
+    # that agree on all of them.
     quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
     key = (
         path,
@@ -204,6 +205,7 @@ def _jobs(worker: _Worker, config: RunConfig) -> tuple[bytes, tuple[JobSpec, ...
                 config.checkpoint.model_dump(mode="json"),
                 config.workload.model_dump(mode="json"),
                 config.reads_scheduler_history,
+                config.horizon_ms,
             ],
             sort_keys=True,
         ),

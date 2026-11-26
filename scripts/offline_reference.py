@@ -96,6 +96,7 @@ def build(
         config.checkpoint,
         config.workload,
         require_history=config.reads_scheduler_history,
+        horizon_ms=config.horizon_ms,
     ).load(root / config.workload_path, root_seed=config.root_seed)
     kept = tuple(
         job

@@ -19,10 +19,12 @@ def canonical_config(config: RunConfig) -> bytes:
 
     The attribution window enters the identity whenever it is set and the run has events:
     the default (to the next notice or the horizon) stays out, so existing identities keep
-    their value, and without events no window exists. Admission-aware FairDR is off by
-    default and enters the identity only when on, for the same reason.
+    their value, and without events no window exists. Admission-aware FairDR and arrival
+    shaking are off by default and enter the identity only when on, for the same reason.
     """
     document = config.model_dump(mode="json")
+    if not config.workload.arrival_shake:
+        document["workload"].pop("arrival_shake")
     if config.engine.dispatch == "fifo":
         document["engine"].pop("dispatch")
         document["workload"].pop("scheduler_estimate")

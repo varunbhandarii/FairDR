@@ -19,7 +19,7 @@ def test_driver_binds_effective_calendar_provenance_and_half_open_horizon(
     sim = object()
     record_bundle = SimRecords((), (), ())
     monkeypatch.setattr(single, "_provenance", lambda value: ("a" * 40, b"lock", b"slice"))
-    monkeypatch.setattr(single, "_validate_slice", lambda raw, materialized: None)
+    monkeypatch.setattr(single, "_validate_slice", lambda raw, materialized, value: None)
     monkeypatch.setattr(single, "_validate_predictions", lambda raw, materialized, value: None)
 
     def create(inputs: Any, policy: Any) -> object:
@@ -48,11 +48,11 @@ def test_slice_validation_binds_jobs_to_hashed_source_rows() -> None:
         b"1,A,user,0,10000,4,2,running,COMPLETED\n"
         b"2,B,user,1,10000,8,1,queued,COMPLETED\n"
     )
-    single._validate_slice(raw, jobs())
+    single._validate_slice(raw, jobs(), config())
     with pytest.raises(ValueError, match="slice"):
-        single._validate_slice(raw, (replace(jobs()[0], service_ms=999), jobs()[1]))
+        single._validate_slice(raw, (replace(jobs()[0], service_ms=999), jobs()[1]), config())
     with pytest.raises(ValueError, match="slice"):
-        single._validate_slice(raw, jobs()[:1])
+        single._validate_slice(raw, jobs()[:1], config())
 
 
 def test_provenance_rejects_dirty_checkout_before_reading_workload(
@@ -85,7 +85,7 @@ def test_predictions_must_match_the_configured_workload_scenario(tmp_path: Any) 
     path.write_bytes(SLICE)
     early = config(workload={"early_termination": True})
     materialized = HeliosSliceAdapter.for_config(early).load(path, root_seed=0)
-    single._validate_slice(SLICE, materialized)
+    single._validate_slice(SLICE, materialized, early)
     single._validate_predictions(SLICE, materialized, early)
     assert materialized[1].predicted_service_ms != materialized[1].service_ms
     with pytest.raises(ValueError, match="workload scenario"):
