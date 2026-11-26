@@ -6,7 +6,7 @@ lie between the idle floor and full draw, so caps sometimes bind, sometimes not,
 sometimes infeasible. Every quantity is an integer.
 """
 
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
@@ -28,7 +28,7 @@ from fairdr.model.records import (
 from fairdr.policies import baselines
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.policies.fairdr import FairDR
-from fairdr.workload.attributes import tenant_tiers
+from fairdr.workload.attributes import event_tenant_orders, tenant_tiers
 
 MINUTE = 60_000
 HOUR = 60 * MINUTE
@@ -48,27 +48,65 @@ POWER = PowerModelSpec(
 SCORING = FairDRConfig(eta=Decimal(1))
 SCORING_ETA_0 = FairDRConfig(eta=Decimal(0))
 
-PolicyFactory = Callable[[Sequence[TenantSpec], FairDRConfig], CurtailmentPolicy[Any]]
+PolicyFactory = Callable[[EngineInputs, FairDRConfig, int], CurtailmentPolicy[Any]]
+"""Builds a policy from the scenario, the scoring parameters and a time scale ``k``: the
+policies' own time constants (HyPP's decay half-life, the planner's look-ahead) are
+multiplied by ``k`` so the time-scaling test can scale them with every other time."""
+
+ROOT_SEED = 0
+"""Seed of the seeded construction parameters: fixed-priority tiers and per-event orders."""
+
+
+def _names(inputs: EngineInputs) -> tuple[str, ...]:
+    return tuple(tenant.tenant for tenant in inputs.tenants)
+
+
+def _orders(inputs: EngineInputs) -> tuple[baselines.EventOrder, ...]:
+    """Each event's seeded tenant order, as ``build_policy`` draws it."""
+    return event_tenant_orders(
+        ROOT_SEED, _names(inputs), (event.event_id for event in inputs.events)
+    )
+
 
 POLICIES: dict[str, PolicyFactory] = {
-    "fairdr": lambda tenants, scoring: FairDR(scoring),
-    "throughput-greedy": lambda tenants, scoring: baselines.ThroughputGreedy(scoring),
-    "per-event-proportional": lambda tenants, scoring: baselines.PerEventProportional(scoring),
-    "hypp-cumulative-watts": lambda tenants, scoring: baselines.HyPPCumulativeWatts(scoring),
-    "astraea-style": lambda tenants, scoring: baselines.AstraeaStyle(),
-    "fixed-priority": lambda tenants, scoring: baselines.FixedPriority(
-        tenant_tiers(0, (tenant.tenant for tenant in tenants))
+    "fairdr": lambda inputs, scoring, k: FairDR(scoring),
+    "throughput-greedy": lambda inputs, scoring, k: baselines.ThroughputGreedy(scoring),
+    "per-event-proportional": lambda inputs, scoring, k: baselines.PerEventProportional(
+        scoring, _orders(inputs)
     ),
-    "round-robin-burden": lambda tenants, scoring: baselines.RoundRobinBurden(),
+    "hypp-cumulative-watts": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(scoring),
+    "astraea-style": lambda inputs, scoring, k: baselines.AstraeaStyle(),
+    "fixed-priority": lambda inputs, scoring, k: baselines.FixedPriority(
+        tenant_tiers(ROOT_SEED, _names(inputs))
+    ),
+    "round-robin-burden": lambda inputs, scoring, k: baselines.RoundRobinBurden(),
+    "equal-cap": lambda inputs, scoring, k: baselines.EqualCapByEntitlement(
+        scoring, _orders(inputs)
+    ),
+    "random-victim": lambda inputs, scoring, k: baselines.RandomVictim(_orders(inputs)),
+    "themis-style": lambda inputs, scoring, k: baselines.ThemisStyle(scoring),
+    "hypp-no-memory": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(scoring, "none"),
+    "hypp-daily-reset": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(scoring, "day"),
+    "hypp-decayed": lambda inputs, scoring, k: baselines.HyPPCumulativeWatts(
+        scoring, "decay", baselines.HYPP_DECAY_HALF_LIFE_MS * k
+    ),
+    "horizon-planner": lambda inputs, scoring, k: baselines.HorizonPlanner(
+        scoring, True, inputs.events, baselines.DAY_MS * k
+    ),
+    "horizon-planner-no-forecast": lambda inputs, scoring, k: baselines.HorizonPlanner(
+        scoring, False, (), baselines.DAY_MS * k
+    ),
 }
-"""Every principled policy on the sweep grid, built from the scenario's tenants."""
+"""Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR, built
+from the scenario as ``build_policy`` builds it: seeded parameters from ``ROOT_SEED``, the
+horizon planner's calendar from the scenario's events."""
 
 
 DISPATCHES = ("fifo", "easy")
 
 
-def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING) -> Any:
-    return POLICIES[name](inputs.tenants, scoring)
+def policy(name: str, inputs: EngineInputs, scoring: FairDRConfig = SCORING, k: int = 1) -> Any:
+    return POLICIES[name](inputs, scoring, k)
 
 
 def idle_floor_w(inputs: EngineInputs) -> int:

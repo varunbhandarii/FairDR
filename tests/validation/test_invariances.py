@@ -4,12 +4,21 @@
    ``k`` and leaves slowdowns unchanged. Scoring parameters carry units, so the slowdown
    floor is multiplied and lambda (per GPU-millisecond) divided by ``k``; ``k`` is a power
    of 2 or 5 so the divided lambda is an exact decimal.
+   The policies' own time constants scale with ``k`` (``scenarios.POLICIES``). HyPP's
+   daily reset is the exception: its day is a fixed 86,400,000 ms, so the time scaling is
+   exact only when consecutive events share a day exactly when their scaled starts do,
+   and the test assumes that. HyPP's decay floors the decayed commitments to whole
+   W·ms, which does not commute with either scaling; the scalings hold on every
+   generated instance because a few W·ms never reorder the tenants there, but a tie that
+   close would break them.
 6. Multiplying every wattage and target by an integer leaves every decision unchanged and
    multiplies every power and energy output. This is exact when each job's active draw
    ``ceil(TDP x permille / 1000)`` is an integer before rounding, that is, when
    ``TDP x permille`` is a multiple of 1,000; otherwise the ceiling does not commute with
    the scaling (see ``test_power_scaling_needs_exact_active_draws``).
 7. Renaming tenants without changing their UTF-8 byte order leaves results unchanged.
+   Fixed-priority's tiers and the per-event baselines' tenant orders are seeded draws
+   keyed by tenant name, so the renamed run reuses the original draws.
 8. Adding a tenant with no jobs, whose idle draw is added to every target and whose nodes
    cannot drain, leaves results unchanged at eta = 0. At eta > 0 FairDR's fairness weight
    divides each debt by the mean debt over all configured tenants, so the empty tenant's
@@ -21,7 +30,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 import pytest
-from hypothesis import given
+from hypothesis import assume, given
 from hypothesis import strategies as st
 
 from fairdr.config import FairDRConfig
@@ -38,7 +47,7 @@ from fairdr.model.records import (
     SimRecords,
     TransitionRecord,
 )
-from fairdr.policies.baselines import FixedPriority, TenantTier
+from fairdr.policies.baselines import DAY_MS, FixedPriority, TenantTier
 from fairdr.policies.fairdr import FairDR, FairDRState, TenantDebt
 from fairdr.workload.attributes import tenant_tiers
 from tests.validation.scenarios import (
@@ -46,6 +55,7 @@ from tests.validation.scenarios import (
     GPUS_PER_NODE,
     HOUR,
     POLICIES,
+    ROOT_SEED,
     SCORING,
     SCORING_ETA_0,
     Shape,
@@ -144,14 +154,27 @@ def _observation_times(observation: JobObservation, k: int) -> JobObservation:
     )
 
 
+def _same_days(inputs: EngineInputs, k: int) -> bool:
+    """Whether consecutive events share a day of the run clock exactly when their scaled
+    starts do. HyPP's daily reset clears commitments when an event starts on a new day, and
+    the day is a fixed 86,400,000 ms that does not scale with the instance."""
+    starts = [e.start_ms for e in sorted(inputs.events, key=lambda e: e.notice_ms)]
+    return all(
+        (a // DAY_MS == b // DAY_MS) == (a * k // DAY_MS == b * k // DAY_MS)
+        for a, b in zip(starts, starts[1:], strict=False)
+    )
+
+
 @pytest.mark.parametrize("dispatch", DISPATCHES)
 @pytest.mark.parametrize("name", POLICIES)
 @given(inputs=instances(FULL), k=st.sampled_from((2, 5, 10)))
 def test_integer_time_scaling(inputs: EngineInputs, name: str, k: int, dispatch: str) -> None:
     inputs = with_dispatch(inputs, dispatch)
+    if name == "hypp-daily-reset":
+        assume(_same_days(inputs, k))
     scaled = _times(inputs, k)
     log, observed, energy = _run(inputs, policy(name, inputs))
-    log_k, observed_k, energy_k = _run(scaled, policy(name, scaled, _scoring_times(SCORING, k)))
+    log_k, observed_k, energy_k = _run(scaled, policy(name, scaled, _scoring_times(SCORING, k), k))
     assert log_k.transitions == tuple(_transition_times(r, k) for r in log.transitions)
     assert log_k.charges == tuple(_charge_times(c, k) for c in log.charges)
     assert log_k.violations == tuple(
@@ -164,7 +187,7 @@ def test_integer_time_scaling(inputs: EngineInputs, name: str, k: int, dispatch:
     window = 12 * HOUR
     result = run_attribution(inputs, policy(name, inputs), window_ms=window)
     result_k = run_attribution(
-        scaled, policy(name, scaled, _scoring_times(SCORING, k)), window_ms=window * k
+        scaled, policy(name, scaled, _scoring_times(SCORING, k), k), window_ms=window * k
     )
     assert [
         (r.attributed_ms * k, r.direct_ms * k, r.indirect_ms * k, r.residual_ms * k)
@@ -174,7 +197,7 @@ def test_integer_time_scaling(inputs: EngineInputs, name: str, k: int, dispatch:
     ]
 
     reference = _run(replace(inputs, events=()), policy(name, inputs))[1]
-    reference_k = _run(replace(scaled, events=()), policy(name, scaled))[1]
+    reference_k = _run(replace(scaled, events=()), policy(name, scaled, k=k))[1]
     metrics = run_metrics(
         inputs.jobs,
         inputs.tenants,
@@ -279,13 +302,30 @@ def _relabel(inputs: EngineInputs) -> EngineInputs:
     )
 
 
+ORDERED_BY_NAME = ("per-event-proportional", "equal-cap", "random-victim")
+"""Policies whose per-event tenant orders are seeded draws keyed by tenant name. Renaming
+a tenant draws a different order by design, so these policies are exempt from the plain
+relabeling: their relabeled run reuses each event's original order under the new names,
+and everything else must still be invariant. Fixed-priority's tiers are handled the same
+way."""
+
+
 def _renamed_policy(name: str, inputs: EngineInputs) -> object:
-    """The relabeled run's policy; fixed-priority keeps each tenant's original tier, which
-    is otherwise drawn from the tenant's name."""
-    if name != "fixed-priority":
-        return policy(name, _relabel(inputs))
-    tiers = tenant_tiers(0, (t.tenant for t in inputs.tenants))
-    return FixedPriority(tuple(TenantTier(RENAMES[t.tenant], t.tier) for t in tiers))
+    """The relabeled run's policy. Fixed-priority keeps each tenant's original tier and the
+    per-event baselines each event's original order; both are otherwise drawn from the
+    tenants' names."""
+    renamed = _relabel(inputs)
+    if name == "fixed-priority":
+        tiers = tenant_tiers(ROOT_SEED, (t.tenant for t in inputs.tenants))
+        return FixedPriority(tuple(TenantTier(RENAMES[t.tenant], t.tier) for t in tiers))
+    if name in ORDERED_BY_NAME:
+        original = policy(name, inputs)
+        orders = tuple(
+            replace(order, tenants=tuple(RENAMES[t] for t in order.tenants))
+            for order in original.event_orders
+        )
+        return replace(original, event_orders=orders)
+    return policy(name, renamed)
 
 
 @pytest.mark.parametrize("dispatch", DISPATCHES)

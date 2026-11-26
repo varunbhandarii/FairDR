@@ -6,7 +6,8 @@ Sections (the exact tests live under tests/validation):
    zero-event starts and finishes on the two-day sample and the full window.
 2. Common random numbers: within-seed correlation of the policies' M1 and M2 across the
    sample matrix, and Var(d) against Var(A) + Var(B) for every policy pair.
-3. Random victim against the principled policies: skipped until that baseline is merged.
+3. Random victim against the other policies: per policy, the share of seeds in which it
+   does better, equally or worse than the random-victim floor on M1 and M2.
 4. Input shaking: +-1 to 5 min on 10 percent of new arrivals, one shake per seed.
 5. Arrival feedback: a user's next submission, when it followed the previous job's
    completion, is delayed by that job's extra delay, and the user's later jobs move with it;
@@ -66,7 +67,17 @@ POLICIES = (
     "astraea-style",
     "fixed-priority",
     "round-robin-burden",
+    "equal-cap",
+    "random-victim",
+    "themis-style",
+    "hypp-no-memory",
+    "hypp-daily-reset",
+    "hypp-decayed",
+    "horizon-planner",
+    "horizon-planner-no-forecast",
 )
+"""Every policy ``build_policy`` constructs except the opt-in admission-aware FairDR."""
+FLOOR = "random-victim"
 TAUS_MS = (5_000, 10_000, 60_000)
 BASE_TAU_MS = 10_000
 DEPTH_PERMILLE = 250
@@ -313,6 +324,30 @@ def signs(outcomes: Sequence[Outcome], metric: str, tau: int) -> dict[tuple[str,
             difference = value[("fairdr", seed)] - baseline
             result[(name, seed)] = (difference > 0) - (difference < 0)
     return result
+
+
+def random_victim(outcomes: Sequence[Outcome]) -> list[dict[str, Any]]:
+    """Each policy against the random-victim floor, seed by seed, at tau = 10 s."""
+    value = {
+        (metric, o.policy, o.seed): Fraction(getattr(o, metric)[BASE_TAU_MS])
+        for o in outcomes
+        for metric in ("m1", "m2")
+    }
+    seeds = sorted({o.seed for o in outcomes if o.policy == FLOOR})
+    rows = []
+    for name in POLICIES:
+        if name == FLOOR:
+            continue
+        row: dict[str, Any] = {"policy": name}
+        for metric in ("m1", "m2"):
+            shared = [s for s in seeds if (metric, name, s) in value]
+            gaps = [value[(metric, name, s)] - value[(metric, FLOOR, s)] for s in shared]
+            row[f"{metric}_better"] = sum(gap < 0 for gap in gaps)
+            row[f"{metric}_equal"] = sum(gap == 0 for gap in gaps)
+            row[f"{metric}_worse"] = sum(gap > 0 for gap in gaps)
+            row[f"{metric}_mean_gap"] = float(mean_fraction(gaps)) if gaps else math.nan
+        rows.append(row)
+    return rows
 
 
 def crn(matrix: Path) -> list[dict[str, Any]]:
@@ -638,8 +673,6 @@ def main() -> None:
     if "2" not in args.skip:
         log("2. common random numbers")
         report["crn"] = crn(MATRIX)
-    report["random_victim"] = "skipped: the random-victim baseline is not merged yet"
-
     seeds = range(args.seeds)
     dispatch = args.dispatch
     base_tasks = [Task("base", "base", s, p, dispatch=dispatch) for s in seeds for p in POLICIES]
@@ -649,6 +682,9 @@ def main() -> None:
         {k: v for k, v in asdict(o).items() if k not in ("delays", "finishes")} for o in base
     ]
     report["crn_own_runs"] = crn_outcomes(base)
+    if "3" not in args.skip:
+        log("3. random victim")
+        report["random_victim"] = random_victim(base)
     comparisons = []
     for tau in TAUS_MS:
         if tau != BASE_TAU_MS:

@@ -94,8 +94,9 @@ uv run --group analysis python scripts/calibrate_flexibility.py --out data/resul
 scaling and relabeling invariances, Little's law, quota and idle-floor checks, rollback
 monotonicity and hold linearity. They run with the rest of the suite. The statistical
 validation (independent dispatcher on the sample and the full window, common random
-numbers, input shaking, arrival feedback, sensitivity rankings and hold anomalies) reads
-the sample matrix and its calendars from `data/interim` and writes JSON:
+numbers, every policy against the random-victim floor, input shaking, arrival feedback,
+sensitivity rankings and hold anomalies) reads the sample matrix and its calendars from
+`data/interim` and writes JSON:
 
 ```console
 uv run python -m scripts.validation_report --seeds 5 --workers 4 --out data/results/validation
@@ -103,7 +104,8 @@ uv run python -m scripts.validation_report --seeds 5 --workers 4 --out data/resu
 
 `--dispatch easy` runs every section with EASY backfill and user-history scheduler
 estimates; the slices then need their `.scheduler.csv` history files, written by
-`scripts/materialize_helios.py`. The exact tests run under both dispatchers.
+`scripts/materialize_helios.py`. The exact tests and the report cover every policy
+`build_policy` constructs, and the exact tests run under both dispatchers.
 
 ## Configuration
 
