@@ -143,7 +143,11 @@ def test_hold_effect_is_linear_while_the_order_of_changes_is_unchanged(
     if not running:
         return
     held = data.draw(st.sampled_from(running))
-    hold = data.draw(st.sampled_from(HOLDS))
+    # A hold needs a cap-free window: the doubled hold must end by the next event's notice.
+    fitting = [h for h in HOLDS if chosen.notice_ms + 2 * h <= min(later, default=end)]
+    if not fitting:
+        return
+    hold = data.draw(st.sampled_from(fitting))
     tenant = specs[held].tenant
     members = [job for job in inputs.jobs if job.tenant == tenant and job.submit_ms < end]
     base = engine.run_until(engine.fork(snap, drop_event=chosen.event_id), end)
