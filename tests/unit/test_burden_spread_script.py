@@ -43,7 +43,9 @@ def _slice(inputs: EngineInputs) -> bytes:
     return stream.getvalue().encode("utf-8")
 
 
-def _config(seed: int, policy: str, inputs: EngineInputs) -> RunConfig:
+def _config(
+    seed: int, policy: str, inputs: EngineInputs, workload: dict[str, Any] | None = None
+) -> RunConfig:
     return RunConfig.model_validate(
         {
             "root_seed": seed,
@@ -63,15 +65,23 @@ def _config(seed: int, policy: str, inputs: EngineInputs) -> RunConfig:
                 "restore_large_ms": 120_000,
             },
             "policy": {"name": policy, "scoring": {"eta": "1"}},
+            "workload": workload or {},
             "events": [asdict(event) for event in inputs.events],
         }
     )
 
 
-def _export(root: Path, seed: int, policy: str, inputs: EngineInputs, raw: bytes) -> Any:
+def _export(
+    root: Path,
+    seed: int,
+    policy: str,
+    inputs: EngineInputs,
+    raw: bytes,
+    workload: dict[str, Any] | None = None,
+) -> Any:
     output = pytest.importorskip("fairdr.experiments.output")
     single = pytest.importorskip("fairdr.experiments.single")
-    config = _config(seed, policy, inputs)
+    config = _config(seed, policy, inputs, workload)
     instance: Any = (FairDR if policy == "fairdr" else ThroughputGreedy)(config.policy.scoring)
     try:
         sim = run_until(create_sim(inputs, instance), inputs.horizon_ms)
@@ -167,3 +177,17 @@ def test_runs_from_another_slice_or_missing_seeds_are_rejected(tmp_path: Path) -
         script.analyze(
             [run for run in runs if run.policy != "fairdr"], raw, seeds=[0], identity_passed=True
         )
+
+
+def test_runs_with_arrival_shaking_are_rejected(tmp_path: Path) -> None:
+    # The analysis reads submit times from the seed-free slice, which shaking would move.
+    script = _script()
+    curtailed = toy1()
+    raw = _slice(curtailed)
+    results = tmp_path / "results"
+    shake = {"arrival_shake": True}
+    _export(results, 0, "throughput-greedy", replace(curtailed, events=()), raw, shake)
+    _export(results, 0, "throughput-greedy", curtailed, raw, shake)
+    _export(results, 0, "fairdr", curtailed, raw, shake)
+    with pytest.raises(ValueError, match="arrival shaking"):
+        script.analyze(load_runs(results), raw, seeds=[0], identity_passed=True)

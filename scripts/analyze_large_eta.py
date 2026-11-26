@@ -12,7 +12,7 @@ import csv
 import sys
 from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -200,15 +200,8 @@ def spread_checks(
 
 
 def reference_observations(inputs: EngineInputs, config: RunConfig) -> tuple[JobObservation, ...]:
-    reference = EngineInputs(
-        inputs.jobs,
-        inputs.tenants,
-        inputs.nodes,
-        inputs.power,
-        (),
-        inputs.resume_ramp_ms,
-        inputs.horizon_ms,
-    )
+    """The zero-event run of ``inputs``: every engine setting kept, the calendar emptied."""
+    reference = replace(inputs, events=())
     sim = engine.create_sim(reference, FairDR(config.policy.scoring))
     engine.run_until(sim, reference.horizon_ms)
     return engine.observe_jobs(sim)
