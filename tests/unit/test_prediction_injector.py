@@ -95,7 +95,7 @@ def test_single_run_command_materializes_configured_predictions(
     (tmp_path / "run.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
     seen: dict[str, Any] = {}
 
-    def run(config: RunConfig, jobs: Any, events: Any) -> str:
+    def run(config: RunConfig, jobs: Any, events: Any, **_: Any) -> str:
         seen.update(config=config, jobs=jobs)
         return "result"
 

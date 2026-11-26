@@ -1392,42 +1392,71 @@ class ThemisStyle:
 
 
 @dataclass(frozen=True, slots=True)
+class EventLoad:
+    """A calendar event's reference draw: the zero-event reference's power at the event's
+    start, which the calendar was calibrated from (the ``P_ref`` column)."""
+
+    event_id: int
+    reference_w: int
+
+
+@dataclass(frozen=True, slots=True)
 class HorizonPlanner:
     """A receding-horizon planner in the greedy rank's currency, with and without a forecast.
 
     Each decision commits only the current event's pause set, chosen by the shared rescored
     greedy loop with Reprieve's harm at weight one, ``delta_j + lambda * c_j``, plus the
-    cost the pause induces at later events it can reach: a pause that pushes a
-    job's predicted finish past a later event's start adds that job's freeable watts to
-    the later event's need, priced at the event's shadow price, the harm per watt of its
-    cheapest relief (the greedy's first pick there). Finish times come from the predicted
-    remaining service; only live allocated jobs are projected (no arrivals, admissions or
-    resumes), and later events treat relief as additive. Reprieve's prune follows.
+    cost the pause induces at later events. Reprieve's prune follows.
 
-    ``forecast`` with ``calendar`` (the run's event calendar, known before time zero) plans
-    over every event that starts once the current one ends: a pause can push a finish past
-    any of them, and an event after every live job's predicted finish plus its pause delay
-    induces nothing, so the whole remaining calendar is exactly the set a pause could
-    affect. ``horizon_ms``, when given, keeps only events starting before
-    ``now + horizon_ms``, for a sensitivity analysis. Without a forecast, or with no such
-    event, the planner takes throughput-greedy's own code path and returns exactly its
-    actions. The completion window and fallback flag are
-    kept as throughput-greedy keeps them; finish-time projections use the predictions even
-    in fallback mode, so prediction error degrades the forecast."""
+    **The forecast** (``forecast`` with ``calendar`` and ``loads``) is the calendar and the
+    load at each later event: every event that starts once the current one ends, with its
+    target and its reference draw ``P_ref`` (``loads``), the zero-event reference's power at
+    the event's start. It is an oracle day-ahead load forecast, the strongest a planner
+    could have, so a finding that the forecast arm's advantage vanishes under runtime
+    prediction error is conservative. A later event's baseline need is
+    ``max(0, P_ref - target)``. An event without a load falls back to the draw of the live
+    allocated jobs predicted to still run then.
+
+    **Induced cost.** A pause that pushes job j's predicted finish past a later event's
+    start (a spill) keeps j drawing there, but only for the slots that queued work would
+    not have refilled anyway: per tenant partition, the queued jobs (earlier victims first,
+    then the FIFO queue) are admitted in order, first fit by GPU count, into the GPUs not
+    held at the event's start by the live jobs predicted to still run, with and without j's
+    slots; j adds ``freeable_j`` times the unrefilled share of its GPUs. The projection
+    ignores node fragmentation, EASY reservations, the power guard, queued jobs' own
+    finishes before the event and future arrivals, and it treats several spills in one
+    partition independently. The event's need is the baseline need plus the unrefilled
+    spill draw of the selection, and the pause costs ``price * (need(S + j) - need(S))``.
+    The price is the harm per watt of the cheapest known relief at that event: the
+    cheapest live job predicted to still run there, or re-pausing j itself, which by
+    definition runs there; each at the event's hold with a full notice.
+
+    Finish times come from the predicted remaining service, and the predictions are used
+    even in fallback mode, so prediction error degrades the forecast. ``horizon_ms``, when
+    given, keeps only later events starting before ``now + horizon_ms``, for a sensitivity
+    analysis. Without a forecast, or with no later event, the planner takes
+    throughput-greedy's own code path and returns exactly its actions; the completion
+    window and fallback flag are kept as throughput-greedy keeps them."""
 
     config: FairDRConfig
     forecast: bool
     calendar: tuple[CurtailmentEvent, ...] = ()
     horizon_ms: int | None = None
+    loads: tuple[EventLoad, ...] = ()
 
     def __post_init__(self) -> None:
         if self.horizon_ms is not None:
             common._require_int("horizon_ms", self.horizon_ms, minimum=1)
-        if not self.forecast and self.calendar:
-            raise ValueError("The no-forecast arm is given no calendar")
+        if not self.forecast and (self.calendar or self.loads):
+            raise ValueError("The no-forecast arm is given no calendar or loads")
         ids = [event.event_id for event in self.calendar]
         if len(set(ids)) != len(ids):
             raise ValueError("Calendar event IDs must be unique")
+        loaded = [load.event_id for load in self.loads]
+        if len(set(loaded)) != len(loaded) or not set(loaded) <= set(ids):
+            raise ValueError("Loads name calendar events, once each")
+        for load in self.loads:
+            common._require_int("reference_w", load.reference_w)
 
     @property
     def name(self) -> str:
@@ -1472,8 +1501,8 @@ class HorizonPlanner:
         deadline_ms: int,
         fallback: bool,
     ) -> common.ExtraCost:
-        """Each candidate's induced cost at the future events, given a selection: the
-        shadow price times the watts its pause adds to each later event's need."""
+        """Each candidate's induced cost at the later events, given a selection: the price
+        times the need its unrefilled spill draw adds at each later event."""
         event = view.active_event
         assert event is not None
         jobs = {job.job_id: job for job in view.jobs}
@@ -1484,54 +1513,104 @@ class HorizonPlanner:
                 job = jobs[plan.job_id]
                 hold = max(0, event.end_ms - max(view.now_ms, plan.deadline_ms))
                 finish[plan.job_id] += hold + job.ckpt_stall_ms + job.restore_ms
+        quotas = {spec.tenant: spec.quota_gpus for spec in view.tenants}
+        loads = {load.event_id: load.reference_w for load in self.loads}
+        planned = {plan.job_id for plan in view.pause_plans}
+        waiting: dict[str, list[int]] = {}
+        for job in sorted(
+            (
+                job
+                for job in view.jobs
+                if (job.state is JobState.PAUSED and job.job_id not in planned)
+                or job.state in (JobState.QUEUED, JobState.DEFERRED)
+            ),
+            key=lambda job: (
+                job.state is not JobState.PAUSED,
+                job.state_enter_ms if job.state is JobState.PAUSED else job.submit_ms,
+                job.job_id,
+            ),
+        ):
+            waiting.setdefault(job.tenant, []).append(job.gpus)
+
+        def admitted(tenant: str, capacity: int) -> int:
+            """GPUs the tenant's waiting jobs take, in order, first fit by count."""
+            taken = 0
+            for gpus in waiting.get(tenant, ()):
+                if taken + gpus <= capacity:
+                    taken += gpus
+            return taken
+
         base: list[int] = []
-        prices: list[Decimal] = []
+        held: list[dict[str, int]] = []
+        prices: list[Decimal | None] = []
         with localcontext(common._CONTEXT):
             for later in future:
                 hold = later.end_ms - later.start_ms
                 running = [job for job in allocated if finish[job.job_id] > later.start_ms]
-                base.append(
-                    view.reserved_power_w
-                    - sum(job.freeable_w for job in allocated if job not in running)
-                )
-                prices.append(
-                    min(
-                        (
-                            self._future_cost(job, hold, fallback=fallback)
-                            / Decimal(job.freeable_w)
-                            for job in running
-                            if job.freeable_w > 0
-                        ),
-                        default=Decimal(0),
+                if later.event_id in loads:
+                    base.append(loads[later.event_id])
+                else:
+                    ended = sum(job.freeable_w for job in allocated) - sum(
+                        job.freeable_w for job in running
                     )
-                )
-        spills: dict[int, tuple[bool, ...]] = {}
-
-        def spill(job_id: int) -> tuple[bool, ...]:
-            """Whether pausing the job now moves its finish past each later event's start."""
-            if job_id not in spills:
-                delay = common._estimated_cost(jobs[job_id], view, deadline_ms, fallback=fallback)[
-                    0
+                    base.append(view.reserved_power_w - ended)
+                gpus: dict[str, int] = {}
+                for job in running:
+                    gpus[job.tenant] = gpus.get(job.tenant, 0) + job.gpus
+                held.append(gpus)
+                costs = [
+                    self._future_cost(job, hold, fallback=fallback) / Decimal(job.freeable_w)
+                    for job in running
+                    if job.freeable_w > 0
                 ]
-                spills[job_id] = tuple(
-                    finish[job_id] <= later.start_ms < finish[job_id] + delay for later in future
-                )
+                prices.append(min(costs) if costs else None)
+        spills: dict[int, tuple[int, ...]] = {}
+
+        def spill(job_id: int) -> tuple[int, ...]:
+            """The draw pausing the job now adds at each later event: zero unless the pause
+            moves its predicted finish past the event's start, and then its freeable watts
+            times the share of its GPUs that waiting jobs would not have refilled."""
+            if job_id not in spills:
+                job = jobs[job_id]
+                delay = common._estimated_cost(job, view, deadline_ms, fallback=fallback)[0]
+                added: list[int] = []
+                for index, later in enumerate(future):
+                    if not finish[job_id] <= later.start_ms < finish[job_id] + delay:
+                        added.append(0)
+                        continue
+                    free = quotas[job.tenant] - held[index].get(job.tenant, 0)
+                    refill = min(
+                        job.gpus,
+                        admitted(job.tenant, free) - admitted(job.tenant, free - job.gpus),
+                    )
+                    added.append(job.freeable_w * (job.gpus - refill) // job.gpus)
+                spills[job_id] = tuple(added)
             return spills[job_id]
 
+        def price(job: JobView, index: int) -> Decimal:
+            """The cheapest known relief per watt at a later event: a live job still
+            running there, or re-pausing ``job``, which runs there."""
+            later = future[index]
+            own = self._future_cost(job, later.end_ms - later.start_ms, fallback=fallback)
+            with localcontext(common._CONTEXT):
+                own /= Decimal(job.freeable_w)
+                cheapest = prices[index]
+                return own if cheapest is None else min(own, cheapest)
+
         def induced(job_id: int, selection: tuple[int, ...]) -> Decimal:
-            if not any(spill(job_id)):
+            added = spill(job_id)
+            if not any(added):
                 return Decimal(0)
             total = Decimal(0)
             with localcontext(common._CONTEXT):
                 for index, later in enumerate(future):
-                    if not spill(job_id)[index]:
+                    if not added[index]:
                         continue
-                    draw = base[index] + sum(
-                        jobs[other].freeable_w for other in selection if spill(other)[index]
-                    )
+                    draw = base[index] + sum(spill(other)[index] for other in selection)
                     before = max(0, draw - later.target_w)
-                    after = max(0, draw + jobs[job_id].freeable_w - later.target_w)
-                    total += prices[index] * (after - before)
+                    after = max(0, draw + added[index] - later.target_w)
+                    if after > before:
+                        total += price(jobs[job_id], index) * (after - before)
             return total
 
         return induced

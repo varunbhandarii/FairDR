@@ -14,6 +14,7 @@ from fairdr.experiments.sweep import (
     Attribution,
     SweepFailedError,
     load_calendar,
+    load_reference_draws,
     plan,
     run_sweep,
     with_window,
@@ -319,3 +320,79 @@ def test_a_checkout_that_changes_during_the_sweep_invalidates_it(
     monkeypatch.setattr(sweep, "checkout", lambda: next(answers))
     with pytest.raises(ValueError, match="checkout changed"):
         run_sweep(_sweep(), tmp_path / "out", workers=1, data_root=data)
+
+
+def test_reference_draws_travel_with_each_run_and_enter_no_identity(
+    data: Path, tmp_path: Path
+) -> None:
+    path = tmp_path / "events.csv"
+    path.write_text(
+        "seed,event_id,notice_ms,start_ms,end_ms,P_ref,target_w\n"
+        "1,1,600000,1200000,2400000,2700,2000\n"
+        "0,1,600000,1200000,2400000,3400,2600\n",
+        encoding="utf-8",
+    )
+    calendar = load_calendar(path)
+    draws = load_reference_draws(path)
+    assert draws == {0: {1: 3_400}, 1: {1: 2_700}}
+    grid = {"policy.name": ["throughput-greedy", "horizon-planner"]}
+
+    def planned(with_draws: bool) -> tuple[sweep.PlannedRun, ...]:
+        return plan(
+            _sweep(**grid),
+            git_commit=COMMIT,
+            lockfile=LOCK,
+            workload_sha256=lambda _: "b" * 64,
+            calendar=calendar,
+            reference_draws=draws if with_draws else None,
+        )
+
+    runs = planned(True)
+    assert {(r.config.root_seed, r.config.policy.name, r.reference_draws) for r in runs} == {
+        (0, "throughput-greedy", ((1, 3_400),)),
+        (0, "horizon-planner", ((1, 3_400),)),
+        (1, "throughput-greedy", ((1, 2_700),)),
+        (1, "horizon-planner", ((1, 2_700),)),
+    }
+    # The forecast needs every event's draw; the identities do not depend on the draws.
+    with pytest.raises(ValueError, match="P_ref"):
+        planned(False)
+
+    def greedy(with_draws: bool) -> set[str]:
+        return {
+            r.run_id
+            for r in plan(
+                _sweep(**{"policy.name": ["throughput-greedy"]}),
+                git_commit=COMMIT,
+                lockfile=LOCK,
+                workload_sha256=lambda _: "b" * 64,
+                calendar=calendar,
+                reference_draws=draws if with_draws else None,
+            )
+        }
+
+    assert greedy(True) == greedy(False)
+    no_column = tmp_path / "plain.csv"
+    no_column.write_text(
+        "seed,event_id,notice_ms,start_ms,end_ms,target_w\n0,1,600000,1200000,2400000,2600\n",
+        encoding="utf-8",
+    )
+    assert load_reference_draws(no_column) == {}
+
+
+def test_the_forecast_arm_runs_with_its_reference_draws(data: Path, tmp_path: Path) -> None:
+    path = tmp_path / "events.csv"
+    path.write_text(
+        "seed,event_id,notice_ms,start_ms,end_ms,P_ref,target_w\n"
+        "0,1,600000,1200000,2400000,3400,2600\n"
+        "1,1,600000,1200000,2400000,3400,2600\n",
+        encoding="utf-8",
+    )
+    index = run_sweep(
+        _sweep(**{"policy.name": ["horizon-planner"]}),
+        tmp_path / "out",
+        workers=1,
+        calendar=load_calendar(path),
+        reference_draws=load_reference_draws(path),
+    )
+    assert {row["status"] for row in _index(index)} == {"done"}

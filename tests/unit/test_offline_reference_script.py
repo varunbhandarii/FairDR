@@ -62,10 +62,10 @@ def test_easy_instances_read_the_scheduler_history(tmp_path: Path) -> None:
     easy = script.with_dispatch(_base(), "easy")
     with pytest.raises(ValueError, match="scheduler history"):
         script.build(easy, (), tmp_path, instance)
-    _, fifo = script.build(_base(), (), tmp_path, instance)
+    _, fifo, _ = script.build(_base(), (), tmp_path, instance)
     assert fifo.dispatch == "fifo"
     history_path(tmp_path / "slice.csv").write_text(HISTORY, encoding="utf-8", newline="")
-    _, inputs = script.build(easy, (), tmp_path, instance)
+    _, inputs, _ = script.build(easy, (), tmp_path, instance)
     assert inputs.dispatch == "easy"
     assert [job.scheduler_estimate_ms for job in inputs.jobs] == [3_000_000, 500_000]
 
@@ -112,13 +112,16 @@ def test_the_roster_scores_every_configurable_policy_and_both_references(
     )
     # One event while both wide jobs run; the script recalibrates its target on the slice.
     event = CurtailmentEvent(1, 600_000, 1_200_000, 1_800_000, 0)
-    config, inputs = script.build(base, (event,), tmp_path, script.Instance("ab", ("A", "B"), 1))
-    roster = script.policy_roster(config, inputs)
+    config, inputs, draws = script.build(
+        base, (event,), tmp_path, script.Instance("ab", ("A", "B"), 1)
+    )
+    assert list(draws) == [1]
+    roster = script.policy_roster(config, inputs, draws)
     assert list(roster) == list(get_args(PolicyName.__value__))
     assert len(roster) == 17
     assert set(BASELINES) | set(REFERENCES) <= set(roster)
     assert all(roster[name].name == name for name in roster)
-    rows = script.score_policies(config, inputs, reference_observations(inputs), None)
+    rows = script.score_policies(config, inputs, reference_observations(inputs), None, draws)
     assert list(rows) == list(roster)
     for row in rows.values():
         assert set(row["global"]) == {"A", "B"}

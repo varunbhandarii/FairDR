@@ -1,6 +1,6 @@
 """Builders for materialized engine inputs and configured policies."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict
 from typing import Any
 
@@ -75,10 +75,14 @@ def build_policy(
     tenants: Sequence[TenantSpec],
     root_seed: int,
     events: Sequence[CurtailmentEvent],
+    reference_draws: Mapping[int, int] | None = None,
 ) -> CurtailmentPolicy[Any]:
     """Construct a configured policy. Seeded construction parameters (fixed-priority tiers,
     per-event tenant orders) are materialized here, before time zero, from the run's tenants,
-    root seed and event calendar."""
+    root seed and event calendar. ``reference_draws`` maps event IDs to the calibrated
+    calendar's reference draw (``P_ref``); only the horizon planner's forecast arm reads it.
+    Given, it must cover every event; without it the forecast arm has the calendar but no
+    load forecast and projects later draw from the live jobs."""
     _require_int("root_seed", root_seed)
     scoring = config.policy.scoring
     names = tuple(tenant.tenant for tenant in tenants)
@@ -118,7 +122,19 @@ def build_policy(
         case "hypp-decayed":
             return baselines.HyPPCumulativeWatts(scoring, "decay")
         case "horizon-planner":
-            return baselines.HorizonPlanner(scoring, True, tuple(events))
+            if reference_draws is None:
+                return baselines.HorizonPlanner(scoring, True, tuple(events))
+            missing = [event.event_id for event in events if event.event_id not in reference_draws]
+            if missing:
+                raise ValueError(
+                    "The horizon planner's forecast needs each event's reference draw "
+                    f"(the calendar's P_ref); event {missing[0]} has none"
+                )
+            loads = tuple(
+                baselines.EventLoad(event.event_id, reference_draws[event.event_id])
+                for event in events
+            )
+            return baselines.HorizonPlanner(scoring, True, tuple(events), loads=loads)
         case "horizon-planner-no-forecast":
             return baselines.HorizonPlanner(scoring, False)
         case "least-debt-first":

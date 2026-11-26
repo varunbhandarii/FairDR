@@ -9,6 +9,7 @@ from fairdr.experiments.sweep import (
     Attribution,
     SweepFailedError,
     load_calendar,
+    load_reference_draws,
     run_sweep,
     with_window,
 )
@@ -62,6 +63,7 @@ def main() -> None:
             args.output_root,
             workers=args.workers,
             calendar=load_calendar(args.events) if args.events else None,
+            reference_draws=load_reference_draws(args.events) if args.events else None,
             reference=args.reference,
             attribution=(
                 Attribution(

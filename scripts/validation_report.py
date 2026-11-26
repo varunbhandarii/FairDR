@@ -168,6 +168,17 @@ def feedback_shifts(
     return shifts
 
 
+def reference_draws(
+    events: Sequence[CurtailmentEvent], reference: engine.Sim, inputs: EngineInputs
+) -> dict[int, int]:
+    """Each event's zero-event reference draw at its start: the horizon planner's load
+    forecast."""
+    power = inputs.power
+    initial = sum(power.host_w + node.gpu_count * power.bare_idle_w for node in inputs.nodes)
+    transitions = engine.records(reference).transitions
+    return {e.event_id: reference_power_at(transitions, e.start_ms, initial) for e in events}
+
+
 def recalibrated(
     events: Sequence[CurtailmentEvent], reference: engine.Sim, inputs: EngineInputs
 ) -> tuple[CurtailmentEvent, ...]:
@@ -238,7 +249,10 @@ def evaluate(task: Task) -> Outcome:
     if task.recalibrate:
         events = recalibrated(events, reference, quiet)
     inputs = build_engine_inputs(config, jobs, events)
-    result = run_attribution(inputs, build_policy(config, inputs.tenants, task.seed, inputs.events))
+    draws = reference_draws(inputs.events, reference, quiet)
+    result = run_attribution(
+        inputs, build_policy(config, inputs.tenants, task.seed, inputs.events, draws)
+    )
     delays: dict[int, int] = {}
     for row in result.attributions:
         delays[row.job_id] = (

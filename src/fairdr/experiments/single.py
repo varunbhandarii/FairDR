@@ -4,7 +4,7 @@ import csv
 import hashlib
 import io
 import subprocess
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from time import perf_counter_ns
@@ -191,8 +191,13 @@ def prepare(
     events: Sequence[CurtailmentEvent],
     *,
     provenance: Provenance | None = None,
+    reference_draws: Mapping[int, int] | None = None,
 ) -> PreparedRun:
-    """Bind materialized inputs to their provenance; read it from Git unless supplied."""
+    """Bind materialized inputs to their provenance; read it from Git unless supplied.
+
+    ``reference_draws`` (event ID to the calibrated calendar's ``P_ref``) reaches only the
+    horizon planner's forecast. It is not part of the run identity: it is the zero-event
+    reference's draw, a function of the same configuration and workload."""
     inputs = build_engine_inputs(config, jobs, events)
     effective = effective_config(config, inputs.events)
     if provenance is None:
@@ -209,7 +214,9 @@ def prepare(
         inputs_sha256=hashlib.sha256(provenance.workload).hexdigest(),
         history_sha256=None if history is None else hashlib.sha256(history).hexdigest(),
     )
-    policy = build_policy(effective, inputs.tenants, effective.root_seed, inputs.events)
+    policy = build_policy(
+        effective, inputs.tenants, effective.root_seed, inputs.events, reference_draws
+    )
     return PreparedRun(effective, inputs, identity, policy)
 
 
@@ -235,7 +242,11 @@ def simulate(prepared: PreparedRun) -> RunResult:
 
 
 def run(
-    config: RunConfig, jobs: Sequence[JobSpec], events: Sequence[CurtailmentEvent]
+    config: RunConfig,
+    jobs: Sequence[JobSpec],
+    events: Sequence[CurtailmentEvent],
+    *,
+    reference_draws: Mapping[int, int] | None = None,
 ) -> RunResult:
     """Run materialized inputs in a clean committed checkout and return offline output."""
-    return simulate(prepare(config, jobs, events))
+    return simulate(prepare(config, jobs, events, reference_draws=reference_draws))
