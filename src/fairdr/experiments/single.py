@@ -20,6 +20,7 @@ from fairdr.model.records import JobObservation, SimRecords
 from fairdr.policies.api import CurtailmentPolicy
 from fairdr.workload.attributes import scenario_predicted_service_ms
 from fairdr.workload.estimates import history_path
+from fairdr.workload.shake import shaken_submit_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,15 +128,25 @@ def _slice_rows(raw: bytes) -> dict[int, dict[str, str]]:
     return rows
 
 
-def _validate_slice(raw: bytes, jobs: Sequence[JobSpec]) -> None:
-    """Check that the supplied materialized jobs replay exactly the hashed source rows."""
+def _validate_slice(raw: bytes, jobs: Sequence[JobSpec], config: RunConfig) -> None:
+    """Check that the supplied materialized jobs replay exactly the hashed source rows.
+
+    With arrival shaking, each row's submit time is the one the configured root seed
+    shakes it to; otherwise it is the recorded one.
+    """
     rows: dict[int, tuple[str, str, int, int, int, int]] = {}
+    shake = config.workload.arrival_shake
     for identifier, row in _slice_rows(raw).items():
         try:
+            submit_ms = int(row["submit_ms"])
+            if shake:
+                submit_ms = shaken_submit_ms(
+                    identifier, submit_ms, config.root_seed, config.horizon_ms
+                )
             rows[identifier] = (
                 row["tenant"],
                 row["user"],
-                int(row["submit_ms"]),
+                submit_ms,
                 int(row["service_ms"]),
                 int(row["gpus"]),
                 int(row["recorded_nodes"]),
@@ -186,7 +197,7 @@ def prepare(
     effective = effective_config(config, inputs.events)
     if provenance is None:
         provenance = Provenance(*_provenance(effective))
-    _validate_slice(provenance.workload, inputs.jobs)
+    _validate_slice(provenance.workload, inputs.jobs, effective)
     _validate_predictions(provenance.workload, inputs.jobs, effective)
     history = provenance.history if effective.reads_scheduler_history else None
     if effective.reads_scheduler_history and history is None:

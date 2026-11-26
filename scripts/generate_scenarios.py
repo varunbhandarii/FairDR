@@ -191,6 +191,8 @@ def render(config: RunConfig) -> str:
     document = config.model_dump(mode="json")
     if config.workload == WorkloadConfig():
         del document["workload"]
+    elif not config.workload.arrival_shake:
+        del document["workload"]["arrival_shake"]
     if config.sweep_sha256 is None:
         del document["sweep_sha256"]
     if config.engine.dispatch == "fifo":

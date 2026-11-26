@@ -62,7 +62,9 @@ def _csv(path: Path, record_type: Any, records: Sequence[Any]) -> None:
 def _predictions(result: RunResult) -> dict[str, Any]:
     """The run's prediction scenario and how far its materialized predictions are off."""
     summary: dict[str, Any] = {
-        "scenario": result.config.workload.model_dump(mode="json", exclude={"scheduler_estimate"}),
+        "scenario": result.config.workload.model_dump(
+            mode="json", exclude={"scheduler_estimate", "arrival_shake"}
+        ),
         "jobs": len(result.inputs.jobs),
         "relative_rmse": None,
         "within_100_percent": None,

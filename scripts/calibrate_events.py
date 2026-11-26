@@ -44,8 +44,9 @@ def reference_fields(configuration: dict) -> dict | None:
     """The settings that shape a zero-event reference, validated and canonically dumped.
 
     EASY dispatch reads the scheduler's estimates, so under it the estimate rule shapes the
-    reference too. Returns None for a configuration this code cannot validate, which
-    therefore cannot match.
+    reference too. Arrival shaking moves the seed's arrivals, so a shaken configuration
+    matches only references made with the shake, of the same seed. Returns None for a
+    configuration this code cannot validate, which therefore cannot match.
     """
     try:
         config = RunConfig.model_validate(configuration)
@@ -55,6 +56,8 @@ def reference_fields(configuration: dict) -> dict | None:
     fields = {field: document[field] for field in REFERENCE_FIELDS}
     if config.engine.dispatch == "easy":
         fields["scheduler_estimate"] = config.workload.scheduler_estimate
+    if config.workload.arrival_shake:
+        fields["arrival_shake"] = True
     return fields
 
 

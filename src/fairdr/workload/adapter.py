@@ -5,6 +5,7 @@ from pathlib import Path
 
 from fairdr.config import CheckpointConfig, RunConfig, WorkloadConfig
 from fairdr.model.inputs import JobSpec
+from fairdr.workload.api import FIRST_NEW_ARRIVAL_MS
 from fairdr.workload.attributes import (
     job_power_permille,
     scenario_predicted_service_ms,
@@ -16,8 +17,7 @@ from fairdr.workload.estimates import (
     read_history,
     scheduler_estimate_ms,
 )
-
-FIRST_NEW_ARRIVAL_MS = 1_000
+from fairdr.workload.shake import shaken_submit_ms
 
 
 class HeliosSliceAdapter:
@@ -32,6 +32,14 @@ class HeliosSliceAdapter:
     The dispatcher's runtime estimates follow ``workload.scheduler_estimate`` and need the
     history file the materializer writes beside the slice. A slice without that file
     leaves every estimate ``None``, which the dispatcher reads as the 14-day limit.
+
+    With ``workload.arrival_shake`` the jobs that arrive inside the window get their shaken
+    submit times (``fairdr.workload.shake``), clamped below ``horizon_ms``, which is then
+    required. Everything else a job carries, including its runtime estimate, is keyed by
+    job ID and unchanged: the history file is the recorded one, read at the recorded submit
+    time, and is not recomputed for the shaken times. Jobs keep the slice's row order;
+    ``build_engine_inputs`` orders them by (submit time, job ID), so shaken jobs dispatch in
+    the order of their new submit times exactly as unshaken ones do.
     """
 
     def __init__(
@@ -41,10 +49,18 @@ class HeliosSliceAdapter:
         workload: WorkloadConfig | None = None,
         *,
         require_history: bool = False,
+        horizon_ms: int | None = None,
     ) -> None:
         if quotas is not None and any(v <= 0 for v in quotas.values()):
             raise ValueError("Tenant GPU quotas must be positive")
+        if horizon_ms is not None and (
+            isinstance(horizon_ms, bool) or not isinstance(horizon_ms, int) or horizon_ms <= 0
+        ):
+            raise ValueError("horizon_ms must be a positive integer")
         self.workload = workload if workload is not None else WorkloadConfig()
+        if self.workload.arrival_shake and horizon_ms is None:
+            raise ValueError("Arrival shaking needs the run horizon")
+        self.horizon_ms = horizon_ms
         self.require_history = require_history
         self.quotas = dict(quotas) if quotas is not None else None
         self.checkpoint = (
@@ -53,13 +69,15 @@ class HeliosSliceAdapter:
 
     @classmethod
     def for_config(cls, config: RunConfig) -> "HeliosSliceAdapter":
-        """The adapter for one run: its quotas, checkpoint defaults and prediction scenario."""
+        """The adapter for one run: its quotas, checkpoint defaults, workload scenario and
+        horizon."""
         quotas = {tenant.tenant: tenant.quota_gpus for tenant in config.topology.tenants}
         return cls(
             quotas,
             config.checkpoint,
             config.workload,
             require_history=config.reads_scheduler_history,
+            horizon_ms=config.horizon_ms,
         )
 
     def load(self, path: Path, *, root_seed: int) -> tuple[JobSpec, ...]:
@@ -74,6 +92,7 @@ class HeliosSliceAdapter:
                 f"scheduler history file {histories.name} beside the slice"
             )
         history = read_history(histories) if histories.is_file() else None
+        shake_horizon_ms = self.horizon_ms if self.workload.arrival_shake else None
         with Path(path).open(encoding="utf-8-sig", newline="") as stream:
             reader = csv.DictReader(stream)
             required = {
@@ -123,6 +142,8 @@ class HeliosSliceAdapter:
                         if history is None
                         else self._estimate(history, job_id, service_ms, carry_over, submit_ms)
                     )
+                    if shake_horizon_ms is not None:
+                        submit_ms = shaken_submit_ms(job_id, submit_ms, root_seed, shake_horizon_ms)
                     result.append(
                         JobSpec(
                             job_id=job_id,

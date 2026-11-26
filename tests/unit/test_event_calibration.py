@@ -147,6 +147,25 @@ def test_curtailed_unreadable_and_duplicate_references_are_handled(tmp_path: Pat
         run(tmp_path, path)
 
 
+def test_a_shaken_configuration_calibrates_against_shaken_references_only(
+    tmp_path: Path,
+) -> None:
+    path = setup(tmp_path, DOCUMENT)
+    shaken = {**DOCUMENT, "workload": {"arrival_shake": True}}
+    path.write_text(yaml.safe_dump(shaken), encoding="utf-8")
+    with pytest.raises(ValueError, match="found 0"):
+        run(tmp_path, path)
+    config = RunConfig.model_validate(shaken)
+    slice_bytes = (tmp_path / "data" / "jobs.csv").read_bytes()
+    for seed in (0, 1):
+        write_reference(tmp_path / "references", config, seed, slice_bytes, None, "shaken", 300000)
+    # Each seed now has an unshaken and a shaken reference; each configuration finds its own.
+    events = run(tmp_path, path)
+    assert [event.reference_power_w for event in events] == [300000, 50000, 300001, 50000]
+    path.write_text(yaml.safe_dump(DOCUMENT), encoding="utf-8")
+    assert [event.reference_power_w for event in run(tmp_path, path)][::2] == [200000, 200001]
+
+
 EASY = {**DOCUMENT, "engine": {"dispatch": "easy"}, "workload": {"scheduler_estimate": "recorded"}}
 HISTORY = b"job_id,elapsed_ms,user_history_ms\n1,0,\n"
 OTHER_HISTORY = b"job_id,elapsed_ms,user_history_ms\n1,0,60000\n"

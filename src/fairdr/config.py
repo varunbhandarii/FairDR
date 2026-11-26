@@ -169,8 +169,8 @@ PREDICTION_ERROR_LEVELS = tuple(map(Decimal, ("0", "0.1", "0.25", "0.5", "1")))
 
 
 class WorkloadConfig(FrozenModel):
-    """Seeded prediction settings and the dispatcher's estimate rule. The adapter
-    materializes both before simulation.
+    """Seeded prediction settings, the dispatcher's estimate rule and arrival shaking. The
+    adapter materializes all of them before simulation.
 
     ``prediction_error`` is the relative RMSE of the log-normal predictions. The heavy-tail
     mixture sets its own two error levels, so it requires ``prediction_error`` 0. Early
@@ -178,12 +178,18 @@ class WorkloadConfig(FrozenModel):
     ``scheduler_estimate`` picks the dispatcher's runtime estimate, separate from those
     predictions: the user's recent history, the recorded duration (an oracle) or the 14-day
     limit; see ``fairdr.workload.estimates``.
+    ``arrival_shake`` moves about 10 percent of the jobs that arrive inside the window by
+    1 to 5 whole minutes either way, drawn from the root seed (stream ``workload.shake``), so
+    replicate seeds also sample arrival timing; jobs carried over into the window never
+    move. See ``fairdr.workload.shake``. It is off by default and enters the run identity
+    only when on.
     """
 
     prediction_error: NonnegativeDecimal = Decimal(0)
     heavy_tail: StrictBool = False
     early_termination: StrictBool = False
     scheduler_estimate: SchedulerEstimate = "user-history"
+    arrival_shake: StrictBool = False
 
     @field_validator("prediction_error", mode="before")
     @classmethod
