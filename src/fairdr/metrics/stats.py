@@ -6,6 +6,7 @@ function of its values, comparison ID and analysis seed. Point estimates are exa
 resampled statistics are binary floats summed with ``math.fsum``.
 """
 
+import functools
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -59,18 +60,62 @@ class Interval:
     n: int
 
 
+def scaled(values: Sequence[Fraction]) -> tuple[tuple[int, ...], int] | None:
+    """Integers ``a`` and one positive denominator ``c`` with ``values[i] == a[i] / c``, or
+    ``None`` when a value is not an exact rational (``int`` or ``Fraction``).
+
+    Sums, squares and comparisons of the integers give the same exact results as the
+    fractions without a gcd per operation, which dominates exact arithmetic on values with
+    long denominators (ratios over many jobs). The last few results are kept, since one
+    comparison reads the same values several times.
+    """
+    if not all(isinstance(value, int | Fraction) for value in values):
+        return None
+    return _scaled(tuple(values))
+
+
+@functools.lru_cache(maxsize=8)
+def _scaled(values: tuple[Fraction | int, ...]) -> tuple[tuple[int, ...], int]:
+    common = math.lcm(*(value.denominator for value in values))
+    return tuple(value.numerator * (common // value.denominator) for value in values), common
+
+
 def mean(values: Sequence[Fraction]) -> Fraction:
     if not values:
         raise ValueError("A mean needs at least one value")
-    return sum(values, Fraction(0)) / len(values)
+    exact = scaled(values)
+    if exact is None:
+        return sum(values, Fraction(0)) / len(values)
+    numerators, common = exact
+    return Fraction(sum(numerators), common * len(values))
+
+
+def squared_deviations(values: Sequence[Fraction]) -> tuple[int, int] | None:
+    """``(p, q)`` with ``sum((value - mean)^2) == p / q`` exactly, or ``None`` when a value
+    is not an exact rational.
+
+    With ``values[i] == a[i] / c``: ``p = n * sum(a^2) - sum(a)^2`` and ``q = n * c^2``.
+    Integer true division is correctly rounded, so ``p / q`` is the float of the exact sum.
+    """
+    exact = scaled(values)
+    if exact is None:
+        return None
+    numerators, common = exact
+    total = sum(numerators)
+    count = len(values)
+    return count * sum(value * value for value in numerators) - total * total, count * common**2
 
 
 def sample_sd(values: Sequence[Fraction]) -> float:
     """Sample standard deviation with ``n - 1`` in the denominator."""
     if len(values) < 2:
         raise ValueError("A standard deviation needs at least two values")
-    centre = mean(values)
-    return math.sqrt(sum((value - centre) ** 2 for value in values) / (len(values) - 1))
+    exact = squared_deviations(values)
+    if exact is None:
+        centre = mean(values)
+        return math.sqrt(sum((value - centre) ** 2 for value in values) / (len(values) - 1))
+    spread, denominator = exact
+    return math.sqrt(spread / (denominator * (len(values) - 1)))
 
 
 def _rank(count: int, fraction: Fraction) -> int:

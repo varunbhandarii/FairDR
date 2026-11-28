@@ -25,7 +25,7 @@ from statistics import NormalDist
 import numpy as np
 
 from fairdr.metrics.stats import STREAM as RESAMPLE_STREAM
-from fairdr.metrics.stats import mean, sample_sd
+from fairdr.metrics.stats import mean, sample_sd, scaled, squared_deviations
 from fairdr.rng import DrawKey, generator
 
 FLIP_STREAM = "perm.signflip"
@@ -293,10 +293,16 @@ class PermutationTest:
 
 def _t_statistic(values: Sequence[Fraction]) -> float:
     centre = mean(values)
-    spread = sum((value - centre) ** 2 for value in values)
+    exact = squared_deviations(values)
+    if exact is None:
+        spread = sum((value - centre) ** 2 for value in values)
+        spread_float = float(spread)
+    else:
+        spread, denominator = exact  # the sum of squares is spread / denominator
+        spread_float = spread / denominator
     if spread == 0:
         return 0.0 if centre == 0 else math.copysign(math.inf, centre)
-    return float(centre) / math.sqrt(float(spread) / (len(values) - 1) / len(values))
+    return float(centre) / math.sqrt(spread_float / (len(values) - 1) / len(values))
 
 
 def sign_flip_test(
@@ -316,7 +322,16 @@ def sign_flip_test(
     if type(flips) is not int or flips < 1:
         raise ValueError("flips must be a positive integer")
     count = len(diffs)
-    observed = abs(sum(diffs, Fraction(0)))
+    rational = scaled(diffs)
+    if rational is None:
+        exact_values: Sequence[Fraction | int] = diffs
+        observed: Fraction | int = abs(sum(diffs, Fraction(0)))
+        observed_float = float(observed)
+    else:
+        # Ties are decided on the integers over the common denominator: the same comparisons.
+        exact_values, common = rational
+        observed = abs(sum(exact_values))
+        observed_float = observed / common
     data = np.array([float(value) for value in diffs])
     scale = math.fsum(abs(value) for value in data.tolist()) or 1.0
     exact = 2**count <= flips
@@ -329,13 +344,13 @@ def sign_flip_test(
         signs = 1 - 2 * bits
     sums = np.abs((signs * data).sum(axis=1))
     margin = 1e-9 * scale
-    above = sums > float(observed) + margin
-    near = np.flatnonzero(np.abs(sums - float(observed)) <= margin)
+    above = sums > observed_float + margin
+    near = np.flatnonzero(np.abs(sums - observed_float) <= margin)
     extreme = int(np.count_nonzero(above))
     for row in near.tolist():
         signed = sum(
             (value if sign > 0 else -value)
-            for value, sign in zip(diffs, signs[row].tolist(), strict=True)
+            for value, sign in zip(exact_values, signs[row].tolist(), strict=True)
         )
         extreme += abs(signed) >= observed
     if exact:
@@ -384,6 +399,21 @@ def average_ranks(values: Sequence[Fraction]) -> list[Fraction]:
 def hodges_lehmann(diffs: Sequence[Fraction]) -> Fraction:
     """The one-sample Hodges-Lehmann estimate: the median of the Walsh averages, i <= j."""
     _check(diffs, 1)
+    rational = scaled(diffs) if all(isinstance(value, Fraction) for value in diffs) else None
+    if rational is not None:
+        # Walsh sums of the integers over the common denominator c sort as the averages
+        # do; the average of a sum w is w / (2c). (Plain int values keep the generic path,
+        # where an int pair averages to a float.)
+        numerators, common = rational
+        sums = sorted(
+            numerators[i] + numerators[j]
+            for i in range(len(numerators))
+            for j in range(i, len(numerators))
+        )
+        half = len(sums) // 2
+        if len(sums) % 2:
+            return Fraction(sums[half], 2 * common)
+        return Fraction(sums[half - 1] + sums[half], 4 * common)
     walsh = sorted(
         (diffs[i] + diffs[j]) / 2 for i in range(len(diffs)) for j in range(i, len(diffs))
     )
