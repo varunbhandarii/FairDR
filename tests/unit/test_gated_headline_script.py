@@ -837,3 +837,56 @@ def test_the_secondary_metrics_are_paired_as_m1_is_with_a_holm_family_each(
             lead = label if tenant is None else f"{label} | {tenant}"
             assert f"| {lead} | {len(values)} | {float(stats.mean(values)):.4f} |" in text
     assert "| fairdr eta=1 | 5 | 0.0000 | 0 / 0 / 5 | identical |" in text
+
+
+TABLES_SCRIPT = Path(__file__).parents[2] / "scripts" / "summarize_headline_tables.py"
+
+
+def _tables_script() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("summarize_headline_tables", TABLES_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.mark.parametrize(("placebos", "gate"), [(19, "shaken"), (0, "none")])
+def test_the_summary_from_the_tables_is_the_analysis_summary(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], placebos: int, gate: str
+) -> None:
+    results = _export_matrix(tmp_path, placebos)
+    out = tmp_path / "out"
+    _script().main([str(results), "--data-root", str(tmp_path), "--out", str(out), "--gate", gate])
+    tables = tmp_path / "tables"
+    tables.mkdir()
+    for name in ("runs.csv", "tenants.csv", "tests.csv"):
+        (tables / name).write_bytes((out / name).read_bytes())
+    arguments = [str(tables), "--runs", str(results), "--references", str(results)]
+    _tables_script().main([*arguments, "--baseline", "throughput-greedy"])
+    assert "4 runs: wrote the summary" in capsys.readouterr().out
+    for name in ("paired.csv", "summary.json", "summary.md"):
+        assert (tables / name).read_bytes() == (out / name).read_bytes()
+    # The summary is written once: a second run refuses before writing anything.
+    with pytest.raises(SystemExit) as raised:
+        _tables_script().main(arguments)
+    assert raised.value.code == 2
+    assert "already exists" in capsys.readouterr().err
+
+
+def test_the_summary_from_the_tables_needs_every_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    results = _export_matrix(tmp_path, 0)
+    out = tmp_path / "out"
+    _script().main(
+        [str(results), "--data-root", str(tmp_path), "--out", str(out), "--gate", "none"]
+    )
+    (out / "paired.csv").unlink()
+    (out / "summary.json").unlink()
+    (out / "summary.md").unlink()
+    first = sorted(folder for folder in results.iterdir() if folder.is_dir())[0]
+    with pytest.raises(SystemExit) as raised:
+        _tables_script().main([str(out), "--runs", str(first), "--references", str(first)])
+    assert raised.value.code == 2
+    assert "Summary unavailable: " in capsys.readouterr().err
+    assert not (out / "summary.json").exists()

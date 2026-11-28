@@ -414,6 +414,56 @@ class RunHeadline:
         return label(self.run)
 
 
+@dataclass(frozen=True, slots=True)
+class TableRun:
+    """The run metrics a summary reads, as ``runs.csv`` and ``tenants.csv`` record them."""
+
+    worst_slowdown: Fraction
+    mean_slowdown: Fraction
+    gini: Fraction
+    p95_slowdown: Fraction | None
+    useful_gpu_ms: int
+    wasted_gpu_hours: Fraction
+    jain: Fraction | None
+    worst_fair_share_slowdown: Fraction | None
+    tenant_slowdown: dict[str, Fraction]
+    tenant_fair_share_slowdown: dict[str, Fraction | None]
+
+
+@dataclass(frozen=True, slots=True)
+class TableMetrics:
+    gate: str
+    run: TableRun
+
+
+@dataclass(frozen=True, slots=True)
+class TableValidity:
+    valid: bool
+
+
+@dataclass(frozen=True, slots=True)
+class TableHeadline:
+    """One analysed run read back from an analysis folder's tables: what ``summarize``
+    reads from a ``RunHeadline``, with the gate counts as ``runs.csv`` records them
+    (pairs, testable, gated in, harmed pairs, kept by the dose floor)."""
+
+    run: RunManifest
+    reference: RunManifest
+    metrics: TableMetrics
+    validity: TableValidity
+    tau_ms: int
+    short: ShortJobShare
+    counts: tuple[int, int, int, int, int]
+
+    @property
+    def run_id(self) -> str:
+        return str(self.run.manifest["identity"]["run_id"])
+
+    @property
+    def label(self) -> str:
+        return label(self.run)
+
+
 def configured_floor(runs: Sequence[Exported]) -> int:
     """The slowdown floor ``policy.scoring.slowdown_floor_ms`` the runs were configured with.
 
@@ -677,6 +727,22 @@ def _dose_counts(headline: RunHeadline) -> tuple[int, int]:
     """Pairs with nonzero indirect harm, and how many of them the dose-matched floor keeps."""
     harmed = [test for test in headline.metrics.dose if test.indirect_gpu_ms != 0]
     return len(harmed), sum(test.gated_in for test in harmed)
+
+
+def _summary_counts(headline: "RunHeadline | TableHeadline") -> tuple[int, int, int, int, int]:
+    """Pairs, testable pairs, pairs gated in, harmed pairs and pairs the dose floor keeps,
+    as ``run_row`` writes them."""
+    if isinstance(headline, TableHeadline):
+        return headline.counts
+    tests = _gating(headline)
+    harmed, kept = _dose_counts(headline)
+    return (
+        len(tests),
+        sum(test.testable for test in tests),
+        sum(test.gated_in for test in tests),
+        harmed,
+        kept,
+    )
 
 
 def run_row(headline: RunHeadline) -> dict[str, str]:
@@ -1070,11 +1136,11 @@ def summarize(
             "jain_defined": len(jains),
             "mean_worst_rho": mean_rho,
             "worst_rho_defined": rho_defined,
-            "pairs": sum(len(_gating(item)) for item in items),
-            "testable": sum(sum(t.testable for t in _gating(item)) for item in items),
-            "gated_in": sum(sum(t.gated_in for t in _gating(item)) for item in items),
-            "harmed": sum(_dose_counts(item)[0] for item in items),
-            "dose_gated_in": sum(_dose_counts(item)[1] for item in items),
+            "pairs": sum(_summary_counts(item)[0] for item in items),
+            "testable": sum(_summary_counts(item)[1] for item in items),
+            "gated_in": sum(_summary_counts(item)[2] for item in items),
+            "harmed": sum(_summary_counts(item)[3] for item in items),
+            "dose_gated_in": sum(_summary_counts(item)[4] for item in items),
             "mean_x": {
                 tenant: sum((run.tenant_slowdown[tenant] for run in runs), Fraction(0)) / len(runs)
                 for tenant in tenants
@@ -1387,6 +1453,16 @@ def write_headline(
         TEST_COLUMNS,
         (row for item in headlines for row in placebo_test_rows(item)),
     )
+    return write_summary(headlines, out, baseline=baseline)
+
+
+def write_summary(
+    headlines: Sequence["RunHeadline | TableHeadline"], out: Path, *, baseline: str
+) -> dict[str, Any]:
+    """Write paired.csv, summary.json and summary.md to ``out``; none may exist yet."""
+    for name in ("paired.csv", "summary.json", "summary.md"):
+        if (out / name).exists():
+            raise ValueError(f"{out / name} already exists")
     summary = summarize(headlines, baseline=baseline)
     _write_csv(out / "paired.csv", PAIRED_COLUMNS, paired_rows(summary))
     document = {
@@ -1401,3 +1477,95 @@ def write_headline(
     with (out / "summary.md").open("x", encoding="utf-8", newline="\n") as stream:
         stream.write(markdown(summary))
     return summary
+
+
+def _optional(text: str) -> Fraction | None:
+    return None if text == "" else Fraction(text)
+
+
+def read_tables(
+    folder: Path, runs: Sequence[Path], references: Sequence[Path]
+) -> tuple[TableHeadline, ...]:
+    """The headlines of an analysis folder read back from its runs.csv and tenants.csv, in
+    the order the analysis wrote them, for ``write_summary``.
+
+    ``runs`` and ``references`` are run folders or folders of run folders holding the
+    manifests of the analysed runs and of their zero-event references; only manifest.json
+    is read. Each row must match its run's manifest (folder, label and seed), and the
+    tenant rows must share the run's gate and floor. The values are the exact ones the
+    tables record, so the summary is the one the analysis writes from its headlines.
+    """
+    csv.field_size_limit(max(csv.field_size_limit(), 2**31 - 1))
+    manifests = {_run_id(item): item for path in runs for item in load_manifests(path)}
+    pool = {_run_id(item): item for path in references for item in load_manifests(path)}
+    by_run: dict[str, list[dict[str, str]]] = defaultdict(list)
+    with (folder / "tenants.csv").open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            by_run[row["run_id"]].append(row)
+    found: list[TableHeadline] = []
+    with (folder / "runs.csv").open(newline="", encoding="utf-8") as stream:
+        for row in csv.DictReader(stream):
+            run_id = row["run_id"]
+            if run_id not in manifests:
+                raise ValueError(f"{folder}: no manifest for run {run_id}")
+            if row["reference_run_id"] not in pool:
+                raise ValueError(f"{folder}: no manifest for reference {row['reference_run_id']}")
+            run, reference = manifests[run_id], pool[row["reference_run_id"]]
+            if (run.path.name, label(run), str(run.root_seed)) != (
+                row["folder"],
+                row["label"],
+                row["root_seed"],
+            ):
+                raise ValueError(f"{folder}: run {run_id} does not match its manifest")
+            if row["valid"] not in ("true", "false"):
+                raise ValueError(f"{folder}: run {run_id} has validity {row['valid']!r}")
+            tenants = by_run.pop(run_id, [])
+            if not tenants or any(
+                (item["gate"], item["tau_ms"]) != (row["gate"], row["tau_ms"]) for item in tenants
+            ):
+                raise ValueError(f"{folder}: run {run_id} has no tenant rows of its gate and floor")
+            useful = Fraction(row["M5_useful_gpu_h"]) * GPU_HOUR_MS
+            if useful.denominator != 1:
+                raise ValueError(f"{folder}: run {run_id} has useful work in partial ms")
+            metrics = TableRun(
+                worst_slowdown=Fraction(row["M1"]),
+                mean_slowdown=Fraction(row["M2"]),
+                gini=Fraction(row["M3_gini"]),
+                p95_slowdown=_optional(row["M4_p95"]),
+                useful_gpu_ms=int(useful),
+                wasted_gpu_hours=Fraction(row["M6_wasted_gpu_h"]),
+                jain=_optional(row["jain"]),
+                worst_fair_share_slowdown=_optional(row["worst_fair_share_slowdown"]),
+                tenant_slowdown={
+                    item["tenant"]: Fraction(item["attributed_slowdown"]) for item in tenants
+                },
+                tenant_fair_share_slowdown={
+                    item["tenant"]: _optional(item["fair_share_slowdown"]) for item in tenants
+                },
+            )
+            short = ShortJobShare(
+                row["worst_tenant"],
+                int(row["worst_exposed_jobs"]),
+                int(row["M1_short_jobs"]),
+                _optional(row["M1_short_share"]),
+            )
+            pairs, testable, gated_in, harmed, kept = (
+                int(row[name])
+                for name in ("pairs", "testable", "gated_in", "harmed_pairs", "dose_gated_in")
+            )
+            found.append(
+                TableHeadline(
+                    run,
+                    reference,
+                    TableMetrics(row["gate"], metrics),
+                    TableValidity(row["valid"] == "true"),
+                    int(row["tau_ms"]),
+                    short,
+                    (pairs, testable, gated_in, harmed, kept),
+                )
+            )
+    if by_run:
+        raise ValueError(f"{folder}: tenant rows for runs missing from runs.csv")
+    if not found:
+        raise ValueError(f"{folder}: runs.csv has no runs")
+    return tuple(found)
