@@ -67,6 +67,15 @@ SETTINGS = (
     ("τ = 600 s", "A-tau600s"),
 )
 BOUND = 14.78  # M6 bound of the eta rule: 1.10 times M6 of eta = 0 at the default lambda
+# Label offsets in points and alignment on the selection-seed panel, where points crowd
+GRID_LABELS = {
+    "fairdr eta=16": (3, 3, "left"),
+    "fairdr eta=1024": (-3, 3, "right"),
+    "fairdr eta=256": (-3, -1, "right"),
+    "fairdr eta=8": (3, -4, "left"),
+    "least-debt-first": (-3, -10, "right"),
+    "water-filling": (-3, 2, "right"),
+}
 
 
 def rows(tables: Path, name: str) -> list[dict[str, str]]:
@@ -133,12 +142,15 @@ def harm_waste(pyplot: Any, tables: Path, out: Path) -> None:
     right.scatter([v[1] for _, v in etas], [v[0] for _, v in etas], color="C0", s=20,
                   label="Reprieve, η grid at λ = 10⁻⁶", zorder=3)  # fmt: skip
     for eta, (m1, m6) in etas:
-        right.annotate(f"η={eta}", (m6, m1), fontsize=7, xytext=(3, 2), textcoords="offset points")
+        dx, dy, align = GRID_LABELS.get(f"fairdr eta={eta}", (3, 2, "left"))
+        right.annotate(f"η={eta}", (m6, m1), fontsize=7, xytext=(dx, dy), ha=align,
+                       textcoords="offset points")  # fmt: skip
     for label, (m1, m6) in grid.items():
         if not label.startswith("fairdr"):
+            dx, dy, align = GRID_LABELS.get(label, (3, -8, "left"))
             right.scatter(m6, m1, color="C7", s=24, zorder=3)
-            right.annotate(SHORT.get(label, label), (m6, m1), fontsize=7, xytext=(3, -8),
-                           textcoords="offset points")  # fmt: skip
+            right.annotate(SHORT.get(label, label), (m6, m1), fontsize=7, xytext=(dx, dy),
+                           ha=align, textcoords="offset points")  # fmt: skip
     for colour, (tag, lam) in zip(
         ("C1", "C2", "C4", "C3"),
         (("lam3e-7", "3×10⁻⁷"), ("lam1e-7", "10⁻⁷"), ("lam1e-8", "10⁻⁸"), ("lam0", "0")),
@@ -149,11 +161,14 @@ def harm_waste(pyplot: Any, tables: Path, out: Path) -> None:
             ordered = sorted((int(lab.split("=")[1]), v) for lab, v in cells.items())
             right.plot([v[1] for _, v in ordered], [v[0] for _, v in ordered], "-s", ms=4,
                        color=colour, label=f"Reprieve, η = 1, 2, 4 at λ = {lam}")  # fmt: skip
+            first, (m1, m6) = ordered[0]
+            right.annotate(f"η={first}", (m6, m1), fontsize=6, color=colour, xytext=(-4, -2),
+                           ha="right", textcoords="offset points")  # fmt: skip
     right.axvline(BOUND, color="k", lw=0.8, ls="--")
     right.text(BOUND, right.get_ylim()[1], " waste bound", fontsize=7, va="top")
     right.set_xlabel("Mean wasted GPU-hours (M6)")
     right.set_title("Selection seeds 0 to 19", fontsize=10)
-    right.legend(fontsize=7, loc="lower right")
+    right.legend(fontsize=7, loc="lower left")
     figure.tight_layout()
     save(pyplot, figure, out / "harm_waste")
 
