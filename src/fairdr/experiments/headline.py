@@ -1463,7 +1463,9 @@ def write_summary(
     for name in ("paired.csv", "summary.json", "summary.md"):
         if (out / name).exists():
             raise ValueError(f"{out / name} already exists")
-    summary = summarize(headlines, baseline=baseline)
+    # TableHeadline carries every field summarize reads from a RunHeadline (the summaries
+    # written from tables are byte-identical to the analyzer's), so both kinds are summarized.
+    summary = summarize(headlines, baseline=baseline)  # pyright: ignore[reportArgumentType]
     _write_csv(out / "paired.csv", PAIRED_COLUMNS, paired_rows(summary))
     document = {
         **summary,

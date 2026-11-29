@@ -1,164 +1,193 @@
-# FairDR
+# Reprieve (FairDR)
 
-FairDR is a Python library for deterministic GPU demand-response scheduling experiments.
-The repository supplies validated configuration, keyed randomness, shared greedy
-selection, FairDR's quota-capped direct-debt ledger, and a single-run driver. The event
-engine, baseline adapters, workload adapter and metrics still require their component
-implementations before the driver can produce simulation results.
+Reprieve is a debt-weighted pause policy for multi-tenant GPU clusters that must curtail
+power during repeated grid demand-response events. This repository holds the deterministic
+trace-driven simulator, the seventeen policies it compares, the event-forked attribution of
+curtailment-caused slowdown, and every script that produced the study's results. The Python
+package is `fairdr`, and configurations name the Reprieve policy `fairdr`.
 
-## Development
+The study replays the Helios Venus trace (1 to 26 September 2020, 15 tenants, 23,997 jobs)
+under curtailment calendars calibrated per seed. It asks how each policy distributes
+curtailment-attributed slowdown across tenants over many events, what that costs in wasted
+GPU-hours, and how the answer moves with the event regime, runtime-prediction error and the
+cost of pausing.
 
-Install [uv](https://docs.astral.sh/uv/getting-started/installation/) and Git, then run
-these commands from the repository root on Windows, Linux, or macOS:
+## 1. Repository and frozen versions
+
+| Item | Value |
+| --- | --- |
+| Repository | `github.com/varunbhandarii/FairDR`, branch `main` |
+| Simulation commit | `63816c2` (tag `study-runs`): every reported run executed at this commit |
+| Analysis commit | `5ac3806` (tag `study-analysis`): per-run tables, summaries and comparisons |
+| Submission version | tag `v1.0`: this README, the reproduction scripts and the sweep files |
+| Results data | GitHub release `study-results`: per-run analysis tables, summaries, calendars, manifests |
+
+A run's identity is the SHA-256 of its canonical configuration, the full git commit, the
+lockfile digest and the materialized input table. Its manifest records each component and
+the simulator's final state digest. The sweep runner refuses a checkout with uncommitted
+changes and refuses to reuse a stored run whose identity differs. Between `63816c2` and
+`5ac3806` only analysis, reporting and validation code changed; no file a simulation run
+executes differs, so the runs reproduce from either commit or from `v1.0`.
+
+## 2. Architecture and execution path
+
+```
+Helios trace ─> slice, warm start ─> workload adapter ─> engine ─────────────> run export
+(fetch_helios)  (materialize_helios)  (job specs, keyed    (heap event loop,      (manifest, charges,
+                                       attributes, shake)   policy callbacks)      transitions, observations)
+calendar per seed (calibrate_events) ──────────────────────────┘
+        │
+        ▼
+event-forked attribution: at each notice the run forks into a branch without that event;
+a job's delay is the difference against that branch, split into direct ledger time,
+residual and indirect harm, which enters only when a shaken-pair test gates it in
+        │
+        ▼
+per-run tables (analyze_gated_headline) ─> summary (summarize_headline_tables)
+ ─> merged parts (merge_part_tables) ─> cross-folder comparisons and trends
+ (secondary_comparisons) ─> tables and figures (render_result_tables, make_result_figures)
+```
+
+| Module | Role |
+| --- | --- |
+| `fairdr.config` | Frozen Pydantic run and sweep configuration with strict units; a sweep is a base run, explicit seeds and a grid of scalar axes |
+| `fairdr.rng` | Identity-keyed randomness: every draw is a pure function of (root seed, stream, entity, index) |
+| `fairdr.workload` | Helios slicing (`helios`), job specs (`adapter`), seeded arrival shaking (`shake`), scheduler runtime estimates (`estimates`), calendars and their calibration (`events`) |
+| `fairdr.core.engine` | Deterministic heap-based discrete-event simulator: a GPU partition per tenant under a shared facility power cap, EASY backfill, pause, checkpoint, restore and rollback, node draining, snapshot and fork |
+| `fairdr.policies` | The policy protocol and seventeen policies: Reprieve (`fairdr`); the core baselines throughput-greedy, per-event proportional and HyPP-style; nine other arms; the horizon planner; two reference selectors |
+| `fairdr.experiments` | Run identity, single runs, resumable parallel sweeps (`sweep`), forked attribution (`attribution`), headline metrics (`headline`), atomic export (`output`) |
+| `fairdr.metrics` | Exact per-run metrics as fractions: attributed slowdown, the shaken-pair gate, the fair-share reference, paired inference (permutation test, Holm, t, BCa and bootstrap-t intervals, Wilcoxon, Page's L) |
+| `fairdr.offline` | Offline references: exact search over pause sets (R1) and a CP-SAT lower bound (R2) |
+| `fairdr.flexibility` | Event depth and duration positioned against published Alibaba GPU-cluster flexibility statistics |
+
+**One run.** `load_config` validates the configuration. `experiments.inputs` builds the
+engine inputs: jobs from the slice with keyed power and prediction attributes, the shaken
+arrivals and the calendar. `experiments.identity` fixes the run ID. `engine.create_sim` and
+`engine.run_until` run the event loop, calling the policy at each event notice, start and
+end and at every dispatch decision under a cap, and `experiments.output` exports the run
+atomically. With `--attribution`, `experiments.attribution` forks the run at each notice and
+records each branch's observations, and `metrics.forked` turns them into per-job attributed
+delay and per-tenant slowdown `x_u`. M1 is the largest `x_u` (the worst tenant), M2 the mean
+`x_u` and M6 the wasted GPU-hours.
+
+**One sweep.** `scripts/run_sweep.py` expands a sweep file into planned runs in run-identity
+order, skips runs already stored with the same identity and attribution settings, runs the
+rest on a process pool and writes an index of every run's identity and final digest.
+
+## 3. Environment and dependencies
+
+- **Toolchain.** [uv](https://docs.astral.sh/uv/) and Git. `.python-version` pins CPython
+  3.13.9 and `uv.lock` pins every dependency: NumPy, Pydantic, PyYAML and OR-Tools, with
+  matplotlib and pandas in the `analysis` group.
+- **Platforms.** Windows 11 and Ubuntu 22.04. The study ran on CloudLab nodes (Emulab d430,
+  d710 and d820; Utah d6515; Clemson c6320, c6420 and r6615; Wisconsin c220g5). Outputs are
+  byte-identical across platforms except asymptotic Wilcoxon p-values, which can differ in
+  their last digits on Windows (platform `erfc`); the reported summaries were written on Linux.
+- **Resources.** No GPU is needed. A counterfactual-only full-window run takes about 10 to
+  15 minutes and 1.5 GB of memory on one core (2.6 GB with 10-minute checkpoints); a run with
+  19 shaken pairs per event takes about 4 hours. A run folder holds about 240 MB, mostly
+  `transitions.csv`, which can be deleted once the run is analysed.
+- **Data.** The Helios trace (CC-BY-4.0) is downloaded and checked by SHA-256, never
+  committed; see `data/README.md`.
 
 ```console
 uv python install
 uv sync --locked
-uv run pre-commit install
+uv run python scripts/fetch_helios.py
+uv run python scripts/materialize_helios.py
+```
+
+## 4. Reproduction procedure
+
+[`docs/reproduce.md`](docs/reproduce.md) gives the command for every figure and table. In
+short:
+
+**From the released tables (minutes).** Download the `study-results` release and extract
+`tables/`, then:
+
+```console
+uv run python scripts/secondary_comparisons.py tables out --workers 8
+uv run python scripts/render_result_tables.py out
+uv run --group analysis python scripts/make_result_figures.py tables out/pairs.csv --out figures
+```
+
+These rewrite `pairs.csv`, `trends.csv` and `means.csv` (every cross-folder comparison,
+trend and mean), the Markdown tables and the three result figures. Each analysis folder's own
+summary (`summary.md`: paired tables for M1 to M6, Jain and the fair-share reference) is in
+the release beside its tables.
+
+**From the runs (node-days).** Every sweep file the study ran is in `configs/sweeps/`,
+named `<block>/<cell>/<arms>.s<first>-<last>.yaml` for its seed range, with checksums in
+`configs/SHA256SUMS`; reference and calibration configurations are in `configs/study/`.
+Runs that were split across machines used the same files with the seed list restricted.
+
+1. Zero-event references, one per seed:
+   `uv run python scripts/run_sweep.py configs/sweeps/R/anchor/anchor.s000-009.yaml --reference --workers N --output-root refs/anchor`
+2. Calendars calibrated per seed on the references (released under `events/`):
+   `uv run python scripts/calibrate_events.py --config configs/study/ref-anchor.yaml --references refs/anchor --first-seed 0 --seeds 80 --output events/anchor.csv`.
+   Cells add `--depth-percent`, `--duration-hours`, `--notice-minutes`, `--frequency` or
+   `--cluster-starts`.
+3. Runs:
+   `uv run python scripts/run_sweep.py SWEEP --events events/CELL.csv --attribution --placebos 0 --shakes 0 --dose-placebos 0 --workers N --output-root runs/NAME`.
+   Block A's primary runs use `--shakes 19`, and G6 adds `--shake-kind jitter`.
+4. Per-run tables and summary of each analysis folder:
+   `uv run python scripts/analyze_gated_headline.py FAMILY --references refs/CELL --data-root . --out analysis/NAME --baseline "fairdr eta=1" --gate none`,
+   with `--gate shaken` for block A's primary analysis and `--tau-ms` for the τ
+   sensitivities. Parts of one family analysed separately merge exactly with
+   `scripts/merge_part_tables.py` followed by `scripts/summarize_headline_tables.py`.
+5. Collect the tables with `scripts/gather_analysis_tables.py tables analysis/*` and continue
+   as above.
+
+**Other analyses.** `scripts/offline_reference.py` (R1 and R2);
+`python -m scripts.validation_report` (statistical validation, arrival feedback and ranking
+sensitivities); `scripts/diagnose_mechanism.py` (harm by kind); `python -m scripts.fallback_share`
+(share of callbacks in prediction-free fallback, replayed and digest-checked);
+`scripts/analyze_large_eta.py` (agreement with least-debt-first); `scripts/select_lambda.py`
+(the exploratory λ study's selection rule); `scripts/check_digests.py` (final digests of the
+same configurations across machines).
+
+## 5. Verification and ownership
+
+**Checks run on every change.**
+
+```console
 uv run ruff check .
 uv run ruff format --check .
 uv run pyright
 uv run pytest -n auto
-uv build
 ```
 
-`.python-version` pins CPython 3.13.9. `uv.lock` pins dependencies. CI runs the same
-checks on Ubuntu and Windows with the deterministic Hypothesis profile. Use
-`uv lock --upgrade` deliberately when updating dependencies and review the lockfile.
-Pre-commit checks lint/format, lock consistency, and strips notebook outputs.
+The suite has 2,102 tests: unit tests, Hypothesis properties (`HYPOTHESIS_PROFILE=randomized`
+explores 1,000 examples per property), stateful tests of the engine, golden runs, and the
+exact validation identities in `tests/validation` (attribution identities, integer scaling
+and relabeling invariances, Little's law, quota and idle-floor checks, rollback
+monotonicity, hold linearity) with an independent zero-event dispatcher. CI
+(`.github/workflows`) runs the same checks on Ubuntu and Windows.
 
-The `randomized` Hypothesis profile explores 1,000 examples per property without
-derandomization. Run it locally by setting `HYPOTHESIS_PROFILE=randomized`, then running
-`uv run pytest tests/property`. The Randomized properties workflow also runs on both
-operating systems and can be dispatched manually.
+**Evidence that the results are what the code computes.**
 
-## Running the burden-spread study
+- The independent dispatcher reproduces the engine's zero-event starts and finishes on the
+  two-day sample and on the full window (23,997 jobs) with no mismatch, under FIFO and under
+  EASY backfill.
+- Throughput-greedy returns exactly Reprieve's actions at η = 0 (property tests in
+  `tests/property`), and the FIFO arm reproduces the published HeliosArtifact FIFO starts
+  once their tie order is matched.
+- The same configurations swept on an AMD EPYC node and on two Intel Xeon node types reached
+  identical final digests (160 of 160), and 240 replays of block D's Reprieve runs matched
+  their stored identities and final digests.
+- Merged parts equal one analysis of all the runs (checked byte for byte on a split family),
+  and `secondary_comparisons.py` reproduces the archived comparisons from the released tables.
 
-From a clean, committed checkout with the Helios archive fetched:
+**Ownership.**
 
-```console
-uv run python scripts/materialize_helios.py
-for seed in $(seq 0 29); do uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --reference --policy throughput-greedy --seed $seed; done
-uv run python scripts/calibrate_venus.py
-for seed in $(seq 0 29); do for policy in throughput-greedy fairdr; do uv run python scripts/run_single.py --config configs/scenarios/venus_top5_2day.yaml --events data/interim/events_venus_top5_2day.csv --policy $policy --seed $seed; done; done
-uv run python scripts/analyze_burden_spread.py data/results --slice data/interim/venus_top5_20200921.csv --identity passed --out data/interim/burden-analysis
-uv run --group analysis python scripts/make_figures.py data/interim/burden-analysis --out data/interim/burden-figures
-```
-
-The materializer writes the seed-free slice and its sidecar, and checks the recorded counts.
-Each reference run is the scenario with an empty calendar; calibration reads one reference
-per seed from `data/results` and writes each event's target as 75 percent of the reference
-draw just before the event starts. The analysis reads every run under `data/results`, which
-must hold run folders only, and needs `--identity` to state the outcome of
-`tests/property/test_identity_runs.py` at the analysed commit. `uv run python
-scripts/replay_fidelity_report.py data/results/<reference run>` compares a zero-event
-replay with the recorded trace, per tenant and pooled, on the whole window and on submissions
-from 11 to 22 September. It leads with the Wasserstein distance of queue times and the
-zero-wait shares, then gives quantile and mean JCT errors, the exact-start share, the KS
-distance with a sensitivity that counts waits under 60 s as zero, and hourly utilization
-against the same jobs' recorded busy GPUs. It reads the run's own slice unless `--slice`
-names another; with `--against <run>` it compares two runs, such as for an input-shaking
-noise floor.
-
-The supported model requires draining disabled, periodic checkpoint interval `null` and zero
-resume ramp; the driver rejects other options. It binds the supplied calendar into the
-effective configuration and verifies jobs against the hashed slice. Exports under
-`data/results/<first-16-run-ID-characters>/` contain a manifest and raw transition, charge,
-violation and observation CSVs with LF endings and integer physical values; existing exports
-are never overwritten.
-
-## Data
-
-The Helios trace is downloaded, never committed. `scripts/fetch_helios.py` fetches the
-archive pinned in `data/README.md`, refuses it unless its size and SHA-256 match, and
-extracts it under `data/raw/helios/`. The profile notebook needs the `analysis` group:
-
-```console
-uv run python scripts/fetch_helios.py
-uv run --group analysis jupyter nbconvert --to notebook --execute notebooks/01_helios_profile.ipynb --output-dir data/interim
-```
-
-Event depth and duration are positioned against the Alibaba 2026 GPU trace through the
-sufficient statistics published with Beyond Scalar Flexibility, also pinned in
-`data/README.md`. The calibration recomputes the paper's figures as a check, then reports
-dependable relief and feasible depth by duration under that paper's power model and ours:
-
-```console
-uv run python scripts/fetch_flexibility.py
-uv run --group analysis python scripts/calibrate_flexibility.py --out data/results/flexibility-calibration
-```
-
-## Validation
-
-`tests/validation` holds the exact validation tests: attribution identities, integer
-scaling and relabeling invariances, Little's law, quota and idle-floor checks, rollback
-monotonicity and hold linearity. They run with the rest of the suite. The statistical
-validation (independent dispatcher on the sample and the full window, common random
-numbers, every policy against the random-victim floor, input shaking, arrival feedback,
-sensitivity rankings and hold anomalies) reads the sample matrix and its calendars from
-`data/interim` and writes JSON:
-
-```console
-uv run python -m scripts.validation_report --seeds 5 --workers 4 --out data/results/validation
-```
-
-`--dispatch easy` runs every section with EASY backfill and user-history scheduler
-estimates; the slices then need their `.scheduler.csv` history files, written by
-`scripts/materialize_helios.py`. `--deferred-backfill reserved` (with `--dispatch easy`)
-sets `engine.deferred_backfill: reserved` in every configuration the report builds; the
-default is `blocked`. The exact tests and the report cover every policy `build_policy`
-constructs, and the exact tests run under both dispatchers.
-
-## Configuration
-
-`configs/base.yaml` is a starter configuration with illustrative two-tenant topology.
-Supply real workload data and topology before simulation. It is not a measured Helios run.
-YAML loads into frozen Pydantic models; unknown and duplicate keys, fractional integer
-quantities, invalid topology, and overlapping event notice intervals are rejected.
-`policy.name` selects one of seventeen policies: `fairdr` (with `policy.admission_aware` for
-its admission-aware variant); the baselines `throughput-greedy`, `per-event-proportional`,
-`hypp-cumulative-watts`, `astraea-style`, `fixed-priority`, `round-robin-burden`,
-`equal-cap`, `random-victim` and `themis-style`; HyPP-style's memory horizons
-`hypp-no-memory`, `hypp-daily-reset` and `hypp-decayed`; the horizon planner's two arms,
-`horizon-planner` and `horizon-planner-no-forecast`; and two reference policies on FairDR's
-ledger, `least-debt-first` (FairDR's large-eta limit) and `water-filling` (its
-debt-updating ablation). `policy.scoring` holds the scoring parameters FairDR shares with
-the greedy-rank baselines and the reference policies as exact decimals.
-
-```python
-import hashlib
-from pathlib import Path
-from fairdr.config import load_config
-from fairdr.experiments.identity import make_run_identity
-
-config = load_config(Path("configs/base.yaml"))
-# Supply the full commit of a clean, committed checkout (git rev-parse HEAD).
-identity = make_run_identity(
-    config,
-    git_commit="0123456789abcdef0123456789abcdef01234567",
-    lockfile=Path("uv.lock").read_bytes(),
-    inputs_sha256=hashlib.sha256(Path("data/interim/jobs.csv").read_bytes()).hexdigest(),
-)
-```
-
-Run IDs are SHA-256 hashes of versioned canonical configuration, full git commit,
-the exact lockfile digest and the materialized input table. YAML key order, omitted
-default fields and the listing order of tenants or events do not change identity. The manifest also records each component digest. Uncommitted source
-edits are not represented by a git commit: commit changes before producing results.
-
-## Layout
-
-| Path | Purpose |
+| Component | Owner |
 | --- | --- |
-| `src/fairdr/core`, `model` | Engine contracts, immutable inputs, and log records |
-| `src/fairdr/policies` | Policy protocol, actions, and serializable state |
-| `src/fairdr/workload` | Workload adapter contract |
-| `src/fairdr/experiments`, `metrics`, `rng.py` | Identity and typed extension points |
-| `tests/unit`, `property`, `stateful`, `golden` | Tests and future independently verified oracles |
-| `tests/validation` | Exact validation identities and an independent zero-event dispatcher |
-| `configs/scenarios`, `sweeps` | Complete scenario configurations and sweep definitions |
-| `data/raw`, `interim`, `results` | Ignored local data; see `data/README.md` |
-| `scripts`, `notebooks` | Command entry points and output-free analysis |
+| Baseline policies (`policies/baselines.py`, `common.py`) and their reproduction | Kailash Anand |
+| Reprieve policy (`policies/fairdr.py`, `limits.py`, `admission.py`), η and ablations | Varun Bhandari |
+| Data and workload (`workload/`, `materialize_helios.py`, `calibrate_events.py`) | Abinanth Chandrasekaran |
+| Simulator and models (`core/`, `model/`, power and checkpoint model) | Anuj Dakhara |
+| Evaluation and validation (`experiments/attribution.py`, `metrics/`, `tests/validation`) | Vraj Patel |
 
-Open a feature branch, run checks, and submit a pull request for review. See
-[contribution guidance](CONTRIBUTING.md). Public documentation belongs in `docs/`.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the branch and review rules. The code is under
+the [MIT license](LICENSE); the Helios trace and the flexibility statistics keep their own
+licenses (`data/README.md`).
