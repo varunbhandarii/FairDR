@@ -23,7 +23,8 @@ The `study-results` release holds:
 | `tables.tar.gz` | `tables/<analysis>/runs.csv` for every analysis folder (and `tenants.csv` for block A and B); `sources.csv` with each table's SHA-256 |
 | `summaries.tar.gz` | each analysis folder's `summary.md` (every within-folder table the report quotes); block H's `seeds.csv`; block I's per-instance JSON. The exact-fraction `summary.json` and `paired.csv` (about 4 GB) are not released; `summarize_headline_tables.py` rewrites them from a folder's tables and its runs' manifests |
 | `events.tar.gz` | every calibrated calendar (`events/<cell>.csv`) |
-| `secondary.tar.gz` | `pairs.csv`, `trends.csv`, `means.csv`, `tables.md`, `cells.md`; fallback shares; validation-suite JSON; the λ study's selection |
+| `secondary.tar.gz` | `pairs.csv`, `trends.csv`, `means.csv`, `tables.md`, `cells.md`; fallback shares; validation-suite JSON |
+| `lambda-study.tar.gz` | the λ study: `tables/L-<lambda>/` (`runs.csv`, `tenants.csv`) and `summaries/L-<lambda>/summary.md` for λ = 0, 10⁻⁸, 10⁻⁷ and 3×10⁻⁷; `selection.txt`; the λ = 0 mechanism decomposition (`tables/mechanism-lambda0/`, `summaries/mechanism-lambda0/`). It unpacks next to `tables.tar.gz` and `summaries.tar.gz` |
 
 ## Runs
 
@@ -51,7 +52,7 @@ The `study-results` release holds:
 | G2 | `G2/anchor` | `anchor-unshaken` | counterfactual-only |
 | G5 | `G5/anchor` | `fifo` | counterfactual-only |
 | G6 | `G6/anchor/*` | `anchor` | `--shakes 19 --shake-kind jitter` |
-| λ study (exploratory) | `L/<lambda>/arms.s000-019.yaml`, then the chosen setting on seeds 20 to 59 | `anchor` | counterfactual-only |
+| λ study (exploratory) | `L/<lambda>/arms.s000-019.yaml` (a test of the chosen setting on seeds 20 to 59 runs only when the rule moves off η = 1, λ = 10⁻⁶) | `anchor` | counterfactual-only |
 
 A sweep resumes where it stopped: stored runs with the same identity are skipped. Running a
 sweep in parts with its seed list restricted gives the same runs under other identities
@@ -95,5 +96,6 @@ states agree.
 | Mechanism (harm by kind) | `mechanism/summary.md` | `uv run python scripts/diagnose_mechanism.py --config configs/study/run-anchor-eta.yaml --events events/anchor.csv --seeds 20 21 22 23 24 --policies fairdr throughput-greedy per-event-proportional hypp-cumulative-watts least-debt-first water-filling --placebos 19 --workers N --out analysis/mechanism` |
 | Validation suite, arrival feedback, ranking sensitivities | `validation-fifo.json`, `validation-easy-reserved.json` | `uv run python -m scripts.validation_report --dispatch fifo --seeds 5 --workers N --out out/vr-fifo`; `--dispatch easy --deferred-backfill reserved` |
 | Harm against waste | figure `harm_waste` | `make_result_figures.py` |
-| λ study (exploratory) | `L-*` tables, selection output, `pairs.csv` families `L.test`, `L.vs-registered` | `uv run python scripts/select_lambda.py 0=tables/L-lam0/runs.csv 0.00000001=tables/L-lam1e-8/runs.csv 0.0000001=tables/L-lam1e-7/runs.csv 0.0000003=tables/L-lam3e-7/runs.csv 0.000001=tables/B/runs.csv`, then the chosen setting's sweep on seeds 20 to 59 analysed as `L-test` and step 6 |
+| λ study (exploratory) | `L-*` tables and summaries, `selection.txt`; figure `harm_waste` (right) | step 4 per λ folder with `--gate none`, then `uv run python scripts/select_lambda.py 0=tables/L-lam0/runs.csv 0.00000001=tables/L-lam1e-8/runs.csv 0.0000001=tables/L-lam1e-7/runs.csv 0.0000003=tables/L-lam3e-7/runs.csv 0.000001=tables/B/runs.csv`. The rule kept η = 1, λ = 10⁻⁶ (exit status 3), so no held-out test ran and `pairs.csv` has no `L.*` family |
+| Mechanism at λ = 0 (exploratory) | `mechanism-lambda0/summary.md` | `uv run python scripts/diagnose_mechanism.py --config configs/study/run-anchor-lam0.yaml --events events/anchor.csv --seeds 20 21 22 23 24 --policies fairdr --placebos 19 --workers N --out analysis/mechanism-lambda0` |
 | Cross-machine determinism | final digests of the same configurations | `uv run python scripts/check_digests.py "<archives of one machine>" "<archives of the other>"` |

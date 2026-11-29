@@ -20,7 +20,7 @@ cost of pausing.
 | Simulation commit | `63816c2` (tag `study-runs`): every reported run executed at this commit |
 | Analysis commit | `5ac3806` (tag `study-analysis`): per-run tables, summaries and comparisons |
 | Submission version | tag `v1.0`: this README, the reproduction scripts and the sweep files |
-| Results data | GitHub release `study-results`: per-run analysis tables, summaries, calendars, manifests |
+| Results data | GitHub release `study-results`: per-run analysis tables, summaries, calendars, comparison outputs and the exploratory λ study |
 
 A run's identity is the SHA-256 of its canonical configuration, the full git commit, the
 lockfile digest and the materialized input table. Its manifest records each component and
@@ -103,7 +103,7 @@ uv run python scripts/materialize_helios.py
 short:
 
 **From the released tables (minutes).** Download the `study-results` release and extract
-`tables/`, then:
+`tables.tar.gz` and `lambda-study.tar.gz` into one folder (both fill `tables/`), then:
 
 ```console
 uv run python scripts/secondary_comparisons.py tables out --workers 8
