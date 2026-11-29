@@ -2,3 +2,6 @@
 *.png binary
 *.pdf binary
 *.pptx binary
+# Sweep and study configurations are kept byte for byte: a run identity includes its sweep file hash
+configs/sweeps/** -text
+configs/study/** -text

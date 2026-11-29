@@ -1,0 +1,217 @@
+schema_version: 1
+root_seed: 0
+workload_path: data/interim/venus_full.csv
+horizon_ms: 3440629000
+topology:
+  gpus_per_node: 8
+  tenants:
+  - tenant: vc8Gr
+    quota_gpus: 48
+    node_ids:
+    - 0
+    - 1
+    - 2
+    - 3
+    - 4
+    - 5
+  - tenant: vcEwI
+    quota_gpus: 72
+    node_ids:
+    - 6
+    - 7
+    - 8
+    - 9
+    - 10
+    - 11
+    - 12
+    - 13
+    - 14
+  - tenant: vcHvQ
+    quota_gpus: 64
+    node_ids:
+    - 15
+    - 16
+    - 17
+    - 18
+    - 19
+    - 20
+    - 21
+    - 22
+  - tenant: vcJsw
+    quota_gpus: 256
+    node_ids:
+    - 23
+    - 24
+    - 25
+    - 26
+    - 27
+    - 28
+    - 29
+    - 30
+    - 31
+    - 32
+    - 33
+    - 34
+    - 35
+    - 36
+    - 37
+    - 38
+    - 39
+    - 40
+    - 41
+    - 42
+    - 43
+    - 44
+    - 45
+    - 46
+    - 47
+    - 48
+    - 49
+    - 50
+    - 51
+    - 52
+    - 53
+    - 54
+  - tenant: vcKeu
+    quota_gpus: 96
+    node_ids:
+    - 55
+    - 56
+    - 57
+    - 58
+    - 59
+    - 60
+    - 61
+    - 62
+    - 63
+    - 64
+    - 65
+    - 66
+  - tenant: vcKrE
+    quota_gpus: 32
+    node_ids:
+    - 67
+    - 68
+    - 69
+    - 70
+  - tenant: vcLTP
+    quota_gpus: 64
+    node_ids:
+    - 71
+    - 72
+    - 73
+    - 74
+    - 75
+    - 76
+    - 77
+    - 78
+  - tenant: vcWoR
+    quota_gpus: 40
+    node_ids:
+    - 79
+    - 80
+    - 81
+    - 82
+    - 83
+  - tenant: vcYVn
+    quota_gpus: 88
+    node_ids:
+    - 84
+    - 85
+    - 86
+    - 87
+    - 88
+    - 89
+    - 90
+    - 91
+    - 92
+    - 93
+    - 94
+  - tenant: vcefl
+    quota_gpus: 80
+    node_ids:
+    - 95
+    - 96
+    - 97
+    - 98
+    - 99
+    - 100
+    - 101
+    - 102
+    - 103
+    - 104
+  - tenant: vcgkz
+    quota_gpus: 8
+    node_ids:
+    - 105
+  - tenant: vchA3
+    quota_gpus: 24
+    node_ids:
+    - 106
+    - 107
+    - 108
+  - tenant: vchbv
+    quota_gpus: 32
+    node_ids:
+    - 109
+    - 110
+    - 111
+    - 112
+  - tenant: vcvGl
+    quota_gpus: 160
+    node_ids:
+    - 113
+    - 114
+    - 115
+    - 116
+    - 117
+    - 118
+    - 119
+    - 120
+    - 121
+    - 122
+    - 123
+    - 124
+    - 125
+    - 126
+    - 127
+    - 128
+    - 129
+    - 130
+    - 131
+    - 132
+  - tenant: vcvlY
+    quota_gpus: 16
+    node_ids:
+    - 133
+    - 134
+power:
+  gpu_tdp_w: 300
+  bare_idle_w: 30
+  allocated_idle_w: 60
+  host_w: 560
+  waking_node_w: 800
+  wake_ms: 300000
+  drain_empty_nodes: true
+checkpoint:
+  interval_ms: 600000
+  stall_ms: 3600
+  restore_small_ms: 40000
+  restore_large_ms: 60000
+policy:
+  name: throughput-greedy
+  scoring:
+    eta: '1'
+    lambda_per_gpu_ms: '0.000001'
+    slowdown_floor_ms: 10000
+    residual_window: 32
+    residual_min_samples: 8
+    residual_threshold: '0.25'
+    queue_aware: false
+engine:
+  resume_ramp_ms: 0
+  dispatch: easy
+  deferred_backfill: reserved
+events: []
+workload:
+  arrival_shake: true
