@@ -16,7 +16,7 @@ cost of pausing.
 
 | Item | Value |
 | --- | --- |
-| Repository | `github.com/varunbhandarii/FairDR`, branch `main` |
+| Repository | `github.com/varunbhandarii/Reprieve`, branch `main` |
 | Simulation commit | `63816c2` (tag `study-runs`): every reported run executed at this commit |
 | Analysis commit | `5ac3806` (tag `study-analysis`): per-run tables, summaries and comparisons |
 | Submission version | tag `v1.0`: this README, the reproduction scripts and the sweep files |
