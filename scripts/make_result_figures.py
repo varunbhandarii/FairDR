@@ -2,13 +2,14 @@
 
 TABLES is the folder gather_analysis_tables.py writes (one folder per analysis with its
 runs.csv); PAIRS is the pairs.csv of secondary_comparisons.py. Writes into a new OUT folder,
-each as PNG and PDF:
+each as PNG and PDF sized for a 6.5-inch text width:
 
-- harm_waste: mean worst-tenant attributed slowdown (M1) against mean wasted GPU-hours (M6)
-  for every policy on the anchor calendar (seeds 20 to 59: block A's ungated primary arms,
-  the other arms, the checkpoint-cost ablation and, when present, the lambda study's chosen
-  setting), and on the selection seeds 0 to 19 Reprieve's eta grid at the default lambda,
-  the lambda study's cells when present and the waste bound;
+- harm_waste_anchor: mean worst-tenant attributed slowdown (M1) against mean wasted
+  GPU-hours (M6) for every policy on the anchor calendar (seeds 20 to 59: block A's ungated
+  primary arms, the other arms, the checkpoint-cost ablation and, when present, the lambda
+  study's chosen setting);
+- harm_waste_selection: the same axes on the selection seeds 0 to 19: Reprieve's eta grid at
+  the default lambda, the lambda study's cells when present and the waste bound;
 - primary_sensitivity: Reprieve minus each core baseline in M1 with 95 percent paired t
   intervals, on the primary analysis and on each sensitivity setting;
 - cells_p1: Reprieve minus throughput-greedy in M1 with 95 percent t intervals in every
@@ -67,12 +68,24 @@ SETTINGS = (
     ("τ = 600 s", "A-tau600s"),
 )
 BOUND = 14.78  # M6 bound of the eta rule: 1.10 times M6 of eta = 0 at the default lambda
-# Label offsets in points and alignment on the selection-seed panel, where points crowd
+# Label offsets in points and alignment where points crowd: on the anchor figure by display
+# name, on the selection figure by label
+ANCHOR_LABELS = {
+    "Reprieve": (6, -11, "left"),
+    "throughput-greedy": (4, 8, "left"),
+    "HyPP-style": (6, 3, "left"),
+    "per-event proportional": (6, -10, "left"),
+    "round-robin burden": (-6, 6, "right"),
+    "Themis-style": (6, -3, "left"),
+    "throughput-greedy, λ = 0": (6, -10, "left"),
+    "Reprieve, λ = 0": (-8, 3, "right"),
+}
 GRID_LABELS = {
     "fairdr eta=16": (3, 3, "left"),
     "fairdr eta=1024": (-3, 3, "right"),
     "fairdr eta=256": (-3, -1, "right"),
     "fairdr eta=8": (3, -4, "left"),
+    "fairdr eta=4": (3, -9, "left"),
     "least-debt-first": (-3, -10, "right"),
     "water-filling": (-3, 2, "right"),
 }
@@ -109,8 +122,8 @@ def paired(tables: Path, name: str, baseline: str) -> list[Fraction]:
     return [a[s] - b[s] for s in sorted(set(a) & set(b))]
 
 
-def harm_waste(pyplot: Any, tables: Path, out: Path) -> None:
-    figure, (left, right) = pyplot.subplots(1, 2, figsize=(11, 4.4))
+def harm_waste_anchor(pyplot: Any, tables: Path, out: Path) -> None:
+    figure, axis = pyplot.subplots(figsize=(6.5, 3.6))
     anchor = range(20, 60)
     # (name, M6, M1, colour, labelled): the core arms, round-robin burden, Themis-style and
     # every Reprieve variant are labelled; the other arms are grey dots
@@ -126,31 +139,40 @@ def harm_waste(pyplot: Any, tables: Path, out: Path) -> None:
     for label, (m1, m6) in means(tables, "L-test", anchor).items():
         points.append((f"Reprieve, selected λ ({label})", m6, m1, "C2", True))
     for name, m6, m1, colour, named in points:
-        left.scatter(m6, m1, color=colour, s=28 if named else 14, zorder=3)
+        axis.scatter(m6, m1, color=colour, s=30 if named else 16, zorder=3)
         if named:
-            left.annotate(name, (m6, m1), fontsize=7, xytext=(4, 2), textcoords="offset points")
-    left.scatter([], [], color="C7", s=14, label="other arms")
-    left.legend(fontsize=7, loc="lower left")
-    left.set_xlabel("Mean wasted GPU-hours (M6)")
-    left.set_ylabel("Mean worst-tenant attributed slowdown (M1)")
-    left.set_title("Anchor calendar, seeds 20 to 59", fontsize=10)
+            dx, dy, align = ANCHOR_LABELS.get(name, (4, 2, "left"))
+            axis.annotate(name, (m6, m1), fontsize=7, xytext=(dx, dy), ha=align,
+                          textcoords="offset points")  # fmt: skip
+    axis.scatter([], [], color="C7", s=16, label="other arms")
+    axis.legend(fontsize=7, loc="lower left")
+    axis.set_xlabel("Mean wasted GPU-hours (M6)", fontsize=8)
+    axis.set_ylabel("Mean worst-tenant attributed slowdown (M1)", fontsize=8)
+    axis.set_title("Anchor calendar, seeds 20 to 59", fontsize=8.5)
+    axis.tick_params(labelsize=7.5)
+    figure.tight_layout()
+    save(pyplot, figure, out / "harm_waste_anchor")
+
+
+def harm_waste_selection(pyplot: Any, tables: Path, out: Path) -> None:
+    figure, axis = pyplot.subplots(figsize=(6.5, 3.6))
     selection = range(20)
     grid = means(tables, "B", selection)
     etas = sorted(
         (int(lab.split("=")[1]), v) for lab, v in grid.items() if lab.startswith("fairdr")
     )
-    right.scatter([v[1] for _, v in etas], [v[0] for _, v in etas], color="C0", s=20,
-                  label="Reprieve, η grid at λ = 10⁻⁶", zorder=3)  # fmt: skip
+    axis.scatter([v[1] for _, v in etas], [v[0] for _, v in etas], color="C0", s=20,
+                 label="Reprieve, η grid at λ = 10⁻⁶", zorder=3)  # fmt: skip
     for eta, (m1, m6) in etas:
         dx, dy, align = GRID_LABELS.get(f"fairdr eta={eta}", (3, 2, "left"))
-        right.annotate(f"η={eta}", (m6, m1), fontsize=7, xytext=(dx, dy), ha=align,
-                       textcoords="offset points")  # fmt: skip
+        axis.annotate(f"η={eta}", (m6, m1), fontsize=7, xytext=(dx, dy), ha=align,
+                      textcoords="offset points")  # fmt: skip
     for label, (m1, m6) in grid.items():
         if not label.startswith("fairdr"):
             dx, dy, align = GRID_LABELS.get(label, (3, -8, "left"))
-            right.scatter(m6, m1, color="C7", s=24, zorder=3)
-            right.annotate(SHORT.get(label, label), (m6, m1), fontsize=7, xytext=(dx, dy),
-                           ha=align, textcoords="offset points")  # fmt: skip
+            axis.scatter(m6, m1, color="C7", s=24, zorder=3)
+            axis.annotate(SHORT.get(label, label), (m6, m1), fontsize=7, xytext=(dx, dy),
+                          ha=align, textcoords="offset points")  # fmt: skip
     for colour, (tag, lam) in zip(
         ("C1", "C2", "C4", "C3"),
         (("lam3e-7", "3×10⁻⁷"), ("lam1e-7", "10⁻⁷"), ("lam1e-8", "10⁻⁸"), ("lam0", "0")),
@@ -159,22 +181,24 @@ def harm_waste(pyplot: Any, tables: Path, out: Path) -> None:
         cells = means(tables, f"L-{tag}", selection)
         if cells:
             ordered = sorted((int(lab.split("=")[1]), v) for lab, v in cells.items())
-            right.plot([v[1] for _, v in ordered], [v[0] for _, v in ordered], "-s", ms=4,
-                       color=colour, label=f"Reprieve, η = 1, 2, 4 at λ = {lam}")  # fmt: skip
+            axis.plot([v[1] for _, v in ordered], [v[0] for _, v in ordered], "-s", ms=4,
+                      color=colour, label=f"Reprieve, η = 1, 2, 4 at λ = {lam}")  # fmt: skip
             first, (m1, m6) = ordered[0]
-            right.annotate(f"η={first}", (m6, m1), fontsize=6, color=colour, xytext=(-4, -2),
-                           ha="right", textcoords="offset points")  # fmt: skip
-    right.axvline(BOUND, color="k", lw=0.8, ls="--")
-    right.text(BOUND, right.get_ylim()[1], " waste bound", fontsize=7, va="top")
-    right.set_xlabel("Mean wasted GPU-hours (M6)")
-    right.set_title("Selection seeds 0 to 19", fontsize=10)
-    right.legend(fontsize=7, loc="lower left")
+            axis.annotate(f"η={first}", (m6, m1), fontsize=6, color=colour, xytext=(-4, -2),
+                          ha="right", textcoords="offset points")  # fmt: skip
+    axis.axvline(BOUND, color="k", lw=0.8, ls="--")
+    axis.text(BOUND, axis.get_ylim()[1], " waste bound", fontsize=7, va="top")
+    axis.set_xlabel("Mean wasted GPU-hours (M6)", fontsize=8)
+    axis.set_ylabel("Mean worst-tenant attributed slowdown (M1)", fontsize=8)
+    axis.set_title("Selection seeds 0 to 19", fontsize=8.5)
+    axis.tick_params(labelsize=7.5)
+    axis.legend(fontsize=6.5, loc="lower left")
     figure.tight_layout()
-    save(pyplot, figure, out / "harm_waste")
+    save(pyplot, figure, out / "harm_waste_selection")
 
 
 def primary_sensitivity(pyplot: Any, tables: Path, out: Path) -> None:
-    figure, axes = pyplot.subplots(1, 3, figsize=(11, 3.8), sharey=True)
+    figure, axes = pyplot.subplots(1, 3, figsize=(6.5, 3.0), sharey=True)
     settings = [(title, name) for title, name in SETTINGS if rows(tables, name)]
     for axis, baseline in zip(axes, (TG, PEP, HYPP), strict=True):
         for y, (_, name) in enumerate(settings):
@@ -185,12 +209,13 @@ def primary_sensitivity(pyplot: Any, tables: Path, out: Path) -> None:
             high = mean if interval.upper is None else interval.upper
             colour = "C0" if y == 0 else "C7"
             axis.errorbar(mean, y, xerr=[[mean - low], [high - mean]], fmt="o", color=colour,
-                          ms=4, capsize=2)  # fmt: skip
+                          ms=3.5, capsize=2)  # fmt: skip
         axis.axvline(0, color="k", lw=0.8)
-        axis.set_title(f"Reprieve minus {SHORT[baseline]}", fontsize=9)
-        axis.set_xlabel("Difference in mean M1 (negative favours Reprieve)", fontsize=8)
-    axes[0].set_yticks(range(len(settings)), [title for title, _ in settings], fontsize=8)
+        axis.set_title(f"Reprieve minus\n{SHORT[baseline]}", fontsize=7.5)
+        axis.tick_params(labelsize=7)
+    axes[0].set_yticks(range(len(settings)), [title for title, _ in settings], fontsize=7)
     axes[0].invert_yaxis()
+    figure.supxlabel("Difference in mean M1 (negative favours Reprieve)", fontsize=7.5)
     figure.tight_layout()
     save(pyplot, figure, out / "primary_sensitivity")
 
@@ -240,10 +265,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     from matplotlib import pyplot  # pyright: ignore[reportMissingImports]
 
     args.out.mkdir(parents=True, exist_ok=False)
-    harm_waste(pyplot, args.tables, args.out)
+    harm_waste_anchor(pyplot, args.tables, args.out)
+    harm_waste_selection(pyplot, args.tables, args.out)
     primary_sensitivity(pyplot, args.tables, args.out)
     cells_p1(pyplot, args.pairs, args.out)
-    print(f"Wrote harm_waste, primary_sensitivity and cells_p1 to {args.out}")
+    print(f"Wrote the four result figures to {args.out}")
 
 
 if __name__ == "__main__":

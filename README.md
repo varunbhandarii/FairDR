@@ -112,7 +112,7 @@ uv run --group analysis python scripts/make_result_figures.py tables out/pairs.c
 ```
 
 These rewrite `pairs.csv`, `trends.csv` and `means.csv` (every cross-folder comparison,
-trend and mean), the Markdown tables and the three result figures. Each analysis folder's own
+trend and mean), the Markdown tables and the result figures. Each analysis folder's own
 summary (`summary.md`: paired tables for M1 to M6, Jain and the fair-share reference) is in
 the release beside its tables.
 
