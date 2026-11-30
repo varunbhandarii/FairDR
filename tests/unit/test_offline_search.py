@@ -1,7 +1,7 @@
 """R1, the exact search over notice-time pause sets, on the toys and small random instances.
 
-The toy optima are derived by hand from the toy notes (internal/toy-instances.md) and the
-arithmetic written beside each test, never from output of the code under test.
+The toy optima are derived by hand, with the arithmetic written beside each test, never
+from output of the code under test.
 """
 
 from dataclasses import replace

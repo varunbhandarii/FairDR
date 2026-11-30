@@ -1,5 +1,5 @@
 """Toy 4: drain at cap start, a wake that fails the guard, a wake at cap end, waking power
-and wake completion. The hand-derived timeline is in internal/toy-instances.md (Toy 4).
+and wake completion. The timeline below is derived by hand.
 
 Tenant A owns nodes 0 and 1. J1 (8 GPUs, 100 min) and J2 (8 GPUs, 10 min) start at 0 on
 nodes 0 and 1; J3 (8 GPUs, 20 min) queues behind them. The event is announced at 5 min,
