@@ -82,7 +82,7 @@ states agree.
 | Primary comparisons P1 to P3, secondary metrics of the primary arms | `analysis/A-primary/summary.md` | step 4 with `--gate shaken` |
 | Sensitivities (ungated, blocked backfill, unshaken trace, 12 h window, τ) | `A-ungated`, `G1`, `G2-anchor`, `G3`, `A-tau5s`, `A-tau60s`, `A-tau600s` summaries; figure `primary_sensitivity` | step 4; `make_result_figures.py` |
 | FIFO dispatch (G5), jittered gate (G6) | `G5-anchor`, `G6` summaries | step 4 |
-| η frontier, queue-aware arm | `B`, `B-queue-aware` summaries; `pairs.csv` family `B.queue-aware`; figure `harm_waste` (right) | step 4, 6 |
+| η frontier, queue-aware arm | `B`, `B-queue-aware` summaries; `pairs.csv` family `B.queue-aware`; figure `harm_waste_selection` | step 4, 6 |
 | Agreement with least-debt-first | `B-lex/summary.md` | `uv run python scripts/analyze_large_eta.py --config configs/study/ref-anchor.yaml --events events/anchor.csv --seeds 0 ... 19 --etas 0 1 2 4 8 16 64 256 1024 --placebos 0 --workers N --out analysis/B-lex` |
 | Other arms on the anchor | `pairs.csv` family `A2` | step 6 |
 | Calendar cells and trends | `pairs.csv` families `C.*`, `trends.csv` sets `C.*`, `cells.md`, figure `cells_p1` | step 6 |
@@ -95,7 +95,7 @@ states agree.
 | Feasibility under both backfill settings | `H-*/summary.md` | the two-day sample's references and runs (`configs/study/sample-*.yaml`), then `scripts/analyze_burden_spread.py` |
 | Mechanism (harm by kind) | `mechanism/summary.md` | `uv run python scripts/diagnose_mechanism.py --config configs/study/run-anchor-eta.yaml --events events/anchor.csv --seeds 20 21 22 23 24 --policies fairdr throughput-greedy per-event-proportional hypp-cumulative-watts least-debt-first water-filling --placebos 19 --workers N --out analysis/mechanism` |
 | Validation suite, arrival feedback, ranking sensitivities | `validation-fifo.json`, `validation-easy-reserved.json` | `uv run python -m scripts.validation_report --dispatch fifo --seeds 5 --workers N --out out/vr-fifo`; `--dispatch easy --deferred-backfill reserved` |
-| Harm against waste | figure `harm_waste` | `make_result_figures.py` |
-| λ study (exploratory) | `L-*` tables and summaries, `selection.txt`; figure `harm_waste` (right) | step 4 per λ folder with `--gate none`, then `uv run python scripts/select_lambda.py 0=tables/L-lam0/runs.csv 0.00000001=tables/L-lam1e-8/runs.csv 0.0000001=tables/L-lam1e-7/runs.csv 0.0000003=tables/L-lam3e-7/runs.csv 0.000001=tables/B/runs.csv`. The rule kept η = 1, λ = 10⁻⁶ (exit status 3), so no held-out test ran and `pairs.csv` has no `L.*` family |
+| Harm against waste | figures `harm_waste_anchor` and `harm_waste_selection` | `make_result_figures.py` |
+| λ study (exploratory) | `L-*` tables and summaries, `selection.txt`; figure `harm_waste_selection` | step 4 per λ folder with `--gate none`, then `uv run python scripts/select_lambda.py 0=tables/L-lam0/runs.csv 0.00000001=tables/L-lam1e-8/runs.csv 0.0000001=tables/L-lam1e-7/runs.csv 0.0000003=tables/L-lam3e-7/runs.csv 0.000001=tables/B/runs.csv`. The rule kept η = 1, λ = 10⁻⁶ (exit status 3), so no held-out test ran and `pairs.csv` has no `L.*` family |
 | Mechanism at λ = 0 (exploratory) | `mechanism-lambda0/summary.md` | `uv run python scripts/diagnose_mechanism.py --config configs/study/run-anchor-lam0.yaml --events events/anchor.csv --seeds 20 21 22 23 24 --policies fairdr --placebos 19 --workers N --out analysis/mechanism-lambda0` |
 | Cross-machine determinism | final digests of the same configurations | `uv run python scripts/check_digests.py "<archives of one machine>" "<archives of the other>"` |
